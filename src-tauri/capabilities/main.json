@@ -1,0 +1,11 @@
+{
+  "identifier": "main",
+  "description": "Event subscription only for the trusted workspace.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

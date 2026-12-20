@@ -1,0 +1,234 @@
+// Run the packaged app against a disposable Windows profile and a synthetic
+// Codex executable. Never attach to a user's browser, CLI or existing app.
+import { chromium, expect } from '@playwright/test'
+import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve, dirname } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { parseArgs } from 'node:util'
+
+const { values } = parseArgs({ options: {
+  exe: { type: 'string' }, 'self-test': { type: 'boolean' }, 'keep': { type: 'boolean' }
+} })
+assert.equal(process.platform, 'win32')
+assert(process.versions.node && !process.versions.bun, 'Run with node.exe')
+const exe = values.exe && resolve(values.exe)
+if (!values['self-test']) {
+  assert(exe, 'Pass --exe path/to/zero.exe built with --features smoke-test')
+  assert((await readFile(exe)).includes('ZERO_SMOKE_DIR'), 'Refusing to launch a non-smoke binary')
+}
+
+const root = await mkdtemp(join(tmpdir(), 'Zero Smoke '))
+const home = join(root, 'isolated')
+const codex = join(home, 'codex.exe')
+const system = process.env.SystemRoot
+const env = {
+  SystemRoot: system, WINDIR: system, TEMP: root, TMP: root,
+  USERPROFILE: home, APPDATA: join(home, 'AppData', 'Roaming'), LOCALAPPDATA: join(home, 'AppData', 'Local'),
+  CODEX_HOME: join(home, 'codex'), ZERO_SMOKE_DIR: home,
+  PATH: [home, join(system, 'System32')].join(';'),
+  WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-address=127.0.0.1 --remote-debugging-port=0'
+}
+for (const folder of [home, env.APPDATA, env.LOCALAPPDATA, env.CODEX_HOME]) await mkdir(folder, { recursive: true })
+// The CLI lookup requires codex.exe. Run Node with the extensionless CJS
+// entry point named app-server, exactly as the native bridge would invoke it.
+await copyFile(process.execPath, codex)
+await copyFile(new URL('./fixture.cjs', import.meta.url), join(home, 'app-server'))
+await writeFile(join(home, 'notifications.off'), '')
+
+function preflight() {
+  const frames = [
+    { method: 'initialize', id: 1 },
+    { method: 'initialized' },
+    { method: 'account/read', id: 2 },
+    { method: 'model/list', id: 3 },
+    { method: 'thread/start', id: 4, params: { cwd: home } },
+    { method: 'turn/start', id: 5, params: { threadId: 'smoke-native-thread', input: [{ text: 'Review fixtures' }] } }
+  ]
+  const probe = spawnSync(codex, ['app-server', '--listen', 'stdio://'], {
+    cwd: home, env, input: frames.map(f => JSON.stringify(f) + '\n').join(''),
+    encoding: 'utf8', timeout: 60000, windowsHide: true
+  })
+  assert.equal(probe.status, 0, probe.stderr || String(probe.error))
+  const results = probe.stdout.trim().split('\n').map(x => JSON.parse(x))
+  assert.equal(results[1].result.account.email, 'fixture@example.invalid')
+  assert.equal(results.at(-1).method, 'item/commandExecution/requestApproval')
+  console.log('Verified isolated Codex fixture')
+}
+
+async function endpoint(profile, child) {
+  const deadline = Date.now() + 60000
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) throw Error('Zero exited with code ' + child.exitCode)
+    for (const folder of [join(profile, 'EBWebView'), profile]) {
+      try {
+        const [port, path] = (await readFile(join(folder, 'DevToolsActivePort'), 'utf8')).split(/\r?\n/)
+        if (/^\d+$/.test(port) && /^\/devtools\/browser\/[\w-]+$/.test(path)) return 'ws://127.0.0.1:' + port + path
+      } catch (e) { if (e.code !== 'ENOENT') throw e }
+    }
+    await delay(100)
+  }
+  throw Error('No isolated WebView2 endpoint')
+}
+
+const dispatch = (page, service, action, payload = {}) => page.evaluate(
+  input => window.__TAURI_INTERNALS__.invoke('dispatch', input), { service, action, payload })
+
+async function launch(label, test) {
+  // Fresh renderer on every launch proves history survives outside web storage.
+  const profile = join(root, 'wv2-' + label)
+  await mkdir(profile)
+  const child = spawn(exe, [], { cwd: root, env: { ...env, WEBVIEW2_USER_DATA_FOLDER: profile }, stdio: 'inherit' })
+  await once(child, 'spawn')
+  const exited = once(child, 'exit')
+  let browser, page, isolated = false, failed = false
+  const errors = []
+  try {
+    browser = await chromium.connectOverCDP(await endpoint(profile, child), { timeout: 10000 })
+    const context = browser.contexts()[0]
+    await expect.poll(() => {
+      page = context.pages().find(p => /^https?:\/\/tauri\.localhost\//.test(p.url()))
+      return !!page
+    }, { timeout: 15000 }).toBe(true)
+    page.setDefaultTimeout(12000)
+    page.on('pageerror', e => errors.push(e.message))
+    page.on('console', msg => { if (msg.type() === 'error') console.error(msg.text().slice(0, 250)) })
+    await page.waitForFunction(() => !!window.__TAURI_INTERNALS__?.invoke)
+    assert.equal((await dispatch(page, 'shell', 'ready')).smoke, true)
+    isolated = true
+    await page.getByRole('textbox', { name: 'Message Codex' }).waitFor()
+    await test(page)
+    assert.deepEqual(errors, [], 'Renderer errors: ' + JSON.stringify(errors))
+  } catch (e) {
+    failed = true
+    if (isolated && !page.isClosed()) {
+      await page.screenshot({ path: join(root, label + '-failure.png') }).catch(() => {})
+      console.error((await page.locator('body').innerText().catch(() => '')).slice(-900))
+      console.error(errors)
+    }
+    throw e
+  } finally {
+    if (isolated && !page.isClosed()) await dispatch(page, 'shell', 'close', { mode: 'quit' }).catch(() => {})
+    await Promise.race([exited, delay(5000, null, { ref: false })])
+    await browser?.close()
+    if (child.exitCode === null) {
+      child.kill()
+      if (!failed) throw Error('Zero did not exit cleanly')
+    }
+    if (!failed) assert.equal(child.exitCode, 0)
+  }
+}
+
+const send = async (page, text) => {
+  const input = page.getByRole('textbox', { name: 'Message Codex' })
+  await input.fill(text)
+  await page.getByRole('button', { name: 'Send message', exact: true }).click()
+}
+const state = async page => (await dispatch(page, 'session', 'snapshot')).threads[0]?.status
+const message = (page, text) => page.getByTestId('message').filter({ hasText: text })
+const confirmAccount = async (page, theme) => {
+  const sidebar = page.getByRole('button', { name: 'Show sidebar' })
+  if (await sidebar.isVisible()) await sidebar.click()
+  await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  await page.getByRole('button', { name: /^(Connect|Refresh)$/ }).click()
+  await expect.poll(async () => (await dispatch(page, 'session', 'snapshot')).models[0]?.model, { timeout: 15000 }).toBe('zero-local')
+  await page.getByRole('dialog').getByRole('button', { name: 'Workspace' }).click()
+  await page.getByRole('combobox', { name: 'Appearance' }).selectOption(theme)
+  await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
+  await page.getByRole('dialog').getByRole('button', { name: 'Close', exact: true }).click()
+  const hide = page.getByRole('button', { name: 'Hide navigation' })
+  if (await hide.isVisible()) await page.getByRole('button', { name: 'Hide sidebar' }).click()
+}
+
+async function journey() {
+  let threadId
+  await launch('initial', async page => {
+    await confirmAccount(page, 'light')
+    await page.getByRole('button', { name: 'Start a scratch task', exact: true }).click()
+    await page.getByRole('textbox', { name: 'Scratch folder name' }).fill('Offline tests')
+    await page.getByRole('button', { name: 'Create folder' }).click()
+    await page.getByRole('combobox', { name: 'Permission scope' }).waitFor()
+    threadId = (await dispatch(page, 'session', 'snapshot')).threads[0].id
+    await send(page, 'Review fixtures')
+    await expect(page.getByText('echo fixture', { exact: true })).toBeVisible()
+    await expect(message(page, 'Streaming the preview.')).toBeVisible()
+    assert.equal(await state(page), 'waiting')
+    await page.screenshot({ path: join(root, 'approval.png') })
+    await page.getByRole('button', { name: 'Allow once' }).click()
+    await expect(message(page, 'Approval accepted.')).toBeVisible()
+    await expect.poll(() => state(page)).toBe('completed')
+    await send(page, 'Hold until stopped')
+    await expect(message(page, 'Ready for interruption.')).toBeVisible()
+    await page.getByRole('combobox', { name: 'Delivery' }).selectOption('steer')
+    const input = page.getByRole('textbox', { name: 'Message Codex' })
+    await input.fill('Steer this active task')
+    await page.getByRole('button', { name: 'Steer current turn' }).click()
+    await expect(message(page, 'Steer this active task')).toBeVisible()
+    await page.getByRole('combobox', { name: 'Delivery' }).selectOption('queue')
+    await input.fill('Do not silently repeat this')
+    await page.getByRole('button', { name: 'Queue message' }).click()
+    await expect.poll(async () => (await dispatch(page, 'session', 'snapshot')).queue.length).toBe(1)
+    await page.getByRole('button', { name: 'Stop run' }).click()
+    await expect.poll(() => state(page)).toBe('stopped')
+    assert.equal((await dispatch(page, 'session', 'snapshot')).queue[0].paused, true)
+    console.log('Passed streaming, approval, completion, steering, queue and interruption')
+  })
+  await launch('restart', async page => {
+    const data = await dispatch(page, 'session', 'snapshot')
+    assert.equal(data.activeId, threadId)
+    assert.equal(data.threads[0].status, 'stopped')
+    assert.deepEqual(data.requests, [])
+    assert.equal(data.queue[0].paused, true)
+    await expect(message(page, 'Approval accepted.')).toBeVisible()
+    await expect(message(page, 'Ready for interruption.')).toBeVisible()
+    await confirmAccount(page, 'dark')
+    await send(page, 'Resume work')
+    await expect(message(page, 'History resumed safely.')).toBeVisible()
+    await expect.poll(() => state(page)).toBe('completed')
+    await page.screenshot({ path: join(root, 'restart.png') })
+    const scope = page.getByRole('combobox', { name: 'Permission scope' })
+    await scope.selectOption('read')
+    await expect.poll(async () => (await dispatch(page, 'session', 'snapshot')).threads[0].readOnly).toBe(true)
+    await send(page, 'Review fixtures with restricted permissions')
+    await expect(page.getByRole('button', { name: 'Decline' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Allow once' })).toHaveCount(0)
+    await page.getByRole('button', { name: 'Decline' }).click()
+    await expect(message(page, 'The command was declined.')).toBeVisible()
+    await expect.poll(() => state(page)).toBe('completed')
+    console.log('Passed read-only scope, safe decline and dark appearance')
+    await send(page, 'Disconnect mid-turn')
+    await expect.poll(() => state(page)).toBe('needsReview')
+    await expect(page.getByRole('button', { name: 'Check with Codex' })).toBeVisible()
+    await page.screenshot({ path: join(root, 'disconnect.png') })
+  })
+  await launch('recovery', async page => {
+    assert.equal(await state(page), 'needsReview')
+    await expect(page.getByRole('button', { name: 'Check with Codex' })).toBeVisible()
+    assert.equal((await dispatch(page, 'session', 'snapshot')).queue[0].paused, true)
+  })
+  const records = (await readFile(join(home, 'fixture.log'), 'utf8')).trim().split('\n').map(x => JSON.parse(x))
+  const calls = method => records.filter(r => r.method === method)
+  assert.equal(calls('thread/start').length, 1)
+  assert.equal(calls('thread/resume').length, 4)
+  assert.equal(calls('turn/start').length, 5)
+  assert.equal(calls('turn/steer').length, 1)
+  assert.equal(calls('turn/interrupt').length, 1)
+  assert.deepEqual(calls('decision').map(x => x.decision), ['accept', 'decline'])
+  console.log('Passed durable history, same-thread continuation and no replay')
+}
+
+let ok = false
+try {
+  preflight()
+  await writeFile(join(home, 'fixture.log'), '')
+  if (!values['self-test']) await journey()
+  ok = true
+} finally {
+  await rm(codex, { force: true, maxRetries: 5 })
+  if (ok && !values.keep && dirname(root) === tmpdir()) {
+    await rm(root, { recursive: true, maxRetries: 5, retryDelay: 250 })
+  } else console.log('Disposable evidence directory:', root)
+}

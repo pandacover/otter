@@ -1,0 +1,263 @@
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, WebviewWindowBuilder,
+};
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
+
+pub struct Desktop {
+    pub dir: PathBuf,
+    pub bench: Option<PathBuf>,
+    pub quitting: AtomicBool,
+    pub ready: AtomicBool,
+    pub tray: AtomicBool,
+    focus: Mutex<Option<String>>,
+}
+
+impl Desktop {
+    pub fn new(dir: PathBuf, bench: Option<PathBuf>) -> Self {
+        Self {
+            dir,
+            bench,
+            quitting: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
+            tray: AtomicBool::new(false),
+            focus: Mutex::default(),
+        }
+    }
+}
+
+pub fn open(app: &AppHandle, thread: Option<String>) -> tauri::Result<()> {
+    let state = app.state::<Desktop>();
+    if let Some(win) = app.get_webview_window("main") {
+        win.unminimize()?;
+        win.show()?;
+        win.set_focus()?;
+        if thread.is_some() {
+            if state.ready.load(Ordering::SeqCst) {
+                win.emit("zero:shell", json!({"kind":"focus","threadId":thread}))?;
+            } else {
+                *state.focus.lock().unwrap() = thread;
+            }
+        }
+        return Ok(());
+    }
+    state.tray.store(false, Ordering::SeqCst);
+    state.ready.store(false, Ordering::SeqCst);
+    *state.focus.lock().unwrap() = thread;
+    let mut config = app.config().app.windows[0].clone();
+    if std::env::var("ZERO_BENCH").as_deref() == Ok("B") {
+        config.url = tauri::WebviewUrl::App("blank.html".into());
+    }
+    WebviewWindowBuilder::from_config(app, &config)?
+        // Prefer compact V8 code and heaps for the conversation surface.
+        // Preview pages run in their own environment with the normal runtime policy.
+        .additional_browser_args("--js-flags=--optimize-for-size")
+        .on_navigation(|url| {
+            let origin = url.origin().ascii_serialization();
+            origin == "http://tauri.localhost"
+                || origin == "https://tauri.localhost"
+                || (cfg!(debug_assertions) && origin == "http://127.0.0.1:1420")
+        })
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+        .build()?;
+    Ok(())
+}
+
+pub fn activate(app: &AppHandle, thread: Option<String>) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Err(e) = open(&handle, thread) {
+            handle
+                .dialog()
+                .message(e.to_string())
+                .title("Could not open Zero")
+                .show(|_| {});
+        }
+    });
+}
+
+pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "open", "Open Zero", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Zero", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &quit])?;
+    TrayIconBuilder::with_id("zero")
+        .icon(app.default_window_icon().expect("bundled icon").clone())
+        .tooltip("Zero")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray,event|{
+            if matches!(event,TrayIconEvent::Click{button:MouseButton::Left,button_state:MouseButtonState::Up,..}){
+                activate(tray.app_handle(),None);
+            }
+        })
+        .on_menu_event(|app,event|match event.id.as_ref(){
+            "open"=>activate(app,None),
+            "quit"=> {
+                if let Some(w)=app.get_webview_window("main") {let _=w.close();}
+                else if crate::busy(app) {
+                    let handle=app.clone();
+                    app.dialog().message("Active work will stop and scheduled checks will pause until Zero reopens.")
+                        .title("Quit Zero?").buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom("Stop and quit".into(),"Cancel".into()))
+                        .show(move |confirmed|if confirmed {quit_app(&handle)});
+                } else {quit_app(app)}
+            }
+            _=>{}
+        })
+        .build(app)?;
+    Ok(())
+}
+
+pub fn quit_app(app: &AppHandle) {
+    if app.state::<Desktop>().quitting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    app.exit(0)
+}
+
+pub fn to_tray(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<Desktop>();
+    state.tray.store(true, Ordering::SeqCst);
+    if let Some(w) = app.get_webview_window("main") {
+        w.destroy().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub fn toast(
+    app: &AppHandle,
+    title: &str,
+    body: &str,
+    thread: Option<String>,
+) -> Result<(), String> {
+    let state = app.state::<Desktop>();
+    if state.bench.is_some()
+        || state.dir.join("notifications.off").exists()
+        || app
+            .get_webview_window("main")
+            .is_some_and(|w| w.is_focused().unwrap_or(false))
+    {
+        return Ok(());
+    }
+    let handle = app.clone();
+    tauri_winrt_notification::Toast::new(&app.config().identifier)
+        .title(title)
+        .text1(body)
+        .on_activated(move |_| {
+            activate(&handle, thread.clone());
+            Ok(())
+        })
+        .show()
+        .map_err(|e| e.to_string())
+}
+
+fn open_path(app: &AppHandle, path: &str, reveal: bool) -> Result<(), String> {
+    if !reveal && (path.starts_with("https://") || path.starts_with("http://")) {
+        let url = tauri::Url::parse(path).map_err(|_| "Invalid link")?;
+        return app
+            .opener()
+            .open_url(url.as_str(), None::<&str>)
+            .map_err(|e| e.to_string());
+    }
+    let file = Path::new(path);
+    if !file.is_absolute() || !file.exists() {
+        return Err("The path no longer exists.".into());
+    }
+    if reveal || file.is_dir() {
+        app.opener()
+            .reveal_item_in_dir(file)
+            .map_err(|e| e.to_string())
+    } else {
+        // Avoid ShellExecute on arbitrary files from a checkout.
+        let win = std::env::var_os("SystemRoot").ok_or("Windows directory unavailable.")?;
+        std::process::Command::new(PathBuf::from(win).join("System32/notepad.exe"))
+            .arg(file)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+pub async fn dispatch(app: AppHandle, action: &str, p: Value) -> Result<Value, String> {
+    let state = app.state::<Desktop>();
+    match action {
+        "version" => Ok(json!(app.package_info().version.to_string())),
+        "ready" => {
+            state.ready.store(true, Ordering::SeqCst);
+            let focus = state.focus.lock().unwrap().take();
+            let bench = std::env::var("ZERO_BENCH").ok();
+            if let Some(dir) = &state.bench {
+                crate::lab::ready(dir, &state.dir)?;
+            }
+            Ok(json!({"threadId":focus,"bench":bench,"smoke":crate::smoke_profile().is_some()}))
+        }
+        "close" => {
+            match p["mode"].as_str() {
+                Some("tray") => to_tray(&app)?,
+                Some("quit") => quit_app(&app),
+                Some("cancel") => {}
+                _ => return Err("Unknown close mode.".into()),
+            }
+            Ok(Value::Null)
+        }
+        "files" | "folder" => {
+            let folder = action == "folder";
+            tauri::async_runtime::spawn_blocking(move || {
+                let win = app.get_webview_window("main").ok_or("Window closed")?;
+                let picker = app.dialog().file().set_parent(&win);
+                if folder {
+                    Ok(json!(picker
+                        .blocking_pick_folder()
+                        .and_then(|f| f.into_path().ok())))
+                } else {
+                    Ok(json!(picker
+                        .blocking_pick_files()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|f| f.into_path().ok())
+                        .collect::<Vec<_>>()))
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        "reveal" | "open" => {
+            open_path(
+                &app,
+                p["path"].as_str().ok_or("Missing path")?,
+                action == "reveal",
+            )?;
+            Ok(Value::Null)
+        }
+        "notify" => {
+            toast(
+                &app,
+                p["title"].as_str().unwrap_or("Zero"),
+                p["body"].as_str().unwrap_or("Task updated"),
+                p["threadId"].as_str().map(str::to_owned),
+            )?;
+            Ok(Value::Null)
+        }
+        "notifications" => {
+            let path = state.dir.join("notifications.off");
+            if p["enabled"] == true {
+                if path.exists() {
+                    std::fs::remove_file(path).map_err(|e| e.to_string())?
+                }
+            } else {
+                std::fs::write(path, []).map_err(|e| e.to_string())?
+            }
+            Ok(Value::Null)
+        }
+        _ => Err("Unknown desktop request.".into()),
+    }
+}

@@ -1,0 +1,193 @@
+use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use rusqlite::params;
+use sha2::{Digest, Sha256};
+use std::{fs, io::Read};
+
+const LIMIT: usize = 8 * 1024 * 1024;
+fn read(path: &Path) -> R<Vec<u8>> {
+    if !path.is_absolute() || !path.is_file() || path.is_symlink() {
+        return Err("Choose a regular file. The attachment may have moved.".into());
+    }
+    let mut buf = Vec::new();
+    fs::File::open(path)
+        .msg()?
+        .take(LIMIT as u64 + 1)
+        .read_to_end(&mut buf)
+        .msg()?;
+    if buf.len() > LIMIT || buf.is_empty() {
+        return Err("Choose a nonempty file up to 8 MiB.".into());
+    }
+    Ok(buf)
+}
+
+fn image(path: &Path, data: &[u8]) -> R<bool> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let ok = match ext.as_str() {
+        "png" => data.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "jpg" | "jpeg" => data.starts_with(b"\xff\xd8\xff"),
+        "webp" => data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP"),
+        _ => {
+            if data.len() > 256 * 1024 || data.contains(&0) || std::str::from_utf8(data).is_err() {
+                return Err(
+                    "Use PNG, JPEG or WebP up to 8 MiB, or UTF-8 text up to 256 KiB.".into(),
+                );
+            }
+            return Ok(false);
+        }
+    };
+    if !ok {
+        return Err("The image format doesn't match its extension.".into());
+    }
+    Ok(true)
+}
+
+pub(super) fn add(s: &mut Store, dir: &Path, p: &Value) -> R<Value> {
+    let (name, source, data) = if let Some(raw) = p["data"].as_str() {
+        if raw.len() > 12 * 1024 * 1024 {
+            return Err("Pasted image exceeds 8 MiB.".into());
+        }
+        let bytes = STANDARD
+            .decode(raw.strip_prefix("data:image/png;base64,").unwrap_or(raw))
+            .msg()?;
+        if bytes.len() > LIMIT {
+            return Err("Pasted image exceeds 8 MiB.".into());
+        }
+        ("Pasted image.png".to_string(), None, bytes)
+    } else {
+        let source = key(p, "path")?;
+        let path = Path::new(&source);
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("File name unavailable.")?
+            .to_owned();
+        if name.contains(':') {
+            return Err("Invalid file name.".into());
+        }
+        let bytes = read(path)?;
+        (name, Some(source), bytes)
+    };
+    let folder = dir.join("attachments").join(uid());
+    let path = folder.join(&name);
+    image(&path, &data)?;
+    let hash = format!("{:x}", Digest::finalize(Sha256::new_with_prefix(&data)));
+    let info = json!({"source":source,"hash":hash});
+    fs::create_dir_all(&folder).msg()?;
+    fs::write(&path, &data).msg()?;
+    s.db.execute(
+        "INSERT INTO files VALUES(?,?,?)",
+        params![path.to_string_lossy(), info.to_string(), now()],
+    )
+    .msg()?;
+    Ok(json!({"name":name,"bytes":data.len(),"path":path,"hash":hash}))
+}
+
+pub(super) fn input(s: &Store, p: &Value) -> R<Value> {
+    let mut input = vec![];
+    if let Some(text) = p["text"].as_str().filter(|s| !s.trim().is_empty()) {
+        if text.len() > 2 * 1024 * 1024 {
+            return Err("Message exceeds 2 MiB.".into());
+        }
+        input.push(json!({"type":"text","text":text}))
+    }
+    if !p["attachments"].is_null() {
+        let files = p["attachments"].as_array().ok_or("Invalid attachments.")?;
+        if files.len() > 8 {
+            return Err("Use up to eight attachments.".into());
+        }
+        for file in files {
+            let raw = file.as_str().ok_or("Invalid file path.")?;
+            let info: String =
+                s.db.query_row("SELECT hash FROM files WHERE path=?", [raw], |r| r.get(0))
+                    .map_err(|_| "Reattach this file before sending.")?;
+            let info: Value = serde_json::from_str(&info).msg()?;
+            let path = Path::new(raw);
+            let bytes = read(path)?;
+            if info["hash"] != format!("{:x}", Sha256::digest(&bytes))
+                || match info["source"].as_str() {
+                    Some(source) => read(Path::new(source))? != bytes,
+                    None => false,
+                }
+            {
+                return Err("An attachment changed. Review and reattach the file.".into());
+            }
+            if image(path, &bytes)? {
+                input.push(json!({"type":"localImage","path":raw}))
+            } else {
+                let text = String::from_utf8(bytes).msg()?;
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                input.push(json!({"type":"text","text":format!("Attached file {name}\n{text}")}))
+            }
+        }
+    }
+    if input.is_empty() {
+        return Err("Write a message or attach a file.".into());
+    }
+    Ok(Value::Array(input))
+}
+
+pub(super) fn preview(s: &Store, p: &Value) -> R<Value> {
+    let raw = key(p, "path")?;
+    let registered: String =
+        s.db.query_row("SELECT hash FROM files WHERE path=?", [&raw], |r| r.get(0))
+            .map_err(|_| "Unknown attachment.")?;
+    let info: Value = serde_json::from_str(&registered).msg()?;
+    let path = Path::new(&raw);
+    let bytes = read(path)?;
+    if info["hash"] != format!("{:x}", Sha256::digest(&bytes)) {
+        return Err("Attachment changed. Reattach it first.".into());
+    }
+    if image(path, &bytes)? {
+        let mime = if bytes.starts_with(&[137]) {
+            "png"
+        } else if bytes.starts_with(&[255]) {
+            "jpeg"
+        } else {
+            "webp"
+        };
+        Ok(json!({"data":format!("data:image/{mime};base64,{}",STANDARD.encode(bytes))}))
+    } else {
+        Ok(json!({"text":String::from_utf8(bytes).msg()?}))
+    }
+}
+
+pub(super) fn cleanup(s: &mut Store, dir: &Path) -> R<Value> {
+    let mut q =
+        s.db.prepare(
+            "SELECT path FROM files WHERE at<? AND path NOT IN (
+        SELECT value FROM threads,json_each(threads.attachments)
+        UNION SELECT value FROM stashes,json_each(stashes.attachments)
+        UNION SELECT value FROM messages,json_each(messages.extra,'$.attachments')
+        UNION SELECT value FROM queue,json_each(queue.body,'$.attachments'))",
+        )
+        .msg()?;
+    let paths = q
+        .query_map([now() - 86_400_000], |r| r.get::<_, String>(0))
+        .msg()?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .msg()?;
+    let mut count = 0;
+    for file in paths {
+        let path = Path::new(&file);
+        if path.parent().and_then(Path::parent) != Some(dir.join("attachments").as_path())
+            || path.parent().is_some_and(Path::is_symlink)
+        {
+            continue;
+        }
+        if path.exists() {
+            fs::remove_file(path).msg()?;
+        }
+        if let Some(folder) = path.parent() {
+            let _ = fs::remove_dir(folder);
+        }
+        s.db.execute("DELETE FROM files WHERE path=?", [file])
+            .msg()?;
+        count += 1;
+    }
+    Ok(json!({"removed":count}))
+}

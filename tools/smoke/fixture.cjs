@@ -1,0 +1,95 @@
+// Stdio-only Codex protocol fixture. No commands, files from the workspace, or
+// network requests are executed. The log records method names and IDs only.
+const assert = require('node:assert/strict')
+const { appendFileSync } = require('node:fs')
+const { join } = require('node:path')
+const { createInterface } = require('node:readline')
+const { randomUUID } = require('node:crypto')
+
+assert.deepEqual(process.argv.slice(2), ['--listen', 'stdio://'])
+assert.equal(process.cwd(), process.env.ZERO_SMOKE_DIR)
+const log = entry => appendFileSync(join(process.cwd(), 'fixture.log'), JSON.stringify(entry) + '\n')
+const send = frame => process.stdout.write(JSON.stringify(frame) + '\n')
+const reply = (id, result = {}) => send({ id, result })
+const event = (method, params) => send({ method, params })
+const model = {
+  id: 'zero-local', model: 'zero-local', displayName: 'Local fixture', isDefault: true,
+  defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium', description: 'Offline' }]
+}
+const threadId = 'smoke-native-thread'
+let turnId, cwd, itemId, requestId, readOnly
+const item = (method, props) => event(method, { threadId, turnId, ...props })
+const turn = status => ({ threadId, turn: { id: turnId, items: [], status, error: null } })
+const agent = text => ({ id: itemId, type: 'agentMessage', text })
+function conclude(text) {
+  item('item/completed', { item: agent(text) })
+  event('turn/completed', turn('completed'))
+}
+
+createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params, result } = JSON.parse(line)
+  log({ method: method || 'decision', id, threadId: params?.threadId, decision: result?.decision })
+  if (requestId && id === requestId && !method) {
+    assert.equal(result.decision, readOnly ? 'decline' : 'accept')
+    event('serverRequest/resolved', { threadId, requestId })
+    requestId = undefined
+    if (readOnly) return conclude('The command was declined.')
+    item('item/agentMessage/delta', { itemId, delta: ' Approval accepted.' })
+    return conclude('Streaming the preview. Approval accepted.')
+  }
+  switch (method) {
+    case 'initialize': return reply(id, { userAgent: 'zero/0.179.0 (Windows)', platformFamily: 'windows', platformOs: 'windows' })
+    case 'initialized': return
+    case 'account/read': return reply(id, { account: { type: 'chatgpt', email: 'fixture@example.invalid', planType: 'plus' }, requiresOpenaiAuth: true })
+    case 'model/list': return reply(id, { data: [model], nextCursor: null })
+    case 'account/rateLimits/read': return reply(id, { rateLimits: { primary: null, secondary: null } })
+    case 'thread/start':
+    case 'thread/resume':
+      if (method === 'thread/resume') assert.equal(params.threadId, threadId)
+      cwd = params.cwd
+      readOnly = params.sandbox === 'read-only'
+      return reply(id, {
+        thread: { id: threadId, cwd, turns: [] }, model: model.model, cwd,
+        sandbox: { type: params.sandbox === 'read-only' ? 'readOnly' : 'workspaceWrite' },
+        approvalPolicy: 'on-request', approvalsReviewer: 'user'
+      })
+    case 'turn/start': {
+      assert.equal(params.threadId, threadId)
+      const text = params.input.map(x => x.text).join(' ')
+      turnId = randomUUID()
+      itemId = randomUUID()
+      reply(id, turn('inProgress'))
+      event('turn/started', turn('inProgress'))
+      item('item/started', { item: agent('') })
+      if (text.includes('Hold until stopped')) {
+        return item('item/agentMessage/delta', { itemId, delta: 'Ready for interruption.' })
+      }
+      if (text.includes('Disconnect mid-turn')) {
+        item('item/agentMessage/delta', { itemId, delta: 'An unconfirmed operation.' })
+        setTimeout(() => process.exit(21), 350)
+        return
+      }
+      if (text.includes('Resume work')) return conclude('History resumed safely.')
+      assert(text.includes('Review fixtures'))
+      item('item/agentMessage/delta', { itemId, delta: 'Streaming ' })
+      item('item/agentMessage/delta', { itemId, delta: 'the preview.' })
+      requestId = randomUUID()
+      return send({
+        method: 'item/commandExecution/requestApproval', id: requestId,
+        params: {
+          threadId, turnId, itemId: randomUUID(), cwd, command: 'echo fixture',
+          availableDecisions: ['accept','decline','cancel'], reason: 'Exercise a local approval.'
+        }
+      })
+    }
+    case 'turn/interrupt':
+      assert.equal(params.turnId, turnId)
+      reply(id)
+      return event('turn/completed', turn('interrupted'))
+    case 'turn/steer':
+      assert.equal(params.expectedTurnId, turnId)
+      return reply(id, { turnId })
+    default:
+      if (id !== undefined) send({ id, error: { code: -32601, message: 'Fixture method not supported.' } })
+  }
+})
