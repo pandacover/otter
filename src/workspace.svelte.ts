@@ -22,6 +22,8 @@ export class Workspace {
   private reading?: Promise<void>
   private nonce = 0
   private selection: Promise<unknown> = Promise.resolve()
+  private saveTimer?: ReturnType<typeof setTimeout>
+  private pendingSelection?: string
   constructor(
     private prefs: Preferences,
     private notify: (text: string) => void,
@@ -89,10 +91,24 @@ export class Workspace {
     this.markRead()
     const current = this.thread
     if (!id || !current) return
-    this.prefs.collapsed = this.prefs.collapsed.filter((key) => key !== current.projectId)
+    if (this.prefs.collapsed.includes(current.projectId)) {
+      this.prefs.collapsed = this.prefs.collapsed.filter((key) => key !== current.projectId)
+    }
+    // A selection is a view preference. Never queue a synchronous SQLite
+    // commit ahead of reading the messages the developer just asked to see.
+    clearTimeout(this.saveTimer)
+    this.pendingSelection = id
+    this.saveTimer = setTimeout(() => void this.flushSelection(), 350)
+  }
+  flushSelection() {
+    clearTimeout(this.saveTimer)
+    const id = this.pendingSelection
+    this.pendingSelection = undefined
+    if (!id || !this.data.threads.some((t) => t.id === id)) return this.selection
     this.selection = this.selection
       .then(() => call('session', 'select', { threadId: id }))
       .catch((e) => this.notify(reason(e)))
+    return this.selection
   }
   append(threads: Thread[]) {
     const ids = new Set(threads.map((t) => t.id))

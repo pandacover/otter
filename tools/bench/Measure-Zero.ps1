@@ -136,7 +136,9 @@ if (!$StartupOnly) {
     $summary.worstP95MB = Get-ZeroQuantile @($runs | ForEach-Object { $_.idle.p95MB }) 1
     $summary.worstMeanCpuPercent = Get-ZeroQuantile @($runs | ForEach-Object { $_.idle.meanCpuPercent }) 1
     $summary.peakCombinedMB = Get-ZeroQuantile @($runs | ForEach-Object { $_.idle.peakCombinedMB }) 1
-    $summary.fullSampleWindow = $Trials -ge 5 -and $SampleSeconds -ge 120 -and $SettleSeconds -ge 60
+    $summary.lateSamples = ($runs | ForEach-Object { $_.idle.lateSamples; if ($Tray) { $_.tray.lateSamples } } | Measure-Object -Sum).Sum
+    $summary.fullSampleWindow = $summary.lateSamples -eq 0 -and $Trials -ge 5 -and $SampleSeconds -ge 120 -and $SettleSeconds -ge 60
+    $miss = $miss -or $summary.lateSamples -gt 0
     $miss = $miss -or $summary.worstP95MB -ge 80 -or $summary.worstMeanCpuPercent -ge 0.1
     if ($Tray) {
         $summary.trayWorstP95MB = Get-ZeroQuantile @($runs | ForEach-Object { $_.tray.p95MB }) 1

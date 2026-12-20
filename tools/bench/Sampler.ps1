@@ -104,12 +104,27 @@ function Measure-ZeroIdle($Process, [string] $Profile, [string] $State, [string]
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $cpu = 0L
     $prior = @{}
+    $late = 0
+    $offset = 0L
     # Baseline CPU at t=0, then one memory observation and one CPU delta per second.
     for ($i = 0; $i -le $Seconds; $i++) {
-        $remaining = 1000 * $i - $clock.ElapsedMilliseconds
+        $remaining = 1000 * $i + $offset - $clock.ElapsedMilliseconds
         if ($remaining -gt 0) { [Threading.Thread]::Sleep([int]$remaining) }
-        if ($remaining -lt -1000) { throw 'Sampling fell more than one second behind' }
-        $sample = Get-ZeroSample $Process $Profile $State
+        # Preserve diagnostic evidence after a host stall. Never use a delayed
+        # run to certify a gate or try to catch up with back-to-back samples.
+        if ($remaining -lt -1000) {
+            $late++
+            $offset -= $remaining
+        }
+        try {
+            $sample = Get-ZeroSample $Process $Profile $State
+        } catch {
+            # WebView2 can replace a GPU process between inventory and sampling.
+            # Only retry an exited PID. Rebuild the entire inventory, never skip a row.
+            if ($_.Exception.Message -notmatch 'Unable to classify WebView2 PID (\d+)$') { throw }
+            if (Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue) { throw }
+            $sample = Get-ZeroSample $Process $Profile $State
+        }
         $now = $clock.Elapsed.TotalSeconds
         if ($i -eq 0) { $start = $now }
         foreach ($p in $sample.processes) {
@@ -127,11 +142,12 @@ function Measure-ZeroIdle($Process, [string] $Profile, [string] $State, [string]
     $limit = if ($State -eq 'tray') { 20 } else { 80 }
     [pscustomobject]@{
         state = $State
+        lateSamples = $late
         seconds = $now - $start
         medianMB = Get-ZeroQuantile $samples.privateMB 0.5
         p95MB = $p95
         peakCombinedMB = Get-ZeroQuantile $samples.combinedMB 1
         meanCpuPercent = $cpuPct
-        withinLimits = $p95 -lt $limit -and $cpuPct -lt 0.1
+        withinLimits = $late -eq 0 -and $p95 -lt $limit -and $cpuPct -lt 0.1
     }
 }

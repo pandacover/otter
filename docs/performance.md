@@ -2,6 +2,8 @@
 
 Measure the same release binary in each mode. The [performance plan](../IMPLEMENTATION_PLAN.md#performance-lab) defines the product gates. Short runs detect instrumentation failures. They cannot certify a release.
 
+The sampler rechecks the entire inventory when Windows reports a WebView2 process that exited during enumeration. Other missing process data still invalidates the run. A host stall over one second increments `lateSamples` and disqualifies that run from passing, while preserving the remaining measurements for diagnosis.
+
 ## Prepare
 
 Use 64-bit Windows PowerShell 5.1, an updated Windows 11 host and the installed WebView2 runtime. The memory sampler needs [PROCESS_MEMORY_COUNTERS_EX2](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2). The latency tool also needs Node, the project's locked JavaScript dependencies and Microsoft Edge for its optional self-test. Run from the repository root.

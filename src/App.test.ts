@@ -3,8 +3,9 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte'
 import { tick } from 'svelte'
 import App from './App.svelte'
+import { Workspace } from './workspace.svelte'
 import { call, on } from './bridge'
-import { initial, bindingError, keys, type Snapshot, type Thread, type SessionEvent } from './session'
+import { initial, bindingError, keys, preferences, type Snapshot, type Thread, type SessionEvent } from './session'
 
 vi.mock('./bridge', () => ({ call: vi.fn(), on: vi.fn() }))
 vi.mock('lucide-svelte', async () => {
@@ -137,6 +138,28 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+it('coalesces rapid navigation and persists the final selection before close', async () => {
+  vi.useFakeTimers()
+  try {
+    const workspace = new Workspace(preferences(), vi.fn())
+    workspace.data = { ...state, threads: [sample, { ...sample, id: 'b' }] }
+    workspace.select('b')
+    workspace.select('a')
+    await vi.advanceTimersByTimeAsync(250)
+    expect(actions('select')).toHaveLength(0)
+    expect(workspace.active).toBe('a')
+    await vi.advanceTimersByTimeAsync(150)
+    expect(actions('select')).toEqual([['session', 'select', { threadId: 'a' }]])
+    workspace.select('b')
+    await workspace.flushSelection()
+    await vi.advanceTimersByTimeAsync(500)
+    expect(actions('select')).toHaveLength(2)
+    expect(actions('select')[1][2]).toEqual({ threadId: 'b' })
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
 it('paints a usable offline workspace and suppresses benchmark reconnection', async () => {
   bench = 'C'
   state.threads = [{ ...sample, nativeId: 'saved' }]
@@ -201,7 +224,7 @@ it('prompts before closing a busy window and shows a single sidebar row', async 
   await tick()
   expect(actions('close')).toHaveLength(0)
   await fireEvent.click(screen.getByText('Keep running'))
-  expect(actions('close')[0][2]).toEqual({ mode: 'tray' })
+  await waitFor(() => expect(actions('close')).toEqual([['shell', 'close', { mode: 'tray' }]]))
 })
 
 it('reloads history on a gap and sends one private notification per terminal transition', async () => {

@@ -327,7 +327,7 @@
     if (closing) return
     closing = true
     try {
-      if (mode !== 'cancel') await composer.flush()
+      if (mode !== 'cancel') await Promise.all([composer.flush(), workspace.flushSelection()])
       await call('shell', 'close', { mode })
       if (mode === 'cancel') {
         dismiss()
