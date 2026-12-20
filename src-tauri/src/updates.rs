@@ -48,17 +48,21 @@ impl Drop for Handoff<'_> {
 async fn available(app: &AppHandle) -> Result<Option<Update>, String> {
     let updater = app
         .updater_builder()
-        .timeout(Duration::from_secs(20))
+        // A single unreachable release CDN address can consume more than
+        // 20 seconds on Windows. Allow the client to try the next address.
+        .timeout(Duration::from_secs(90))
         // Tauri's default hook hides all windows and drops the tray before
         // ShellExecuteW reports success. Leave them intact on launch failure.
         // Windows exits the process immediately after a successful handoff.
         .on_before_exit(|| {})
         .build()
         .map_err(|_| "The update configuration is invalid.")?;
-    let result = updater
-        .check()
-        .await
-        .map_err(|_| "Could not read Zero’s release feed. Check your connection and try again.")?;
+    let result = updater.check().await.map_err(|error| match error {
+        tauri_plugin_updater::Error::Reqwest(e) if e.is_timeout() => {
+            "GitHub took too long to respond. Check your connection and try again."
+        }
+        _ => "Could not read Zero’s release feed. Check your connection and try again.",
+    })?;
     if let Some(update) = &result {
         if !valid_asset(&update.version, update.download_url.as_str()) {
             return Err("Unexpected Windows installer location. Update cancelled.".into());
