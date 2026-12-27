@@ -37,8 +37,8 @@ pub(super) fn spec() -> Value {
             "angle":{"type":"string","enum":["front","side","top","iso","camera"],
                 "description":"Front, side, top and iso preview geometry. Camera renders the whole scene from its active camera at up to 512 px. Headless only for camera, omit name."},
             "stamp":{"type":"string"},"epoch":{"type":"string"},"apply":{"type":"boolean"},
-            "tool":{"type":"string","enum":["modeling","rigging","layers","shader"]},
-            "params":{"type":"object","description":"Study accepts optional index/element or bone/target. For create, use the settings and token from study. No host or routing fields."},
+            "tool":{"type":"string","enum":["modeling","rigging","layers","shader","capture","evaluation"]},
+            "params":{"type":"object","description":"Study accepts optional index/element or bone/target. Evaluation needs target and goal (match or reveal). Capture uses the owner’s extracted motion. For create, use the settings and token from study. No host or routing fields."},
             "edit":edit,
             "variants":{"type":"array","minItems":2,"maxItems":4,"items":{
                 "type":"object","additionalProperties":false,"required":["label","edit"],
@@ -122,6 +122,8 @@ enum Tool {
     Rigging,
     Layers,
     Shader,
+    Capture,
+    Evaluation,
 }
 
 impl Tool {
@@ -130,6 +132,8 @@ impl Tool {
             Self::Modeling => "move(element,index,delta XYZ), subdivide(index edge), extrude(index face,amount), normals(), repair(distance), weight(index vertex,group,weight,radius,normalize). Element is vertex, edge or face.",
             Self::Rigging => "Study with bone and target. ik(bone,target,chain,strength), fk(bone), plant(bone,chain,start,end), grip(target armature,bone,offset XYZ,rotation degrees XYZ), release(), separate(target mesh,axis,gap), volume(preserved).",
             Self::Layers => "push(), duplicate(index), mix(index,influence,blend,mute), remove(index), offset(name,start,peak,end,value XYZ,optional bone).",
+            Self::Capture => "Study the rig after the owner extracts a clip. retarget(start frame,mapping of roles to bones,smoothing 0..0.9,heading degrees).",
+            Self::Evaluation => "Study with target mesh, goal match or reveal, optional maxMove and scale. correct(target,goal,maxMove,scale) with the same settings.",
             Self::Shader => "shader with the full graph fields copied into params. Source is checker, gradient or noise. Replaces the active material with a new graph.",
         }
     }
@@ -695,7 +699,17 @@ pub(super) async fn execute(app: Option<&AppHandle>, call: &Call, args: Value) -
         return Err("No Blender link for this task. Connect Blender in Studio first.".into());
     }
     match action {
-        Action::Study { name, tool, params } => {
+        Action::Study {
+            name,
+            tool,
+            mut params,
+        } => {
+            if matches!(tool, Tool::Capture) {
+                params.remove("preview");
+            }
+            if matches!(tool, Tool::Evaluation) {
+                params.insert("images".into(), json!(false));
+            }
             let mut cmd = command(&scene, "study", Some(&name))?;
             cmd["tool"] = json!(tool);
             cmd["params"] = Value::Object(params);

@@ -20,7 +20,7 @@ export type ShaderGraph = {
   source:'checker'|'gradient'|'noise';a:string;b:string;scale:number;split:number
   roughness:number;metallic:number;bump:number;linkColor:boolean;linkRoughness:boolean;linkNormal:boolean
 }
-export type CreationTool = 'modeling'|'rigging'|'layers'|'shader'
+export type CreationTool = 'modeling'|'rigging'|'layers'|'shader'|'capture'|'evaluation'
 export type Item = Partial<Transform> & {
   shader?:{material:string;graph:ShaderGraph}[]|null
   name:string;uid:number;type:string;vertices:number;bones:number;modifiers:string[];materials:string[]

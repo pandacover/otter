@@ -26,10 +26,12 @@ view = helper("view")
 merge = helper("merge")
 merge.edits = edits
 incremental = helper("incremental")
-workbench = {name: helper(name) for name in ("modeling", "rigging", "layers", "shader")}
+workbench = {name: helper(name) for name in ("modeling", "rigging", "layers", "shader", "evaluation", "capture")}
 workbench["layers"].edits = edits
+workbench["evaluation"].view = view
 source_path = os.environ.pop("ZERO_SOURCE_PATH", "") if bpy.app.background else ""
 folder = Path(globals().get("ZERO_LINK") or os.environ.pop("ZERO_BLENDER_LINK"))
+workbench["capture"].folder = folder
 # Only one Blender process can accept this session.
 (folder / "claim").touch(exist_ok=False)
 snapshot = ""
@@ -316,6 +318,7 @@ def execute(cmd):
         c.view_layer.objects.active = obj
         return
     if op in ("study", "create"):
+        workbench["capture"].ticket = ticket
         require_idle(c)
         obj = edits.resolve(cmd)
         module = workbench.get(cmd.get("tool"))

@@ -230,7 +230,13 @@ fn open_path(app: &AppHandle, path: &str, reveal: bool) -> Result<(), String> {
 pub async fn dispatch(app: AppHandle, action: &str, p: Value) -> Result<Value, String> {
     let state = app.state::<Desktop>();
     match action {
-        "version" => Ok(json!(app.package_info().version.to_string())),
+        "version" => {
+            let version = app.package_info().version.to_string();
+            Ok(json!(match option_env!("ZERO_BUILD_COMMIT") {
+                Some(commit) => format!("{version} · {commit}"),
+                None => version,
+            }))
+        }
         "ready" => {
             state.ready.store(true, Ordering::SeqCst);
             let focus = state.focus.lock().unwrap().take();

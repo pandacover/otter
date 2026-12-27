@@ -19,9 +19,12 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 mod assets;
+mod capture;
 mod checkpoints;
 mod collab;
+mod godot;
 pub(crate) mod memory;
+mod recipes;
 pub(crate) mod workflow;
 use base64::{engine::general_purpose::STANDARD, Engine};
 pub(crate) use collab::{agent, proposed};
@@ -69,6 +72,7 @@ struct Link {
     pending: Mutex<Option<String>>,
     cache: Mutex<Option<Cache>>,
     collab: Mutex<collab::Collaboration>,
+    godot: Mutex<godot::State>,
     recovery_due: Mutex<Option<Instant>>,
     queue: Arc<tokio::sync::Mutex<()>>,
 }
@@ -218,6 +222,11 @@ fn start_session(
         ("rigging.py", include_str!("../../tools/blender/rigging.py")),
         ("layers.py", include_str!("../../tools/blender/layers.py")),
         ("shader.py", include_str!("../../tools/blender/shader.py")),
+        ("capture.py", include_str!("../../tools/blender/capture.py")),
+        (
+            "evaluation.py",
+            include_str!("../../tools/blender/evaluation.py"),
+        ),
     ] {
         fs::write(file(name), source)?;
     }
@@ -291,6 +300,7 @@ fn start_session(
         pending: Mutex::new(None),
         cache: Mutex::new(None),
         collab: Mutex::default(),
+        godot: Mutex::default(),
         recovery_due: Mutex::default(),
         queue: Arc::default(),
     });
@@ -687,6 +697,12 @@ fn dispatch(thread: &str, payload: Value) -> Result<Value> {
         return Ok(json!({"phase":"offline"}));
     }
     link.check(thread, payload["session"].as_str().unwrap_or_default())?;
+    if op == "godot" {
+        return godot::dispatch(&link, &payload);
+    }
+    if op == "captureVideo" {
+        return capture::extract(&link, &payload);
+    }
     if op == "create" {
         // Structural edits cannot be reversed by restoring a single channel.
         // Save the whole scene first. Blender checks the exact target again

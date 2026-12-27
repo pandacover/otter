@@ -96,7 +96,10 @@ async fn dispatch(
                     .then(|| payload["guests"].as_array())
                     .flatten();
                 let project = session::studio_task(&id, guests.map(Vec::as_slice)).await?;
-                if matches!(action.as_str(), "memory" | "saveMemory" | "savePins") {
+                if matches!(
+                    action.as_str(),
+                    "memory" | "saveMemory" | "savePins" | "templates" | "saveTemplates"
+                ) {
                     return studio::memory::call(project, &id, &action, payload).await;
                 }
             }
