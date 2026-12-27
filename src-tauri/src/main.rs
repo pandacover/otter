@@ -5,19 +5,59 @@ mod git;
 mod lab;
 mod lease;
 mod session;
+mod studio;
 mod updates;
 mod visual;
 
 use desktop::Desktop;
 use serde_json::{json, Value};
-use std::{path::Path, sync::atomic::Ordering};
+use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Emitter, Listener, Manager, RunEvent, WindowEvent};
 
 fn can_exit(_: &AppHandle) -> bool {
     !lease::active() && !session::active() && !automation::running()
 }
 fn busy(app: &AppHandle) -> bool {
-    !can_exit(app) || automation::active()
+    !can_exit(app) || automation::active() || studio::active()
+}
+
+// Keep large model buffers out of serde_json, the task journal and base64.
+#[tauri::command]
+async fn studio_preview(
+    window: tauri::WebviewWindow,
+    thread_id: String,
+    session: String,
+    snapshot: String,
+) -> Result<tauri::ipc::Response, String> {
+    if window.label() != "main" || window.state::<Desktop>().quitting.load(Ordering::SeqCst) {
+        return Err("Studio is unavailable.".into());
+    }
+    studio::preview(&thread_id, &session, &snapshot)
+        .await
+        .map(tauri::ipc::Response::new)
+}
+
+#[tauri::command]
+async fn studio_sample(
+    window: tauri::WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+) -> Result<Value, String> {
+    if window.label() != "main" || window.state::<Desktop>().quitting.load(Ordering::SeqCst) {
+        return Err("Studio is unavailable.".into());
+    }
+    let id = request
+        .headers()
+        .get("x-zero-thread")
+        .and_then(|s| s.to_str().ok())
+        .ok_or("Missing task.")?;
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Expected a binary model.".into());
+    };
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err("Sample too large.".into());
+    }
+    session::studio_task(id, None).await?;
+    studio::import(id, bytes.clone()).await
 }
 
 #[tauri::command]
@@ -41,20 +81,25 @@ async fn dispatch(
         "session" => session::dispatch(app, dir, action, payload).await,
         "automation" => automation::dispatch(app, dir, action, payload).await,
         "git" => {
-            if matches!(action.as_str(), "before" | "after") {
+            if matches!(action.as_str(), "before" | "after") || action.starts_with("rewind") {
                 return Err("Snapshots are managed by the engine.".into());
             }
-            let _guard = if matches!(
-                action.as_str(),
-                "stage" | "unstage" | "commit" | "restore" | "remove" | "push" | "pr"
-            ) {
-                Some(lease::acquire(Path::new(
-                    payload["cwd"].as_str().ok_or("Missing workspace")?,
-                ))?)
-            } else {
-                None
-            };
             git::dispatch(app, dir, action, payload).await
+        }
+        "studio" => {
+            let id = payload["threadId"]
+                .as_str()
+                .ok_or("Missing task.")?
+                .to_owned();
+            if !matches!(action.as_str(), "status" | "disconnect") {
+                let guests = (action == "collab")
+                    .then(|| payload["guests"].as_array())
+                    .flatten();
+                session::studio_task(&id, guests.map(Vec::as_slice)).await?;
+            }
+            let mut body = payload;
+            body["op"] = Value::String(action);
+            studio::call(&id, body).await
         }
         "visual" => visual::dispatch(app, dir, action, payload).await,
         "updates" => updates::dispatch(app, dir, action, payload).await,
@@ -86,6 +131,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         session::init(app.handle(), &dir)?;
         automation::init(app.handle(), &dir)?;
     }
+    studio::init(app.handle().clone());
     desktop::setup_tray(app.handle())?;
     let handle = app.handle().clone();
     app.listen("zero:automation", move |event| {
@@ -139,6 +185,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() {
+    if session::run_helper() {
+        return;
+    }
     if std::env::var("ZERO_BENCH").as_deref() == Ok("A") {
         if let Ok(Some(dir)) = lab::profile() {
             if lab::marker(&dir, "ready", json!({})).is_ok() {
@@ -159,7 +208,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![dispatch])
+        .invoke_handler(tauri::generate_handler![dispatch, studio_preview, studio_sample])
         .on_page_load(|webview, payload| {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
                 && std::env::var("ZERO_BENCH").as_deref() == Ok("B")
@@ -184,7 +233,7 @@ fn main() {
                         api.prevent_close();
                         let _ = window.emit(
                             "zero:shell",
-                            json!({"kind":"close","busy":busy(window.app_handle())}),
+                            json!({"kind":"close","busy":busy(window.app_handle()),"studio":studio::active()}),
                         );
                     } else if busy(window.app_handle()) {
                         api.prevent_close();
@@ -205,6 +254,7 @@ fn main() {
             api, code: None, ..
         } if app.state::<Desktop>().tray.load(Ordering::SeqCst) => api.prevent_exit(),
         RunEvent::Exit if std::env::var("ZERO_BENCH").as_deref() != Ok("B") => {
+            studio::shutdown();
             automation::shutdown();
             session::shutdown();
         }

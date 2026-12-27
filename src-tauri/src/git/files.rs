@@ -1,6 +1,6 @@
 use super::*;
 
-fn linked(meta: &fs::Metadata) -> bool {
+pub(super) fn linked(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -12,15 +12,23 @@ fn linked(meta: &fs::Metadata) -> bool {
 }
 
 pub(super) fn resolve(root: &Path, name: &str) -> Result<PathBuf> {
+    resolve_with_metadata(root, name).map(|(path, _)| path)
+}
+
+pub(super) fn valid_path(name: &str) -> bool {
+    name.split('/').all(|part| {
+        !matches!(part, "" | "." | "..")
+            && !part.eq_ignore_ascii_case(".git")
+            && !part.contains(['\\', ':', '\0'])
+            && !part.ends_with([' ', '.'])
+    })
+}
+
+fn resolve_with_metadata(root: &Path, name: &str) -> Result<(PathBuf, fs::Metadata)> {
+    ensure!(valid_path(name), "Invalid workspace path");
     let mut path = root.to_owned();
+    let mut leaf = None;
     for part in name.split('/') {
-        ensure!(
-            !matches!(part, "" | "." | "..")
-                && !part.eq_ignore_ascii_case(".git")
-                && !part.contains(['\\', ':', '\0'])
-                && !part.ends_with([' ', '.']),
-            "Invalid workspace path"
-        );
         path.push(part);
         let metadata = fs::symlink_metadata(&path)
             .context("File missing or inaccessible. Refresh the workspace.")?;
@@ -28,23 +36,41 @@ pub(super) fn resolve(root: &Path, name: &str) -> Result<PathBuf> {
             !linked(&metadata),
             "Links and reparse points cannot be inspected."
         );
+        leaf = Some(metadata);
     }
     ensure!(canonical(&path)?.starts_with(root), "Outside workspace");
-    Ok(path)
+    Ok((path, leaf.context("Invalid workspace path")?))
 }
 
 pub(super) fn read_path(root: &Path, name: &str) -> Result<Vec<u8>> {
-    let path = resolve(root, name)?;
-    let meta = path.metadata()?;
+    let (file, size) = open_regular(root, name)?;
+    read_opened(file, size)
+}
+
+pub(super) fn open_regular(root: &Path, name: &str) -> Result<(fs::File, usize)> {
+    // The final component was already inspected for links. Use that stat for
+    // sizing, and still bound the actual read in case the file grows.
+    let (path, meta) = resolve_with_metadata(root, name)?;
     ensure!(meta.is_file(), "Only regular files are supported.");
     ensure!(
         meta.len() <= MAX_FILE as u64,
         "File larger than 1 MiB. Open externally."
     );
-    let mut data = vec![];
-    fs::File::open(path)?
-        .take(MAX_FILE as u64 + 1)
-        .read_to_end(&mut data)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        // Do not follow a leaf replaced with a link between inspection and open.
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    Ok((options.open(path)?, meta.len() as usize))
+}
+
+pub(super) fn read_opened(file: fs::File, size: usize) -> Result<Vec<u8>> {
+    let mut data = Vec::with_capacity(size);
+    file.take(MAX_FILE as u64 + 1).read_to_end(&mut data)?;
     ensure!(
         data.len() <= MAX_FILE,
         "File grew beyond 1 MiB. Open externally."
@@ -168,7 +194,8 @@ fn view(dir: &Path, root: &Path, p: &Value) -> Result<Value> {
             ensure!(!binary(&data), "Binary or non-UTF-8 file. Open externally.");
             (String::new(), String::from_utf8(data)?)
         }
-        "turn" => {
+        "branch" | "commit" => revisions::diff(root, p)?,
+        "turn" | "live" => {
             let db = database(dir)?;
             (state(root)?.head, checkpoints::diff(&db, root, p)?)
         }
@@ -210,7 +237,13 @@ fn view(dir: &Path, root: &Path, p: &Value) -> Result<Value> {
         text.len() <= 2 * MAX_FILE,
         "Diff exceeds 2 MiB. Inspect externally."
     );
-    let live = read_path(root, name).ok().map(hash);
+    // The plain-file viewer already has the exact live UTF-8 bytes. Diffs
+    // still need a separate fingerprint of the current checkout.
+    let live = if mode == "file" {
+        Some(hash(text.as_bytes()))
+    } else {
+        read_path(root, name).ok().map(hash)
+    };
     let revision = hash(serde_json::to_vec(&(name, mode, &head, &text, live))?);
     Ok(json!({"text":text,"revision":revision,"head":head}))
 }
@@ -237,7 +270,7 @@ pub(super) fn handle(dir: &Path, root: &Path, action: &str, p: &Value) -> Result
             let path = resolve(root, field(p, "path")?)?;
             if action == "open" {
                 ensure!(path.is_file(), "Choose a regular file");
-                program("notepad.exe", root).arg(path).spawn()?;
+                crate::desktop::open_editor(&path, "notepad", None).map_err(anyhow::Error::msg)?;
             } else {
                 program("explorer.exe", root)
                     .arg("/select,")

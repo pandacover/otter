@@ -1,7 +1,8 @@
 <script module lang="ts">
   type Tab = 'Changes' | 'Files' | 'Git' | 'Worktrees' | 'PRs'
-  type Mode = 'file' | 'turn' | 'staged' | 'unstaged'
-  type Target = { path: string; mode: Mode; id?: number }
+  type Mode = 'file' | 'turn' | 'live' | 'staged' | 'unstaged' | 'commit' | 'branch'
+  type Scope = 'work' | 'turn' | 'branch' | 'commit'
+  type Target = { path: string; mode: Mode; id?: number; line?:number; liveHash?:string; baseId?:string; headId?:string }
   type View = Target & { text: string; revision: string; head: string }
   type Note = Target & { revision: string; range: string; body: string; head: string; threadId: string }
   type Position = {
@@ -11,23 +12,25 @@
     top: number
     notes: Note[]
     id?: number
-    observed: boolean
+    scope: Scope
+    reference: string
   }
   const positions = new Map<string, Position>()
 </script>
 
 <script lang="ts">
+  import Patch from './Patch.svelte'
+  import FileMenu from './FileMenu.svelte'
+  import Picker from './Picker.svelte'
   import { onMount, tick, untrack } from 'svelte'
   import {
     ArrowLeft,
     ArrowUp,
     Check,
     ChevronRight,
-    Copy,
-    ExternalLink,
+    Ellipsis,
     FileText,
     Folder,
-    FolderOpen,
     GitBranch,
     GitPullRequest,
     MessageSquarePlus,
@@ -39,6 +42,7 @@
 
   let {
     cwd,
+    checkpoint,
     threadId,
     busy,
     compose,
@@ -46,6 +50,7 @@
     openWorkspace
   }: {
     cwd: string
+    checkpoint?: {threadId:string; cwd:string; id?:number; file?:{path:string; line?:number}}
     threadId: string
     busy: boolean
     compose: (text: string) => void
@@ -58,6 +63,7 @@
     from?: string
     staged: string
     unstaged: string
+    liveHash?: string
     reason?: string
     kind?: string
   }
@@ -69,6 +75,7 @@
     head: string
     excluded: number
     gaps: Record<string, string>
+    unstable?: boolean
     complete: boolean
   }
   type Entry = { name: string; path: string; folder: boolean; size: number; link: boolean }
@@ -129,14 +136,23 @@
       ]
         .filter(Boolean)
         .join(' · ')
-    const flag = mode === 'turn' ? row.kind : mode === 'staged' ? row.staged : row.unstaged
+    const flag = mode === 'staged' ? row.staged : mode === 'unstaged' ? row.unstaged : row.kind
     return flag ? (descriptions[flag] ?? flag) : ''
   }
   let tab = $state<Tab>('Changes')
   let status = $state<Status>()
   let turns = $state<History[]>([])
   let turn = $state<Turn>()
-  let observed = $state(false)
+  let scope = $state<Scope>('work')
+  let reference = $state('')
+  let comparison = $state<{baseId:string; headId:string; rows:Change[]}>()
+  let menu = $state<{path:string; anchor:HTMLElement; line?:number}>()
+  const scopes:{value:Scope;label:string}[] = [
+    {value:'work',label:'Working tree'},
+    {value:'turn',label:'Turn history'},
+    {value:'branch',label:'Branch comparison'},
+    {value:'commit',label:'Single commit'}
+  ]
   let id = $state<number>()
   let folder = $state(''),
     filter = $state('')
@@ -160,6 +176,7 @@
     pending = $state(false),
     writing = $state(false)
   let scroll = $state<HTMLDivElement>()
+  let version = $state(0)
   let serial = 0
   let ready = false
   let timer: ReturnType<typeof setTimeout>
@@ -179,7 +196,7 @@
       tab,
       folder,
       id,
-      observed,
+      scope, reference,
       top: scroll?.scrollTop ?? 0,
       target: selected,
       notes: $state.snapshot(notes)
@@ -194,7 +211,9 @@
       notes = prior?.notes ?? []
       folder = prior?.folder ?? ''
       id = prior?.id
-      observed = prior?.observed ?? false
+      scope = prior?.scope ?? 'work'
+      reference = prior?.reference ?? ''
+      comparison = menu = undefined
       filter = message = branch = title = body = ''
       base = 'HEAD'
       targetBase = 'main'
@@ -203,7 +222,8 @@
       trees = []
       prs = []
       ready = true
-      void load(prior?.top ?? 0)
+      if (!checkpoint || checkpoint.threadId !== threadId || checkpoint.cwd !== cwd)
+        void load(prior?.top ?? 0)
     })
     return () => {
       save(k)
@@ -212,10 +232,27 @@
       clearTimeout(timer)
     }
   })
+  $effect(() => {
+    const target = checkpoint
+    if (!target || target.threadId !== threadId || target.cwd !== cwd) return
+    untrack(() => {
+      if (writing || confirm) {
+        notify('Finish the current Git action before switching turns.')
+        return
+      }
+      if (target.file) {
+        navigate('Files',{mode:'file',...target.file})
+        return
+      }
+      id = target.id
+      scope = 'turn'
+      navigate('Changes')
+    })
+  })
   onMount(() => {
     const unsubscribe = on<{ cwd: string; action: string }>('git', (event) => {
       if (!ready || event.cwd !== cwd || confirm || writing || selected) return
-      if (event.action === 'after') id = undefined
+      if (event.action === 'after' && scope==='work') id = undefined
       void load(scroll?.scrollTop)
     })
     return () => {
@@ -230,6 +267,8 @@
     comment = ''
     first = last = undefined
     const target = selected
+    version = seq
+    turn = comparison = undefined
     try {
       if (target) {
         const result = await request<View>(target.mode === 'file' ? 'read' : 'diff', target)
@@ -241,12 +280,20 @@
         const data = await request<Status>('status')
         if (seq !== serial) return
         status = data
-        if (tab === 'Changes') {
+        if (tab==='Changes' && (scope==='branch'||scope==='commit')) {
+          if (!reference.trim()) return
+          const result = await request<{baseId:string;headId:string;rows:Change[]}>('compareRevision',{mode:scope,reference:reference.trim()})
+          if(seq===serial) comparison=result
+        } else if (tab === 'Changes' && scope==='turn') {
           const history = await request<History[]>('history')
           if (seq !== serial) return
           turns = history
-          if (!turns.some((x) => x.id === id)) id = turns[0]?.id
-          if (observed && id) {
+          if (id && !turns.some((x) => x.id === id)) {
+            id = undefined
+            throw Error('This checkpoint is no longer available. Choose a turn from history.')
+          }
+          if (!id) id = turns[0]?.id
+          if (id) {
             const result = await request<Turn>('turn', { id })
             if (seq === serial) turn = result
           } else turn = undefined
@@ -263,7 +310,7 @@
         error = String(e)
         view = undefined
         if (!target) {
-          status = undefined
+          if(tab!=='Changes' || scope==='work') status = undefined
           listing = undefined
           turn = undefined
           trees = []
@@ -274,7 +321,13 @@
       if (seq === serial) {
         pending = false
         await tick()
-        if (scroll && seq === serial) scroll.scrollTop = top
+        if (scroll && seq === serial) {
+          scroll.scrollTop = top
+          if (target?.line && target.mode==='file') {
+            const line = scroll.querySelectorAll<HTMLElement>('.source .line')[target.line-1]
+            line?.scrollIntoView?.({block:'center'})
+          }
+        }
       }
     }
   }
@@ -301,13 +354,6 @@
       notify('Copied to clipboard')
     } catch {
       error = 'Clipboard access denied. Select the path and copy it manually.'
-    }
-  }
-  async function external(path: string, action: string) {
-    try {
-      await request(action, { path })
-    } catch (e) {
-      error = String(e)
     }
   }
   async function review(op: Action, args: Meta) {
@@ -413,8 +459,8 @@
   }
   function addNote() {
     if (!view || first === undefined || !comment.trim()) return
-    const { path, mode, revision, head, id } = view
-    notes.push({ path, mode, revision, head, id, threadId, range, body: comment.trim() })
+    const { text, ...detail } = view
+    notes.push({ ...detail, threadId, range, body: comment.trim() })
     comment = ''
     first = last = undefined
   }
@@ -460,16 +506,29 @@
   }
 </script>
 
-{#snippet fileTools(path:string)}
-  <button class="z-icon" title="Copy full path" aria-label="Copy full path" onclick={()=>copy(cwd.replace(/[\\/]$/,'')+'\\'+path.replaceAll('/','\\'))}><Copy size={14}/></button>
-  <button class="z-icon" title="Reveal in Explorer" aria-label="Reveal in Explorer" onclick={()=>external(path,'reveal')}><FolderOpen size={15}/></button>
-  <button class="z-icon" title="Open in Notepad" aria-label="Open in Notepad" onclick={()=>external(path,'open')}><ExternalLink size={15}/></button>
+{#snippet fileTools(path:string, line?:number)}
+  <button class="z-icon" title="File actions" aria-haspopup="menu" aria-label={'File actions for '+basename(path)}
+    onclick={e=>menu=menu?.anchor===e.currentTarget?undefined:{anchor:e.currentTarget,path,line}}><Ellipsis size={16}/></button>
 {/snippet}
+{#if menu}
+  <FileMenu {cwd} path={menu.path} line={menu.line} anchor={menu.anchor} {notify}
+    preview={selected?.mode==='file'?undefined:()=>menu && navigate('Files',{path:menu.path,mode:'file',line:menu.line})}
+    close={()=>menu=undefined}/>
+{/if}
 
-{#snippet changes(label:string,rows:Change[],mode:Mode|'initial')}
+{#snippet changes(label:string,rows:Change[],mode:Exclude<Mode,'file'>|'initial')}
   {#if rows.length}
     <h3>{label}<span>{rows.length}</span></h3>
-    {#each rows as row}
+    {#each rows as row,index}
+      {#if tab==='Changes' && mode!=='initial'}
+        {const target = $derived({mode,path:row.path,id:mode==='turn'||mode==='live'?id:undefined,
+          liveHash:row.liveHash,baseId:comparison?.baseId,headId:comparison?.headId})}
+        {#key JSON.stringify([key, version, target])}
+          <Patch {cwd} {threadId} {target} label={changeLabel(row,mode)} expanded={index===0 && !pending}
+            {locked} restore={mode==='turn'&&!row.reason?()=>review('restore',{path:row.path,id}):undefined}
+            inspect={()=>navigate(tab,target)}/>
+        {/key}
+      {:else}
       <div class="row">
         <button class={['z-row','z-fill',{historical:mode==='initial'}]} disabled={mode==='initial'} title={row.path+' · '+changeLabel(row,mode)}
           onclick={()=>{if(mode!=='initial')navigate(tab,{mode,path:row.path,id:mode==='turn'?id:undefined})}}>
@@ -480,10 +539,9 @@
         </button>
         {#if tab==='Git'&&!row.from}
           <button class="mini" disabled={locked} onclick={()=>review(mode==='staged'?'unstage':'stage',{path:row.path})}>{mode==='staged'?'Unstage':'Stage'}</button>
-        {:else if mode==='turn'&&!row.reason}
-          <button class="mini" disabled={locked} onclick={()=>review('restore',{path:row.path,id})}>Restore</button>
         {/if}
       </div>
+      {/if}
       {#if row.reason}<small class="reason">{row.reason}</small>{/if}
     {/each}
   {/if}
@@ -526,7 +584,7 @@
       <div class="row">
         <button class="z-icon" aria-label="Go back" onclick={()=>navigate(tab)}><ArrowLeft size={16}/></button>
         <strong class="z-fill z-clip" title={selectedPath}>{basename(selectedPath)}</strong>
-        {@render fileTools(selectedPath)}
+        {@render fileTools(selectedPath, Number(lines[from]?.label)>0 && first!==undefined ? Number(lines[from].label) : selected.line)}
       </div>
       <small>{selected.mode} {view?.head?' · '+short(view.head):''} {parent(selectedPath)?' · '+parent(selectedPath):''}</small>
     </div>
@@ -534,7 +592,7 @@
       <div class="hint">Select a line number to comment. Shift-click to extend.</div>
       <div class="source">
         {#each lines as line,i}
-          <div class={['line',line.kind,{marked:first!==undefined&&i>=from&&i<=to}]}>
+          <div class={['line',line.kind,{marked:first===undefined ? selected.line===i+1 : i>=from&&i<=to}]}>
             <button aria-label={'Comment on line '+line.label} title="Click a line number, then Shift-click to extend" disabled={!line.label} onclick={e=>annotate(i,e.shiftKey)}>{line.label}</button>
             <span>{line.code||' '}</span>
           </div>
@@ -558,43 +616,62 @@
           <span class="z-fill z-clip">{filter?file.path:file.name}</span>
           {#if file.link}<small>Linked</small>{:else if file.folder}<ChevronRight size={13}/>{:else}<small>{Math.ceil(file.size/1024)} KB</small>{/if}
         </button>
+        {#if !file.link && !file.folder}
+          {@render fileTools(file.path)}
+        {/if}
       </div>
     {:else}
       {#if listing&&!pending}<p class="pad">{filter?'No matching names.':'This folder is empty.'}</p>{/if}
     {/each}
     {#if listing?.truncated||listing?.skipped}<p class="pad">Partial listing. Open a subfolder to narrow the results.</p>{/if}
   {:else if status}
-    <div class="pad">
-      <div class="revision"><GitBranch size={15}/><strong class="z-fill z-clip">{status.branch||'Detached HEAD'}</strong><code>{short(status.head)}</code></div>
+    <div class="revision pad">
+      <GitBranch size={14}/><span class="z-fill z-clip" title={status.branch||'Detached HEAD'}>{status.branch||'Detached HEAD'}</span>
+      {#if tab==='Changes'}
+      <Picker variant="inline" label="Diff source" value={scope} options={scopes}
+        onchange={v=>{scope=v;reference=v==='commit'?'HEAD':'';void load()}}/>
+      {:else}<code>{short(status.head)}</code>{/if}
     </div>
     {#if tab==='Changes'}
-      <div class="switch">
-        <button class={{chosen:!observed}} onclick={()=>{observed=false;void load()}}>Working tree</button>
-        <button class={{chosen:observed}} onclick={()=>{observed=true;void load()}}>Turn history</button>
-      </div>
-      {#if observed}
-        <div class="pad stack">
+      {#if scope==='branch'||scope==='commit'}
+        <form class="pad stack scope" onsubmit={e=>{e.preventDefault();void load()}}>
+          <div class="row">
+            <input class="z-field z-fill" bind:value={reference} aria-label={scope==='branch'?'Base branch':'Commit'}
+              placeholder={scope==='branch'?'Base branch, e.g. main':'Commit hash or HEAD'}
+              oninput={()=>{comparison=undefined;error='';serial++;pending=false}}/>
+            <button type="submit" class="z-btn" disabled={!reference.trim()||pending}>Compare</button>
+          </div>
+          <small>{scope==='branch'?'Common ancestor to HEAD':'First parent to selected commit'} · Excludes local edits</small>
+        </form>
+        {#if comparison}
+          {@render changes((comparison.baseId?short(comparison.baseId):'Empty tree')+' → '+short(comparison.headId),comparison.rows,scope)}
+          {#if !comparison.rows.length}<p class="pad">No committed differences.</p>{/if}
+        {/if}
+      {:else if scope==='turn'}
+        <div class="pad stack scope">
           {#if turns.length}
-            <select class="z-field" aria-label="Turn checkpoint" bind:value={id} onchange={()=>{turn=undefined;void tick().then(()=>load())}}>
-              {#each turns as item}<option value={item.id}>{new Date(item.started).toLocaleString()} {item.complete?'':'· Incomplete'}</option>{/each}
-            </select>
-            <p>Observed edits may include other writers. Ignored files and detected secrets are excluded.</p>
-            {#if turn?.excluded}
-              <details><summary>{turn.excluded} paths outside coverage</summary>
-                {#each Object.entries(turn.gaps) as [name,reason]}<p>{name} · {reason}</p>{/each}
-              </details>
-            {/if}
+            <Picker variant="inline" label="Turn checkpoint" value={id}
+              onchange={v=>{id=v;turn=undefined;void tick().then(()=>load())}}
+              options={turns.map(item=>({value:item.id,label:new Date(item.started).toLocaleString()+(item.complete?'':' · Incomplete')}))}/>
+            <details>
+              <summary>{turn?.excluded ? turn.excluded+' paths outside coverage' : 'Checkpoint coverage'}</summary>
+              <p>Keeps the last eight checkpoints per task and folder. Shared turns show verified native edits. Other turns may include external changes. Ignores excluded files and detected secrets.</p>
+              {#each Object.entries(turn?.gaps ?? {}) as [name,reason]}<p>{name} · {reason}</p>{/each}
+            </details>
           {:else}<p>No checkpoints yet. Turn history starts with the next task in this repository.</p>{/if}
         </div>
         {#if turn}
-          {@render changes('Observed during turn',turn.rows,'turn')}
-          {#if !turn.complete}<p class="pad">End checkpoint unavailable. Restore is disabled.</p>
-          {:else if !turn.rows.length}<p class="pad">No changes in captured files.</p>{/if}
+          {#if !turn.complete}
+            <p class="pad">No end snapshot. Comparing the starting files with the checkout now. Later edits may be included. Restore is disabled.</p>
+          {/if}
+          {#if turn.unstable}<p class="pad">Files changed during capture. Refresh to check again.</p>{/if}
+          {@render changes(turn.complete?'Observed during turn':'Start to current checkout',turn.rows,turn.complete?'turn':'live')}
+          {#if !turn.rows.length}<p class="pad">No changes in captured files.</p>{/if}
           {@render changes('Already changed at '+short(turn.head),turn.initial,'initial')}
         {/if}
       {/if}
     {/if}
-    {#if tab==='Git'||(tab==='Changes'&&!observed)}
+    {#if tab==='Git'||(tab==='Changes'&&scope==='work'&&!pending)}
       {@render changes('Staged',staged,'staged')}
       {@render changes('Unstaged',unstaged,'unstaged')}
       {#if !status.changes.length}
@@ -668,6 +745,7 @@
 </section>
 <style>
   .git-panel {
+    container-type:inline-size;
     display: flex;
     flex-direction: column;
     height: 100%;
@@ -675,27 +753,28 @@
     color: var(--text);
     font-size: 13px;
     overflow-wrap: anywhere;
-    background: var(--panel);
+    background: var(--bg);
   }
   nav,
   .row,
   .revision,
   .actions,
-  .switch,
   .search {
     display: flex;
     align-items: center;
     min-width: 0;
   }
   nav {
-    padding: 0 8px;
-    gap: 2px;
+    padding: 0 44px 0 9px;
+    min-height:52px;
+    gap: 1px;
     flex-wrap: wrap;
     border-bottom: 1px solid var(--line);
   }
   nav button:not(.refresh) {
     position: relative;
-    padding: 12px 6px;
+    padding: 7px 5px;
+    border-radius: 6px;
     color: var(--muted);
     font-weight: 500;
     font-size: 12px;
@@ -704,13 +783,11 @@
   nav button:hover {
     color: var(--text);
   }
-  nav button.current:after {
-    content: '';
-    position: absolute;
-    inset: auto 5px -1px;
-    height: 2px;
-    background: var(--accent);
-    border-radius: 2px;
+  nav button.current {background:var(--selected)}
+  nav button:not(.current):hover {background:var(--hover)}
+  @container (max-width:370px) {
+    nav button:not(.refresh) {font-size:11px; padding-inline:3px}
+    nav {padding-left:6px}
   }
   .refresh {
     margin-left: auto;
@@ -788,8 +865,7 @@
     font-size: 12px;
   }
   input,
-  textarea,
-  select {
+  textarea {
     width: 100%;
     font-weight: 400;
   }
@@ -866,7 +942,7 @@
     margin: 16px 16px 5px;
   }
   h3 span {
-    font: 11px var(--mono);
+    font: 11px var(--display);
   }
   strong {
     font-weight: 600;
@@ -880,15 +956,13 @@
   .clean :global(svg) {
     color: var(--accent);
   }
-  .mini,
-  .switch button {
+  .mini {
     font-size: 12px;
     border-radius: 6px;
     padding: 5px 9px;
     color: var(--muted);
   }
-  .mini:enabled:hover,
-  .switch button:hover {
+  .mini:enabled:hover {
     background: var(--hover);
     color: var(--text);
   }
@@ -896,25 +970,16 @@
   .deleted {
     color: var(--danger);
   }
-  .switch {
-    margin: 0 14px;
-    padding: 3px;
-    gap: 3px;
-    border-radius: 9px;
-    background: var(--hover);
-  }
-  .switch button {
-    flex: 1;
-  }
-  .switch button.chosen {
-    color: var(--text);
-    background: var(--raised);
-    box-shadow: 0 1px 3px #0001;
-  }
+  .revision.pad {font-size:12px; color:var(--muted); padding:10px 14px}
+  .scope {flex-direction:row; align-items:center; justify-content:space-between; flex-wrap:wrap; padding:0 14px 0 9px; gap:4px; font-size:12px}
+  .scope details[open] {width:100%; padding-left:6px}
+  .scope details p {margin:5px 0}
+  form.scope .row {width:100%;padding:0}
+  form.scope {padding:0 14px 8px}
   code,
   pre,
   .source {
-    font: 12px/1.65 var(--mono);
+    font: 12px/1.65 var(--display);
     user-select: text;
     tab-size: 2;
   }
@@ -952,6 +1017,7 @@
     width: max-content;
     white-space: pre;
   }
+
   .line button {
     position: sticky;
     left: 0;

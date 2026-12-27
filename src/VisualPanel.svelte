@@ -296,7 +296,7 @@
     const ctx=output.getContext('2d')!
     ctx.fillStyle='#202422'
     ctx.fillRect(0,0,output.width,output.height)
-    ctx.font='22px Consolas, monospace'
+    ctx.font='22px "Inter Variable", "Segoe UI", sans-serif'
     ctx.fillStyle='#fefefd'
     const cell=document.createElement('canvas')
     frames.forEach((item,i)=>{
@@ -477,7 +477,7 @@
   header span,.hint,p { color:var(--muted); font-size:12px; }
   p { margin:9px 0 0; line-height:1.55; overflow-wrap:anywhere; }
   .problem,strong,.stop { color:var(--danger); }
-  strong { font:600 13px var(--mono); }
+  strong { font:600 13px var(--display); }
   .switch,.times { display:flex; padding:3px; background:var(--hover); border-radius:8px; gap:2px; }
   .switch button,.times button { padding:4px 9px; font-size:12px; border-radius:6px; color:var(--muted); }
   button:enabled:hover { color:var(--text); }
@@ -485,7 +485,7 @@
   .switch button[aria-pressed=true],.times button[aria-pressed=true] { background:var(--raised); color:var(--text); box-shadow:0 1px 3px #0001; opacity:1; }
   .z-primary:enabled:hover { color:var(--bg); }
   .source { display:block; width:100%; }
-  textarea { font:12px/1.5 var(--mono); resize:vertical; min-height:70px; }
+  textarea { font:12px/1.5 var(--display); resize:vertical; min-height:70px; }
   .stage { position:relative; display:grid; place-items:center; height:142px; margin:12px 0 10px; padding-right:38px;
     border:1px solid var(--line); border-radius:10px;
     background:linear-gradient(90deg,var(--grid) 1px,transparent 1px) center/14px 14px,
@@ -503,17 +503,17 @@
   .presets button { display:grid; place-items:center; width:30px; height:29px; color:var(--muted); border-radius:5px; }
   .presets button:enabled:hover { background:var(--hover); }
   .presets button[aria-pressed=true],.tools button[aria-pressed=true] { color:var(--accent); background:var(--accent-soft); }
-  .dimensions label { display:flex; align-items:center; gap:5px; min-width:0; flex:1; padding:7px 9px; color:var(--muted); font:12px var(--mono); background:var(--bg); border:1px solid var(--line); border-radius:8px; }
+  .dimensions label { display:flex; align-items:center; gap:5px; min-width:0; flex:1; padding:7px 9px; color:var(--muted); font:12px var(--display); background:var(--bg); border:1px solid var(--line); border-radius:8px; }
   .dimensions label:focus-within { border-color:var(--accent); }
-  .dimensions input { font:13px var(--mono); min-width:0; width:100%; color:var(--text); background:none; border:none; outline:none; padding:0; }
+  .dimensions input { font:13px var(--display); min-width:0; width:100%; color:var(--text); background:none; border:none; outline:none; padding:0; }
   .tools { margin-top:12px; }
   .launch button { flex:1; }
   .selection { background:var(--bg); border:1px solid var(--line); padding:12px; margin-top:14px; border-radius:10px; }
-  code { overflow-wrap:anywhere; font:12px/1.45 var(--mono); }
+  code { overflow-wrap:anywhere; font:12px/1.45 var(--display); }
   canvas,video { display:block; width:100%; height:auto; border-radius:6px; box-shadow:0 0 0 1px var(--line); margin-top:12px; }
   canvas { cursor:crosshair; touch-action:none; }
   video { max-height:250px; background:#151817; }
   a { color:var(--accent); text-underline-offset:3px; }
   .times { margin-top:14px; }
-  .times button { flex:1; font-family:var(--mono); padding-inline:4px; }
+  .times button { flex:1;  padding-inline:4px; }
 </style>

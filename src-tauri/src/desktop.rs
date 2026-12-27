@@ -1,3 +1,4 @@
+mod clipboard;
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
@@ -160,6 +161,51 @@ pub fn toast(
         .map_err(|e| e.to_string())
 }
 
+// Resolve trusted Windows install locations. Never use a command, working
+// directory or executable supplied by a project, file link or webview.
+fn editor_binary(editor: &str) -> Option<PathBuf> {
+    let roots = ["ProgramFiles", "LOCALAPPDATA"];
+    let relative = match editor {
+        "vscode" => [
+            "Microsoft VS Code/Code.exe",
+            "Programs/Microsoft VS Code/Code.exe",
+        ],
+        "cursor" => ["Cursor/Cursor.exe", "Programs/cursor/Cursor.exe"],
+        "notepad" => {
+            return std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .map(|p| p.join("System32/notepad.exe"))
+                .filter(|p| p.is_absolute() && p.is_file())
+        }
+        _ => return None,
+    };
+    roots
+        .into_iter()
+        .zip(relative)
+        .filter_map(|(root, path)| std::env::var_os(root).map(|v| PathBuf::from(v).join(path)))
+        .find(|p| p.is_absolute() && p.is_file())
+}
+pub(crate) fn open_editor(path: &Path, editor: &str, line: Option<u64>) -> Result<(), String> {
+    if !path.is_absolute() || !path.is_file() {
+        return Err("Choose a regular file.".into());
+    }
+    let exe = editor_binary(editor).ok_or(
+        "Editor not installed in a standard location. Choose another in Settings → Workspace.",
+    )?;
+    let mut command = std::process::Command::new(&exe);
+    command.current_dir(exe.parent().ok_or("Missing editor folder.")?);
+    if editor != "notepad" {
+        command.arg("--goto").arg(format!(
+            "{}:{}",
+            path.display(),
+            line.filter(|v| *v > 0).unwrap_or(1)
+        ));
+    } else {
+        command.arg(path);
+    }
+    command.spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
 fn open_path(app: &AppHandle, path: &str, reveal: bool) -> Result<(), String> {
     if !reveal && (path.starts_with("https://") || path.starts_with("http://")) {
         let url = tauri::Url::parse(path).map_err(|_| "Invalid link")?;
@@ -177,13 +223,7 @@ fn open_path(app: &AppHandle, path: &str, reveal: bool) -> Result<(), String> {
             .reveal_item_in_dir(file)
             .map_err(|e| e.to_string())
     } else {
-        // Avoid ShellExecute on arbitrary files from a checkout.
-        let win = std::env::var_os("SystemRoot").ok_or("Windows directory unavailable.")?;
-        std::process::Command::new(PathBuf::from(win).join("System32/notepad.exe"))
-            .arg(file)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        open_editor(file, "notepad", None)
     }
 }
 
@@ -209,6 +249,7 @@ pub async fn dispatch(app: AppHandle, action: &str, p: Value) -> Result<Value, S
             }
             Ok(Value::Null)
         }
+        "clipboardFiles" => Ok(json!(clipboard::files()?)),
         "files" | "folder" => {
             let folder = action == "folder";
             tauri::async_runtime::spawn_blocking(move || {
@@ -229,6 +270,30 @@ pub async fn dispatch(app: AppHandle, action: &str, p: Value) -> Result<Value, S
             })
             .await
             .map_err(|e| e.to_string())?
+        }
+        "editFile" => {
+            let path = crate::git::workspace_item(&p).map_err(|e| format!("{e:#}"))?;
+            open_editor(
+                &path,
+                p["editor"].as_str().unwrap_or("notepad"),
+                p["line"].as_u64(),
+            )?;
+            Ok(Value::Null)
+        }
+        "copyFile" | "showFile" => {
+            let path = crate::git::workspace_item(&p).map_err(|e| format!("{e:#}"))?;
+            if action == "showFile" {
+                app.opener()
+                    .reveal_item_in_dir(path)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                if !path.is_file() {
+                    return Err("Choose a regular file to copy.".into());
+                }
+                let window = app.get_webview_window("main").ok_or("Window closed")?;
+                clipboard::copy(window.hwnd().map_err(|e| e.to_string())?.0, &path)?;
+            }
+            Ok(Value::Null)
         }
         "reveal" | "open" => {
             open_path(

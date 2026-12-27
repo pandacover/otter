@@ -35,10 +35,12 @@ impl Run {
     }
 }
 fn options(thread: &Value, p: &mut Value) {
-    for key in ["model", "effort"] {
-        if p[key].as_str().unwrap_or_default().is_empty() {
-            p[key] = thread[key].clone()
-        }
+    if p["model"].as_str().unwrap_or_default().is_empty() {
+        p["model"] = thread["model"].clone();
+    }
+    // A queued model can differ from the active one and have no effort options.
+    if p["model"] == thread["model"] && p["effort"].as_str().unwrap_or_default().is_empty() {
+        p["effort"] = thread["effort"].clone();
     }
     if p["attachments"].is_null() {
         p["attachments"] = json!([])
@@ -71,22 +73,15 @@ pub(super) fn validate(p: &Value, identity: &Value) -> R<()> {
     Ok(())
 }
 pub(super) fn sandbox(thread: &Value) -> Value {
-    let ro = thread["readOnly"] == true;
-    json!({"cwd":thread["cwd"],"sandbox":if ro{"read-only"}else{"workspace-write"},
-        "approvalPolicy":"on-request","approvalsReviewer":"user","model":thread["model"]})
+    permissions::sandbox(thread)
 }
 
 pub(super) fn verify_scope(session: &Value, thread: &Value) -> R<()> {
-    let ro = thread["readOnly"] == true;
-    let policy = &session["sandbox"];
-    if !(policy["type"] == "readOnly" || (!ro && policy["type"] == "workspaceWrite"))
-        || session["approvalsReviewer"] != "user"
-        || !(matches!(
-            session["approvalPolicy"].as_str(),
-            Some("on-request" | "never" | "untrusted")
-        ) || session["approvalPolicy"]["granular"].is_object())
-    {
-        return Err("Codex did not confirm the requested sandbox and approval settings.".into());
+    if !permissions::matches(session, thread) {
+        return Err(format!("Codex returned {} with {} approvals and {} review. No message sent. Check the permission mode and Codex settings.",
+            session["sandbox"]["type"].as_str().unwrap_or("unknown access"),
+            session["approvalPolicy"].as_str().unwrap_or("custom"),
+            session["approvalsReviewer"].as_str().unwrap_or("unknown")));
     }
     let expected = PathBuf::from(key(thread, "cwd")?).canonicalize().msg()?;
     let actual = PathBuf::from(key(session, "cwd")?).canonicalize().msg()?;
@@ -99,10 +94,27 @@ pub(super) fn verify_scope(session: &Value, thread: &Value) -> R<()> {
 }
 
 impl Engine {
-    pub(super) async fn send(&'static self, mut p: Value, queued: bool) -> R<Value> {
+    pub(super) async fn send(&'static self, p: Value, queued: bool) -> R<Value> {
+        self.admit(p, queued, None).await
+    }
+
+    pub(super) async fn admit(
+        &'static self,
+        mut p: Value,
+        queued: bool,
+        reservation: Option<compare::Slot>,
+    ) -> R<Value> {
         let t = key(&p, "threadId")?;
         let mut live = self.live.lock().await;
+        if super::branch::rewinding(&t) {
+            return Err("Wait for this task to finish rewinding.".into());
+        }
+        // Convert our reservation to an active run under the same lock.
+        drop(reservation);
         let thread = self.thread(&t).await?;
+        if thread["archived"] == true {
+            return Err("Restore this task before sending a message.".into());
+        }
         if queued {
             if live.contains_key(&t) {
                 return Ok(Value::Null);
@@ -115,13 +127,32 @@ impl Engine {
         } else if !p["revision"].is_null() && p["revision"] != thread["revision"] {
             return Err("Draft changed. Review it before sending.".into());
         }
+        if thread["permissionLocked"] == true && thread["readOnly"] != true {
+            return Err("The parent is read-only. Select Read only before continuing.".into());
+        }
+        if thread["plan"] == true && p["goalOp"].is_string() {
+            return Err("Switch to Build before starting a goal.".into());
+        }
         if !queued {
+            if (p["permission"].is_string() && p["permission"] != thread["permission"])
+                || (p["plan"].is_boolean() && (p["plan"] == true) != (thread["plan"] == true))
+            {
+                return Err("Task settings changed. Check the current mode before sending.".into());
+            }
             p = json!({"threadId":t,"text":p["text"],"attachments":p["attachments"],"model":p["model"],"effort":p["effort"],
+                "permission":permissions::mode(&thread),"plan":thread["plan"]==true,
                 "mode":p["mode"],"goalOp":p["goalOp"],"tokenBudget":p["tokenBudget"],"operationId":p["operationId"],"cwd":thread["cwd"],"readOnly":thread["readOnly"]});
         }
         options(&thread, &mut p);
-        if !queued && p["mode"] == "queue" {
-            let paused = live.get(&t).is_none_or(|r| r.stopping || r.finishing);
+        // A user can submit another prompt while the last result is visible
+        // but its checkout is still locked. Use the existing durable queue.
+        let saving = thread["checkpointPending"] == true && thread["status"] == "completed";
+        if !queued
+            && (p["mode"] == "queue" || (saving && p["mode"] == "send" && p["goalOp"].is_null()))
+        {
+            let paused = live
+                .get(&t)
+                .is_none_or(|r| r.stopping || (r.finishing && !saving));
             self.db(move |s| {
                 attachments::input(s, &p)?;
                 journal::enqueue(s, &p, paused)
@@ -139,16 +170,26 @@ impl Engine {
         if thread["status"] == "needsReview" {
             return Err("Review the previous run before sending.".into());
         }
-        if queued && (p["cwd"] != thread["cwd"] || p["readOnly"] != thread["readOnly"]) {
+        if queued
+            && (p["cwd"] != thread["cwd"]
+                || p["readOnly"] != thread["readOnly"]
+                || permissions::mode(&p) != permissions::mode(&thread)
+                || (p["plan"] == true) != (thread["plan"] == true))
+        {
             return Err(
-                "Workspace or permissions changed. Recreate this queued instruction.".into(),
+                "Workspace, mode or permissions changed. Recreate this queued instruction.".into(),
             );
         }
         let run = uid();
         let read_only = thread["readOnly"] == true;
         let cwd = key(&thread, "cwd")?;
-        let (body, r, c, n) = (p.clone(), run.clone(), cwd.clone(), live.len());
-        let lease = self
+        let (body, r, c, n) = (
+            p.clone(),
+            run.clone(),
+            cwd.clone(),
+            live.len() + self.reserved.load(Ordering::Acquire),
+        );
+        let (lease, message) = self
             .db(move |s| {
                 let max =
                     s.db.query_row(
@@ -174,11 +215,11 @@ impl Engine {
                 let lease = if read_only {
                     None
                 } else {
-                    Some(crate::lease::acquire(path)?)
+                    Some(crate::lease::interactive(path)?)
                 };
                 attachments::input(s, &body)?;
-                journal::reserve(s, &body, &r, queued)?;
-                Ok(lease)
+                let message = journal::reserve(s, &body, &r, queued)?;
+                Ok((lease, message))
             })
             .await?;
         let native = thread["nativeId"].as_str().unwrap_or_default().to_owned();
@@ -186,6 +227,7 @@ impl Engine {
         live.insert(
             t.clone(),
             Run {
+                native_tools: None,
                 id: run.clone(),
                 thread: t.clone(),
                 cwd,
@@ -196,20 +238,24 @@ impl Engine {
                 turn: None,
                 stopping: false,
                 dispatched: false,
-                checkpoint: false,
+                checkpoint: Checkpoint::None,
                 terminal: false,
                 finishing: false,
                 requests: HashMap::new(),
+                agents: HashMap::new(),
                 items: HashMap::new(),
                 goal,
             },
         );
         self.count.fetch_add(1, Ordering::Release);
         drop(live);
+        // The journal already committed the user row. Publish it before setup
+        // without rewriting the row and its search index.
+        self.emit(json!({"kind":"message","threadId":t,"message":message}));
         self.changed(&t);
         // The actual dispatch outlives cancellation of the Tauri command.
         tauri::async_runtime::spawn(async move {
-            let result = self.start(&t, &run, p).await;
+            let result = self.start(&t, &run, thread, p).await;
             if let Err(ref err) = result {
                 let state = {
                     let live = self.live.lock().await;
@@ -235,52 +281,68 @@ impl Engine {
         .msg()?
     }
 
-    async fn start(&self, t: &str, run: &str, p: Value) -> R<Value> {
-        let thread = self.thread(t).await?;
-        self.message(json!({"id":run,"threadId":t,"runId":run,"role":"user","text":p["text"].as_str().unwrap_or_default(),"attachments":p["attachments"]})).await?;
-        let (generation, account) = self.connect(false).await?;
-        validate(&p, &account)?;
-        let guide = if let Some(app) = self.app.clone() {
+    async fn start(&'static self, t: &str, run: &str, thread: Value, p: Value) -> R<Value> {
+        let guidance = async {
+            let Some(app) = self.app.clone() else {
+                return Ok(Value::Null);
+            };
             crate::automation::dispatch(
                 app,
                 self.dir.clone(),
                 "guidance".into(),
                 json!({"cwd":thread["cwd"]}),
             )
-            .await?
-        } else {
-            Value::Null
+            .await
         };
+        let ((generation, account), guide) = tokio::try_join!(self.connect(false), guidance)?;
+        validate(&p, &account)?;
+        permissions::check(&thread, &account)?;
         let mut params = sandbox(&thread);
+        // The reservation wrote the requested model after we read this row.
+        if p["model"].is_string() {
+            params["model"] = p["model"].clone();
+        }
         if let Some(text) = guide["text"].as_str().filter(|s| !s.is_empty()) {
             params["developerInstructions"] = json!(text);
         }
-        let method = if thread["nativeId"].is_string() {
-            params["threadId"] = thread["nativeId"].clone();
-            params["excludeTurns"] = json!(true);
-            "thread/resume"
-        } else {
-            "thread/start"
-        };
-        let session = self.client.request(generation, method, params).await?;
+        let (session, binding) = self.open_session(generation, t, &thread, params).await?;
         let native = key(&session["thread"], "id")?;
         if thread["nativeId"].is_string() && thread["nativeId"] != native {
             return Err("Codex resumed a different thread.".into());
         }
         let ro = thread["readOnly"] == true;
-        tokio::task::spawn_blocking(move || verify_scope(&session, &thread))
-            .await
-            .msg()??;
-        let thread = self.thread(t).await?;
-        let (thread_id, native_id) = (t.to_owned(), native.clone());
-        self.db(move |s| {
-            s.db.execute(
-                "UPDATE threads SET native_id=? WHERE id=?",
-                params![native_id, thread_id],
-            )
-            .msg()
+        if !ro
+            && session["sandbox"]["type"] == "readOnly"
+            && !permissions::matches(&session, &thread)
+        {
+            let id = t.to_owned();
+            self.db(move |s| {
+                s.db.execute("UPDATE threads SET read_only=1,extra=json_set(extra,'$.permission','readOnly') WHERE id=?", [id]).msg()?;
+                Ok(())
+            }).await?;
+            return Err("Codex restricted this task to read-only. No message sent. Check the Windows sandbox and Codex policy before retrying.".into());
+        }
+        let model = if p["model"].is_string() {
+            &p["model"]
+        } else {
+            &session["model"]
+        };
+        let collaboration =
+            permissions::collaboration(thread["plan"] == true, &account, model, &p["effort"])?;
+        // The live reservation prevents changing the workspace or policy.
+        // Reuse the verified settings and avoid rewriting an existing binding.
+        let (thread, session) = tokio::task::spawn_blocking(move || {
+            verify_scope(&session, &thread)?;
+            Ok::<_, String>((thread, session))
         })
-        .await?;
+        .await
+        .msg()??;
+        let tools_version = if binding.studio {
+            native_tools::STUDIO_TOOLS_VERSION as i64
+        } else {
+            1
+        };
+        let tools = self.bind_tools(t, binding, &session, &thread).await;
         let checkpoint = {
             let mut live = self.live.lock().await;
             let r = live
@@ -289,11 +351,46 @@ impl Engine {
                 .ok_or("Cancelled before dispatch.")?;
             r.generation = generation;
             r.native = native.clone();
-            r.checkpoint = !ro;
+            r.native_tools = tools;
             r.checkpoint_params()
         };
-        if !ro {
+        // The two databases are independent. Always finish both tasks: even
+        // if binding fails, finish() must know about any acquired checkpoint.
+        let bind = async {
+            if thread["nativeId"].is_string() {
+                return Ok(());
+            }
+            let (thread_id, native_id) = (t.to_owned(), native.clone());
+            self.db(move |s| {
+                s.db.execute(
+                    "UPDATE threads SET native_id=?,extra=json_set(extra,'$.dynamicToolsVersion',?) WHERE id=?",
+                    params![native_id, tools_version, thread_id],
+                )
+                .msg()?;
+                Ok(())
+            })
+            .await
+        };
+        let baseline = async {
+            if ro {
+                return Ok(None);
+            }
             let before = self.git("before", checkpoint).await?;
+            let mut live = self.live.lock().await;
+            let r = live
+                .get_mut(t)
+                .filter(|r| r.id == run)
+                .ok_or("Task changed.")?;
+            r.checkpoint = if before["available"] == true {
+                Checkpoint::Captured
+            } else {
+                Checkpoint::Unavailable
+            };
+            Ok::<_, String>(Some(before))
+        };
+        let (binding, baseline) = tokio::join!(bind, baseline);
+        binding?;
+        if let Some(before) = baseline? {
             if before["available"] == false
                 || before["warnings"].as_array().is_some_and(|w| w.len() > 1)
             {
@@ -328,7 +425,7 @@ impl Engine {
             }
         }
         let (body, operation) = (p.clone(), run.to_owned());
-        let input = self
+        let mut input = self
             .db(move |s| {
                 let input = attachments::input(s, &body)?;
                 s.db.execute("UPDATE runs SET dispatched=1 WHERE id=?", [operation])
@@ -342,12 +439,21 @@ impl Engine {
                 .get_mut(t)
                 .filter(|r| r.id == run && !r.stopping && !r.finishing)
                 .ok_or("Cancelled before dispatch.")?;
+            if let (Some(note), Some(parts)) = (
+                r._lease.as_ref().and_then(crate::lease::Lease::context),
+                input.as_array_mut(),
+            ) {
+                parts.push(json!({"type":"text","text":note}));
+            }
             r.dispatched = true;
         }
         if p["goalOp"].is_string() {
             return self.begin_goal(generation, t, &native, &p).await;
         }
-        let params = json!({"threadId":native,"input":input,"model":p["model"],"effort":p["effort"],"clientUserMessageId":run});
+        let mut params = json!({"threadId":native,"input":input,"model":p["model"],"effort":p["effort"],"clientUserMessageId":run});
+        if let Some(mode) = collaboration {
+            params["collaborationMode"] = mode;
+        }
         let ack = self
             .client
             .request(generation, "turn/start", params)
@@ -385,7 +491,7 @@ impl Engine {
         status: &str,
         error: Option<String>,
     ) -> R<()> {
-        let (checkpoint, turn, partials) = {
+        let (mut checkpoint, saving, turn, partials, tools) = {
             let mut live = self.live.lock().await;
             let Some(r) = live.get_mut(t).filter(|r| r.id == id && !r.finishing) else {
                 return Ok(());
@@ -393,12 +499,26 @@ impl Engine {
             r.finishing = true;
             r.requests.clear();
             (
-                r.checkpoint.then(|| r.checkpoint_params()),
+                (!matches!(r.checkpoint, Checkpoint::None)).then(|| r.checkpoint_params()),
+                status == "completed" && matches!(r.checkpoint, Checkpoint::Captured),
                 r.turn.clone(),
                 std::mem::take(&mut r.items),
+                r.native_tools.take(),
             )
         };
-        if let Some(p) = checkpoint {
+        // A terminal notification may race an in-flight host edit. Wait for
+        // any commit in progress before the after-image or lease release.
+        if let Some(tools) = tools {
+            tools.finish(id).await;
+        }
+        // Collect attribution after a racing native edit has finished.
+        if let Some(params) = &mut checkpoint {
+            let live = self.live.lock().await;
+            if let Some(lease) = live.get(t).and_then(|r| r._lease.as_ref()) {
+                lease.checkpoint(params);
+            }
+        }
+        if let Some(p) = checkpoint.take_if(|_| !saving) {
             if let Err(err) = self.git("after", p).await {
                 self.error(t, err)
             }
@@ -423,7 +543,15 @@ impl Engine {
             );
             match self
                 .db(move |s| {
-                    journal::state(s, &thread, &run, turn.as_deref(), &state, error.as_deref())
+                    journal::save_state(
+                        s,
+                        &thread,
+                        &run,
+                        turn.as_deref(),
+                        &state,
+                        error.as_deref(),
+                        saving,
+                    )
                 })
                 .await
             {
@@ -440,10 +568,59 @@ impl Engine {
                 }
             }
         }
-        self.live.lock().await.remove(t);
+        let mut advance = status == "completed";
+        if advance && turn.is_some() {
+            self.suggestions.ready(t, id);
+        }
+        if let Some(p) = checkpoint {
+            // The response is durable. Publish it now, while the finish task
+            // retains its writer lease and blocks promotion until Git finishes.
+            self.emit(json!({"kind":"changed","threadId":t,"status":status}));
+            let failure = match self.git("after", p).await {
+                Ok(v) if v["available"] == true => None,
+                Ok(v) => Some(
+                    v["warnings"]
+                        .as_array()
+                        .and_then(|w| w.last())
+                        .and_then(Value::as_str)
+                        .unwrap_or("Checkpoint unavailable.")
+                        .to_owned(),
+                ),
+                Err(e) => Some(e),
+            };
+            if let Some(err) = &failure {
+                advance = false;
+                self.error(t, format!("Could not save the checkpoint. {err}"));
+            }
+            let mut retry = 0;
+            loop {
+                let (thread, run, err) = (t.to_owned(), id.to_owned(), failure.clone());
+                let mut live = self.live.lock().await;
+                match self
+                    .db(move |s| journal::settle_checkpoint(s, &thread, &run, err.as_deref()))
+                    .await
+                {
+                    Ok(()) => {
+                        live.remove(t);
+                        break;
+                    }
+                    Err(err) => {
+                        drop(live);
+                        if retry == 0 {
+                            self.error(t, format!("Retrying checkpoint status save. {err}"));
+                        }
+                        retry = (retry + 1).min(5);
+                        tokio::time::sleep(std::time::Duration::from_millis(250 << retry)).await;
+                    }
+                }
+            }
+            self.changed(t);
+        } else {
+            self.live.lock().await.remove(t);
+            self.emit(json!({"kind":"changed","threadId":t,"status":status}));
+        }
         self.count.fetch_sub(1, Ordering::Release);
-        self.emit(json!({"kind":"changed","threadId":t,"status":status}));
-        if status == "completed" {
+        if advance {
             let _ = self.advance.send(t.to_owned());
         }
         Ok(())
@@ -451,23 +628,41 @@ impl Engine {
     pub(super) async fn steer(&self, p: Value) -> R<Value> {
         let t = key(&p, "threadId")?;
         let turn = key(&p, "turnId")?;
-        let (generation, native, id, input) = {
+        let token = uid();
+        let (generation, native, id, input, p) = {
             let live = self.live.lock().await;
             let r = live
                 .get(&t)
                 .filter(|r| r.turn.as_ref() == Some(&turn) && !r.stopping && !r.finishing)
                 .ok_or("The turn changed. Review where to send this draft.")?;
-            let body = p.clone();
-            let input = self
+            let (run, message_id) = (r.id.clone(), token.clone());
+            let queued = p["queueId"].is_string();
+            let (input, body) = self
                 .db(move |s| {
-                    let input = attachments::input(s, &body)?;
-                    journal::record(&s.db, &body, "steer")?;
-                    Ok(input)
+                    if let Some(id) = p["queueId"].as_str() {
+                        return journal::take_for_steer(
+                            s,
+                            &key(&p, "threadId")?,
+                            id,
+                            &message_id,
+                            &run,
+                        );
+                    }
+                    let input = attachments::input(s, &p)?;
+                    journal::record(&s.db, &p, "steer")?;
+                    Ok((input, p))
                 })
                 .await?;
-            (r.generation, r.native.clone(), r.id.clone(), input)
+            if queued {
+                // Also publish the provisional row to an already-open timeline.
+                self.emit(json!({"kind":"message","threadId":t,"message":{
+                    "id":token,"threadId":t,"runId":r.id,"seq":body["localSeq"],
+                    "role":"user","text":body["text"],"attachments":body["attachments"],"status":"unconfirmed"
+                }}));
+                self.changed(&t);
+            }
+            (r.generation, r.native.clone(), r.id.clone(), input, body)
         };
-        let token = uid();
         let ack=self.client.request(generation,"turn/steer",json!({"threadId":native,"input":input,"expectedTurnId":turn,"clientUserMessageId":token})).await?;
         if ack["turnId"] != turn {
             return Err("Steering was not confirmed. Check this turn before retrying.".into());
@@ -503,6 +698,9 @@ impl Engine {
             return Ok(Value::Null);
         }
         r.stopping = true;
+        if let Some(tools) = &r.native_tools {
+            tools.cancel(&r.id);
+        }
         let (g, native, turn, goal, id) = (
             r.generation,
             r.native.clone(),

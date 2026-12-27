@@ -3,8 +3,11 @@
   import { renderBlocks } from './markdown'
   import { call } from '../bridge'
 
-  let { text, preview, copy }: {
+  let { text, preview, copy, file, streaming = false, final = false }: {
+    file: (href: string, anchor: HTMLElement) => void
     text: string
+    streaming?: boolean
+    final?: boolean
     preview: (html: string) => void
     copy: (text: string) => void
   } = $props()
@@ -16,7 +19,8 @@
       const path = button.title
       if (/^https:\/\//i.test(path)) {
         void call('shell', 'open', { path }).catch(() => copy(path))
-      } else copy(path)
+      } else if (/^(?![a-z]:[\\/])[a-z][a-z\d+.\-]*:|^#/i.test(path)) copy(path)
+      else file(path, button)
     }
     node.addEventListener('click', handle)
     return () => node.removeEventListener('click', handle)
@@ -26,9 +30,11 @@
 <div class="markdown">
   {#each renderBlocks(text) as block}
     {#if block.kind === 'code'}
-      <Code language={block.language} text={block.text} {preview} {copy}/>
+      <Code language={block.language} text={block.text} {preview} {copy} {streaming} {final}/>
     {:else}
-      <div class="prose" {@attach links}>{@html block.html}</div>
+      <div class="prose" {@attach links}>
+        {#each block.parts as part}{@html part}{/each}
+      </div>
     {/if}
   {/each}
 </div>
@@ -44,7 +50,7 @@
   .prose :global(li + li) { margin-top:.3em }
   .prose :global(li::marker) { color:var(--muted) }
   .prose :global(li > p) { margin:.24em 0 }
-  .prose :global(code) { font:.88em/1.55 var(--mono); background:var(--panel); border-radius:5px; padding:.12em .29em; }
+  .prose :global(code) { font:.88em/1.55 var(--display); background:var(--panel); border-radius:5px; padding:.12em .29em; }
   .prose :global(pre) { background:var(--panel); border-radius:9px; padding:12px 15px; overflow:auto; }
   .prose :global(blockquote) { padding-left:1em; border-left:3px solid var(--line); color:var(--muted) }
   .prose :global(hr) { margin:1.5em 0; border:none; border-top:1px solid var(--line) }
@@ -52,6 +58,9 @@
   .prose :global(:is(td,th)) { padding:.45em .85em; border-bottom:1px solid var(--line); min-width:6em; }
   .prose :global(th) { background:var(--panel); font-weight:600 }
   .prose :global(button) { user-select:text; color:var(--accent); text-decoration:underline; text-decoration-color:var(--line); text-underline-offset:3px; text-align:inherit; }
+  .prose :global(button.workspace-file) {text-decoration:none; border:1px solid var(--line); border-radius:6px; padding:2px 7px; background:var(--panel); font-size:.91em; max-width:100%; overflow-wrap:anywhere}
+  .prose :global(button.workspace-file)::after {content:'⌄'; display:inline-block; margin-left:7px; transform:translateY(-2px)}
+  .prose :global(button.workspace-file:hover) {background:var(--hover); color:var(--text)}
   .prose :global(button:hover) { text-decoration-color:currentColor }
   .prose > :global(:first-child) { margin-top:0 }
   .prose > :global(:last-child) { margin-bottom:0 }

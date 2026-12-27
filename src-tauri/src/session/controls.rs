@@ -49,10 +49,25 @@ impl Engine {
                 limits = v["rateLimits"].clone()
             }
         }
+        let (requirements, collaboration) = tokio::join!(
+            self.client.request(g, "configRequirements/read", json!({})),
+            self.client.request(g, "collaborationMode/list", json!({})),
+        );
         if self.generation.load(Ordering::Acquire) != g {
             return Err("Codex disconnected during setup.".into());
         }
-        let identity = json!({"account":account,"version":self.client.version(),"connected":true,"models":models,"rateLimits":limits});
+        let rules = requirements
+            .ok()
+            .and_then(|r| r.get("requirements").cloned());
+        let modes = collaboration.ok().unwrap_or_default();
+        let plan = modes["data"].as_array().is_some_and(|items| {
+            ["plan", "default"]
+                .iter()
+                .all(|mode| items.iter().any(|m| m["mode"] == *mode))
+        });
+        let identity = json!({"account":account,"version":self.client.version(),"connected":true,"models":models,"rateLimits":limits,
+            "permissionBlocks":permissions::restrictions(rules.as_ref().unwrap_or(&Value::Null)),
+            "policyKnown":rules.is_some(),"planAvailable":plan});
         *self.identity.lock().await = identity.clone();
         self.emit(json!({"kind":"account"}));
         Ok((g, identity))
@@ -105,35 +120,6 @@ impl Engine {
         self.thread(&t).await
     }
 
-    async fn compare(&'static self, thread: &Value, p: &Value) -> R<Value> {
-        let text = key(p, "text")?;
-        if thread["readOnly"] == true {
-            return Err("Start a comparison in a writable project.".into());
-        }
-        let mut base = p["base"].clone();
-        let mut children = vec![];
-        for (label, key) in [("A", "modelA"), ("B", "modelB")] {
-            let branch = format!("zero/compare-{}-{}", &uid()[..12], label);
-            let mut request = json!({"cwd":thread["cwd"],"branch":branch,"base":base});
-            let preview = self.git("worktreePreview", request.clone()).await?;
-            base = preview["base"].clone();
-            request["token"] = preview["token"].clone();
-            let checkout = self.git("worktree", request).await?;
-            if checkout["base"] != base {
-                return Err("Worktree base changed. Inspect the created worktrees.".into());
-            }
-            let child=self.store("createLinked",json!({"parentId":thread["id"],"projectId":thread["projectId"],"cwd":checkout["path"],
-                "title":format!("Approach {label}"),"model":p[key],"readOnly":false})).await?;
-            children.push(child);
-            self.changed("");
-        }
-        let send = |child: &Value| self.send(json!({"threadId":child["id"],"text":text}), false);
-        let (a, b) = tokio::join!(send(&children[0]), send(&children[1]));
-        a?;
-        b?;
-        Ok(Value::Array(children))
-    }
-
     pub(super) async fn begin_goal(&self, g: u64, t: &str, native: &str, p: &Value) -> R<Value> {
         let mut params = json!({"threadId":native,"status":"active","origin":"user"});
         if p["goalOp"] == "set" {
@@ -149,6 +135,47 @@ impl Engine {
             return Err("Codex did not activate this goal. Review its status.".into());
         }
         Ok(goal)
+    }
+
+    pub(super) async fn link(
+        &self,
+        thread: &Value,
+        p: &Value,
+        fork: bool,
+        through: Option<&str>,
+    ) -> R<Value> {
+        let t = key(thread, "id")?;
+        let read_only = thread["readOnly"] == true
+            || thread["permissionLocked"] == true
+            || p["readOnly"].as_bool().unwrap_or(true);
+        let mode = if read_only {
+            "readOnly"
+        } else {
+            permissions::mode(thread)
+        };
+        let mut child = json!({"projectId":thread["projectId"],"cwd":thread["cwd"],"parentId":t,"title":p["title"],
+            "readOnly":read_only,"permission":mode,"plan":thread["plan"]==true,"model":thread["model"],"effort":thread["effort"]});
+        let turn = through.or_else(|| thread["turnId"].as_str());
+        if fork {
+            let (g, identity) = self.connect(false).await?;
+            permissions::check(&child, &identity)?;
+            let mut params = runs::sandbox(&child);
+            params["threadId"] = json!(key(thread, "nativeId")
+                .map_err(|_| "Send a message before forking this conversation.")?);
+            params["excludeTurns"] = json!(true);
+            if let Some(turn) = turn {
+                params["lastTurnId"] = json!(turn);
+            }
+            let result = self.client.request(g, "thread/fork", params).await?;
+            runs::verify_scope(&result, &child)?;
+            child["nativeId"] = json!(key(&result["thread"], "id")?);
+            child["forkTurnId"] = json!(turn);
+            // The Codex fork inherits the parent's registered dynamic tools.
+            child["dynamicToolsVersion"] = thread["dynamicToolsVersion"].clone();
+        }
+        let linked = self.store("createLinked", child).await?;
+        self.changed(&t);
+        Ok(linked)
     }
 
     pub(super) async fn control(&'static self, action: &str, p: Value) -> R<Value> {
@@ -169,33 +196,14 @@ impl Engine {
             };
         }
         let t = key(&p, "threadId")?;
+        if branch::rewinding(&t) {
+            return Err("Wait for this task to finish rewinding.".into());
+        }
         let thread = self.thread(&t).await?;
         match action {
             "acknowledge" | "reconcile" => self.reconcile(thread, action == "acknowledge").await,
             "compare" => self.compare(&thread, &p).await,
-            "fork" | "child" => {
-                let mut child = json!({"projectId":thread["projectId"],"cwd":thread["cwd"],"parentId":t,"title":p["title"],
-                    "readOnly":thread["readOnly"]==true||p["readOnly"].as_bool().unwrap_or(true),"model":thread["model"],"effort":thread["effort"]});
-                if action == "fork" {
-                    let g = self.client.connect().await?;
-                    let mut params = runs::sandbox(&child);
-                    params["threadId"] = json!(key(&thread, "nativeId")
-                        .map_err(|_| "Send a message before forking this conversation.")?);
-                    params["excludeTurns"] = json!(true);
-                    if thread["turnId"].is_string() {
-                        params["lastTurnId"] = thread["turnId"].clone()
-                    }
-                    let fork = self.client.request(g, "thread/fork", params).await?;
-                    child["nativeId"] = json!(key(&fork["thread"], "id")?);
-                }
-                let linked = self.store("createLinked", child).await?;
-                if action == "fork" {
-                    self.patch(&key(&linked, "id")?, json!({"forkTurnId":thread["turnId"]}))
-                        .await?;
-                }
-                self.changed(&t);
-                Ok(linked)
-            }
+            "fork" | "child" => self.link(&thread, &p, action == "fork", None).await,
             "skills" => {
                 let g = self.client.connect().await?;
                 let result = self
@@ -228,16 +236,21 @@ impl Engine {
             }
             "compact" | "goal" => {
                 let native = key(&thread, "nativeId").map_err(|_| "Start a conversation first.")?;
-                let (g, _) = self.connect(false).await?;
+                let (g, identity) = self.connect(false).await?;
                 let mut params = json!({"threadId":native});
                 if action == "compact" {
-                    if self.live.lock().await.contains_key(&t) {
+                    permissions::check(&thread, &identity)?;
+                    if self.live.lock().await.contains_key(&t) || branch::rewinding(&t) {
                         return Err("Finish this turn before compacting.".into());
                     }
                     let mut resume = runs::sandbox(&thread);
                     resume["threadId"] = json!(native);
                     resume["excludeTurns"] = json!(true);
-                    self.client.request(g, "thread/resume", resume).await?;
+                    let session = self.client.request(g, "thread/resume", resume).await?;
+                    if session["thread"]["id"] != native {
+                        return Err("Codex resumed a different thread.".into());
+                    }
+                    runs::verify_scope(&session, &thread)?;
                     return self.client.request(g, "thread/compact/start", params).await;
                 }
                 let method = match p["op"].as_str() {

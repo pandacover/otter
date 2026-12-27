@@ -136,6 +136,9 @@ impl Store {
             tx.execute_batch(include_str!("store/index_insert.sql"))?;
             tx.commit()?;
         }
+        db.execute_batch("CREATE TABLE IF NOT EXISTS permission_defaults (
+            scope TEXT PRIMARY KEY NOT NULL, mode TEXT NOT NULL
+        ) STRICT;")?;
         db.execute(
             "UPDATE threads SET status='needsReview'
             WHERE status IN ('starting','running','waiting','stopping')",
@@ -166,6 +169,7 @@ impl Store {
     fn apply(&mut self, action: &str, p: &Value) -> Result<Value> {
         match action {
             "snapshot" => self.snapshot(),
+            "permissionDefault" => self.permission_default(p),
             "project" => self.project(p),
             "updateProject" => self.update_project(p),
             "create" | "createLinked" => self.create(p, action == "createLinked"),

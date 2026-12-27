@@ -9,8 +9,8 @@ import type { Thread } from '../session'
 vi.mock('../bridge', () => ({ call: vi.fn() }))
 // Loading the barrel in jsdom eagerly compiles every Lucide component.
 vi.mock('lucide-svelte', async () => {
-  const names = ['ArrowDown','ArrowUp','Bookmark','ChevronDown','FileText','Folder','Image','ListOrdered',
-    'LoaderCircle','Paperclip','Pause','Pencil','Play','ShieldCheck','Square','Trash2','X']
+  const names = ['ArrowDown','ArrowUp','Bookmark','Check','ChevronDown','FileText','Folder','Image','ListOrdered','Search',
+    'LoaderCircle','Plus','Monitor','Bot','GitBranch','Pause','Pencil','Play','ShieldCheck','Square','Trash2','X']
   const icon = (await import('lucide-svelte/icons/arrow-up')).default
   return Object.fromEntries(names.map(name => [name, icon]))
 })
@@ -45,6 +45,89 @@ beforeEach(() => {
 })
 afterEach(cleanup)
 
+it('filters the menu by favorite models without changing the current model', async () => {
+  const b = {...props.models[0], model:'model-b', displayName:'Model B'}
+  render(Composer,{...props,models:[...props.models,b]})
+  await fireEvent.click(screen.getByLabelText('Model'))
+  await fireEvent.click(screen.getByLabelText('Add Model A to favorites'))
+  await fireEvent.click(screen.getByLabelText('Favorite models'))
+  expect(screen.getByRole('option',{name:'Model A'}).getAttribute('aria-selected')).toBe('true')
+  expect(screen.queryByRole('option',{name:'Model B'})).toBeNull()
+  await fireEvent.click(screen.getByLabelText('All models'))
+  expect(screen.getByRole('option',{name:'Model B'})).toBeTruthy()
+  expect(invoke).not.toHaveBeenCalled()
+})
+
+it('searches models, selects by keyboard and returns focus without sending', async () => {
+  const b = {...props.models[0], model:'model-b', displayName:'Second model'}
+  render(Composer,{...props,models:[...props.models,b]})
+  invoke.mockResolvedValueOnce({...thread,model:b.model,effort:'medium'})
+  const trigger = screen.getByLabelText('Model')
+  expect(screen.queryByLabelText('Task mode')).toBeNull()
+  await fireEvent.click(trigger)
+  const search = screen.getByLabelText('Search models')
+  await fireEvent.input(search,{target:{value:'second'}})
+  expect(screen.queryByRole('option',{name:'Model A'})).toBeNull()
+  await fireEvent.keyDown(search,{key:'Enter'})
+  await waitFor(()=>expect(trigger.textContent).toContain('Second model'))
+  expect(invoke).toHaveBeenCalledWith('session','update',{threadId:'t1',model:'model-b',effort:'medium'})
+  await fireEvent.keyDown(search,{key:'Escape'})
+  expect(document.activeElement).toBe(trigger)
+  expect(sends()).toHaveLength(0)
+})
+
+it('pastes a video into its original draft and sends the registered copy', async () => {
+  const view = render(Composer,props)
+  const path = 'C:\\saved\\Recording.mp4'
+  invoke.mockResolvedValueOnce({path})
+  const file = new File(['\0\0\0\x18ftypisom'], 'Recording.mp4', {type:'video/mp4'})
+  await fireEvent.paste(field(), {clipboardData:{files:[file]}})
+  await view.rerender({thread:{...thread,id:'other'}})
+  await waitFor(()=>expect(invoke).toHaveBeenCalledWith('session','attach',{
+    data:expect.stringMatching(/^data:video\/mp4;base64,/),videoName:file.name,
+  }))
+  expect(screen.queryByText(file.name)).toBeNull()
+  await view.rerender({thread})
+  await screen.findByLabelText('Preview Recording.mp4')
+  await fireEvent.keyDown(field(),{key:'Enter'})
+  await waitFor(()=>expect(sends()[0]?.[2]).toMatchObject({threadId:'t1',attachments:[path]}))
+})
+
+it('accepts dropped videos and leaves ordinary text paste alone', async () => {
+  const view = render(Composer, props)
+  expect(await fireEvent.paste(field(),{clipboardData:{files:[],types:['text/plain']}})).toBe(true)
+  expect(invoke).not.toHaveBeenCalled()
+  invoke.mockResolvedValueOnce({path:'C:\\saved\\clip.mov'})
+  await view.component.dropFiles(['C:\\clip.mov'])
+  await screen.findByLabelText('Preview clip.mov')
+  await view.component.flush()
+})
+
+it('explains managed and inherited access and prevents unavailable choices', async () => {
+  const view = render(Composer, {...props, thread:{...thread,readOnly:true,permissionLocked:true}, parentTitle:'Audit'})
+  await fireEvent.click(screen.getByLabelText('Model'))
+  await fireEvent.click(screen.getByLabelText('Permission scope'))
+  expect(screen.getByLabelText('Permissions').querySelectorAll('[role=option]')).toHaveLength(5)
+  expect((screen.getByRole('option',{name:'Full access'}) as HTMLButtonElement).disabled).toBe(true)
+  expect(screen.getByRole('option',{name:'Full access'}).textContent).toContain('inherited from Audit')
+  await view.rerender({thread,identity:{permissionBlocks:{full:'Managed policy disallows this choice.'}}})
+  expect(screen.getByRole('option',{name:'Full access'}).textContent).toContain('Managed policy')
+  expect((screen.getByRole('option',{name:'Auto'}) as HTMLButtonElement).disabled).toBe(false)
+  expect(invoke).not.toHaveBeenCalled()
+})
+
+it('sends the selected plan and permission with the prompt and keeps them independent', async () => {
+  const view = render(Composer, {...props, identity:{planAvailable:true}})
+  invoke.mockResolvedValueOnce({...thread,plan:true})
+  await fireEvent.click(screen.getByLabelText('Model'))
+  await fireEvent.click(screen.getByRole('option',{name:'Plan'}))
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('session','update',{threadId:'t1',plan:true}))
+  await view.rerender({thread:{...thread,plan:true,permission:'auto'}})
+  await type('Outline a migration')
+  await fireEvent.keyDown(field(), { key:'Enter' })
+  await waitFor(() => expect(sends()[0]?.[2]).toMatchObject({plan:true,permission:'auto'}))
+})
+
 it('checks saved revision, submits once, then clears only the accepted draft', async () => {
   render(Composer, props)
   await type('Check this change')
@@ -62,6 +145,21 @@ it('checks saved revision, submits once, then clears only the accepted draft', a
   expect(field().value).toBe('')
 })
 
+it('changes the next queued model and effort without reconfiguring the live turn', async () => {
+  const model = {...props.models[0], model:'model-b',displayName:'Model B',defaultReasoningEffort:'low',
+    supportedReasoningEfforts:[{reasoningEffort:'low',description:'Quick'}, {reasoningEffort:'high',description:'Thorough'}]}
+  render(Composer,{...props,models:[...props.models,model],thread:{...thread,status:'running',turnId:'x',permission:'supervised'}})
+  await fireEvent.click(screen.getByLabelText('Model'))
+  await fireEvent.click(screen.getByRole('option',{name:'Model B'}))
+  expect(screen.getByLabelText('Reasoning effort').textContent).toContain('low')
+  await fireEvent.click(screen.getByRole('option',{name:'high'}))
+  expect(invoke).not.toHaveBeenCalled()
+  expect((screen.getByLabelText('Permission scope') as HTMLButtonElement).disabled).toBe(true)
+  await type('Queued prompt')
+  await fireEvent.keyDown(field(),{key:'Enter'})
+  await waitFor(()=>expect(sends()[0]?.[2]).toMatchObject({mode:'queue',permission:'supervised',model:'model-b',effort:'high'}))
+})
+
 it('keeps the full workspace path available without filling the footer', async () => {
   const cwd = 'C:\\Projects\\Platform\\Zero\\'
   const view = render(Composer,{ ...props, thread:{...thread,cwd} })
@@ -69,6 +167,41 @@ it('keeps the full workspace path available without filling the footer', async (
   expect(screen.getByLabelText(cwd)).toBe(screen.getByTitle(cwd))
   await view.rerender({thread:{...thread,cwd:'D:\\'}})
   expect(screen.getByTitle('D:\\').textContent?.trim()).toBe('D:\\')
+})
+
+it('shows pending text before the draft write and preserves a follow-up across acceptance', async () => {
+  let finish!: (v:unknown)=>void
+  invoke.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+  const showPending = vi.fn()
+  const view = render(Composer,{...props,showPending})
+  await type('First')
+  const send = view.component.submit()
+  await tick()
+  expect(showPending).toHaveBeenCalledWith(thread.id,expect.objectContaining({text:'First'}))
+  expect(field().value).toBe('')
+  expect(sends()).toHaveLength(0)
+  await type('Second')
+  await fireEvent.keyDown(field(),{key:'Enter'})
+  finish({...thread,revision:4})
+  await send
+  expect(sends()).toHaveLength(1)
+  expect(sends()[0][2]).toMatchObject({text:'First',operationId:showPending.mock.calls[0][1].operationId})
+  expect(field().value).toBe('Second')
+  expect(invoke).toHaveBeenLastCalledWith('session','draft',expect.objectContaining({text:'Second'}))
+})
+
+it('restores both the original and newly typed text on late rejection',async()=>{
+  let reject!: (err:Error)=>void
+  invoke.mockImplementationOnce(()=>new Promise((_,fail)=>{reject=fail}))
+  const view = render(Composer,{...props,thread:{...thread,draft:'First'}})
+  const send = view.component.submit()
+  await tick()
+  await type('More')
+  reject(new Error('Failed'))
+  await send
+  await view.component.flush()
+  expect(field().value).toBe('First\n\nMore')
+  expect(sends()).toHaveLength(1)
 })
 
 it('shows save failure and retains unsent text without dispatch', async () => {
@@ -89,7 +222,8 @@ it('keeps the original thread, draft and delivery target across a late rejection
   invoke.mockImplementationOnce(() => new Promise((_resolve,reject) => { decline = reject }))
   const active: Thread = { ...thread, draft:'Check scope', status:'running', turnId:'a', runId:'r' }
   const view = render(Composer,{ ...props, thread:active })
-  await fireEvent.change(screen.getByLabelText('Delivery'),{target:{value:'steer'}})
+  await fireEvent.click(screen.getByLabelText('Delivery'))
+  await fireEvent.click(screen.getByRole('option', {name:'Steer current turn'}))
   await fireEvent.click(screen.getByLabelText('Steer current turn'))
   await waitFor(() => expect(sends()).toHaveLength(1))
   expect(sends()[0][2]).toMatchObject({ threadId:'t1', mode:'steer', turnId:'a' })
@@ -157,12 +291,17 @@ it('restores a stash by merging both text and attachments without overwriting th
 it('changes only the selected queue entry and requires an explicit resume after a pause', async () => {
   const queued = {threadId:'t1',text:'Second task',attachments:[],paused:true,id:'q2'}
   invoke.mockResolvedValue(null)
-  render(Composer,{...props,queue:[queued]})
+  render(Composer,{...props,queue:[queued],thread:{...thread,draft:'keep this'}})
   await fireEvent.click(screen.getByText('Manage'))
-  await fireEvent.click(screen.getByLabelText('Edit message'))
-  await fireEvent.input(screen.getByLabelText('Queued prompt'), {target:{value:'Review only'}})
+  await fireEvent.click(screen.getByLabelText('Edit in composer'))
+  await waitFor(()=>expect(field().value).toBe('Second task'))
+  await type('Review only')
   await fireEvent.click(screen.getByText('Save'))
-  expect(invoke).toHaveBeenCalledExactlyOnceWith('session','queue',{threadId:'t1',id:'q2',op:'edit',text:'Review only'})
+  expect(invoke).toHaveBeenCalledExactlyOnceWith('session','queue',expect.objectContaining({
+    threadId:'t1',id:'q2',op:'replace',text:'Review only',attachments:[],originalText:'Second task'
+  }))
+  await waitFor(()=>expect(field().value).toBe('keep this'))
+  await fireEvent.click(screen.getByText('Manage'))
   await waitFor(() => expect((screen.getByText('Resume') as HTMLButtonElement).disabled).toBe(false))
   await fireEvent.click(screen.getByText('Resume'))
   expect(invoke).toHaveBeenLastCalledWith('session','queue',expect.objectContaining({threadId:'t1',op:'resume'}))
@@ -225,4 +364,14 @@ it('targets the selected run when stopping and ignores a second click while pend
   expect(invoke).toHaveBeenCalledExactlyOnceWith('session','stop',{threadId:'t1',runId:'run'})
   resolve()
   await waitFor(() => expect(refresh).toHaveBeenCalled())
+})
+
+it('steers the saved queue ID into a specific running turn without replacing the current draft',async()=>{
+  const queued = {threadId:'t1',text:'Second task',attachments:[],paused:false,id:'q2'}
+  render(Composer,{...props,thread:{...thread,draft:'Still typing',status:'running',turnId:'turn'},queue:[queued]})
+  await fireEvent.click(screen.getByText('Manage'))
+  await fireEvent.click(screen.getByText('Send now'))
+  await waitFor(()=>expect(refresh).toHaveBeenCalled())
+  expect(sends().map(([, , payload])=>payload)).toEqual([{threadId:'t1',mode:'steer',turnId:'turn',queueId:'q2'}])
+  expect(field().value).toBe('Still typing')
 })

@@ -1,12 +1,34 @@
 use super::*;
 
-fn message_row(row: &Row<'_>) -> rusqlite::Result<Value> {
+fn message_row(row: &Row<'_>, compact: bool, timeline: bool) -> rusqlite::Result<Value> {
     let mut value = decode(row, "extra")?;
     value["id"] = row.get::<_, String>("id")?.into();
     value["threadId"] = row.get::<_, String>("thread_id")?.into();
     value["seq"] = row.get::<_, i64>("seq")?.into();
     value["role"] = row.get::<_, String>("role")?.into();
-    value["text"] = row.get::<_, String>("text")?.into();
+    // Item completion alone does not mean that the containing turn succeeded.
+    // Include terminal outcomes for older turns without a second history call.
+    if compact {
+        if let Some(status) = row.get::<_, Option<String>>("run_status")? {
+            value["runStatus"] = status.into();
+            value["runStarted"] = row.get::<_, Option<i64>>("run_started")?.into();
+            value["runEnded"] = row.get::<_, Option<i64>>("run_ended")?.into();
+        }
+    }
+    // Keep command titles, status and search intact. Large completed output
+    // only crosses the bridge when the corresponding disclosure opens.
+    if compact
+        && value["role"] == "tool"
+        && (value["command"].is_string() || value["toolLabel"].is_string())
+        && matches!(value["status"].as_str(), Some("completed" | "failed"))
+        && ((timeline && value["runStatus"] == "completed")
+            || row.get_ref("text")?.as_bytes()?.len() > 2048)
+    {
+        value["deferred"] = true.into();
+        value["text"] = "".into();
+    } else {
+        value["text"] = row.get::<_, String>("text")?.into();
+    }
     Ok(value)
 }
 
@@ -28,18 +50,17 @@ impl Store {
         let save = self.db.savepoint()?;
         // Preserve order on partial updates. Never let an item ID from a
         // different thread overwrite the original, even on a late event.
-        let changes = save.execute(
-            "INSERT INTO messages(id,thread_id,seq,role,text,extra)
+        let seq: i64 = save
+            .query_row(
+                "INSERT INTO messages(id,thread_id,seq,role,text,extra)
             VALUES(?1,?2,(SELECT coalesce(max(seq),0)+1 FROM messages WHERE thread_id=?2),?3,?4,?5)
             ON CONFLICT(id) DO UPDATE SET text=excluded.text,extra=excluded.extra,role=excluded.role
-            WHERE messages.thread_id=excluded.thread_id",
-            params![id, thread, role, text, Value::Object(extra).to_string()],
-        )?;
-        ensure!(
-            changes == 1,
-            "Message ID already belongs to another thread."
-        );
-        let seq: i64 = save.query_row("SELECT seq FROM messages WHERE id=?", [id], |r| r.get(0))?;
+            WHERE messages.thread_id=excluded.thread_id RETURNING seq",
+                params![id, thread, role, text, Value::Object(extra).to_string()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .context("Message ID already belongs to another thread.")?;
         save.execute(
             "UPDATE threads SET updated=? WHERE id=?",
             params![now(), thread],
@@ -59,14 +80,47 @@ impl Store {
         } else {
             p["before"].as_i64().unwrap_or(i64::MAX)
         };
-        let mut statement = self.db.prepare_cached(
-            "SELECT * FROM messages WHERE thread_id=? AND seq<? ORDER BY seq DESC LIMIT ?",
-        )?;
-        let mut page = statement
-            .query_map(params![id, before, limit + 1], message_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let more = page.len() > limit as usize;
-        page.truncate(limit as usize);
+        let compact = p["compactTools"] == true;
+        // Long completed turns can have hundreds of invisible tool calls.
+        // Count those against the memory bound, not the visible page size.
+        // Exact row requests and search anchors retain their original cursors.
+        let timeline = compact && p["timeline"] == true && p["around"].is_null();
+        let cap = if timeline {
+            (limit * 12).min(800)
+        } else {
+            limit
+        };
+        let mut statement = self.db.prepare_cached(if compact {
+            "SELECT m.*, r.status AS run_status, r.started AS run_started, r.ended AS run_ended FROM messages m
+             LEFT JOIN runs r ON r.id=json_extract(m.extra,'$.runId') AND r.thread=m.thread_id
+             WHERE m.thread_id=? AND m.seq<? ORDER BY m.seq DESC LIMIT ?"
+        } else {
+            "SELECT * FROM messages WHERE thread_id=? AND seq<? ORDER BY seq DESC LIMIT ?"
+        })?;
+        let mut rows = statement.query(params![id, before, cap + 1])?;
+        let mut page = Vec::new();
+        let (mut visible, mut prompts, mut bytes) = (0, 0, 0);
+        while page.len() < cap as usize && visible < limit {
+            let Some(row) = rows.next()? else { break };
+            let item = message_row(row, compact, timeline)?;
+            if item["role"] != "tool" || item["runStatus"] != "completed" {
+                visible += 1;
+            }
+            if item["role"] == "user" {
+                prompts += 1;
+            }
+            if timeline {
+                bytes += row.get_ref("extra")?.as_bytes()?.len()
+                    + item["text"].as_str().map_or(0, str::len);
+            }
+            page.push(item);
+            if timeline
+                && (bytes >= 2 * 1024 * 1024 || (prompts >= 6 && page.len() >= limit as usize))
+            {
+                break;
+            }
+        }
+        let more = rows.next()?.is_some();
         page.reverse();
         let mut result = json!({"hasMore":more});
         result["messages"] = Value::Array(page);

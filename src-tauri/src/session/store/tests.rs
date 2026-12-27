@@ -17,6 +17,176 @@ fn setup() -> (TempDir, Store, Value, Value) {
 }
 
 #[test]
+fn timeline_pages_past_folded_tools_without_losing_detail() {
+    let (_dir, mut s, _, t) = setup();
+    super::super::journal::init(&s.db).unwrap();
+    s.db.execute(
+        "INSERT INTO runs(id,thread,status,started,ended) VALUES('run',?,'completed',1000,43000)",
+        [t["id"].as_str().unwrap()],
+    )
+    .unwrap();
+    for i in 0..182 {
+        let role = match i {
+            0 => "user",
+            181 => "assistant",
+            _ => "tool",
+        };
+        s.message(&json!({"id":i.to_string(),"threadId":t["id"],"runId":"run","role":role,"command":"test","status":"completed","text":"body"})).unwrap();
+    }
+    let page = s
+        .action(
+            "history",
+            &json!({"threadId":t["id"],"timeline":true,"compactTools":true}),
+        )
+        .unwrap();
+    assert_eq!(page["hasMore"], false);
+    assert_eq!(page["messages"].as_array().unwrap().len(), 182);
+    assert_eq!(page["messages"][0]["role"], "user");
+    assert_eq!(page["messages"][1]["deferred"], true);
+    assert_eq!(page["messages"][1]["runStarted"], 1000);
+    assert_eq!(page["messages"][1]["runEnded"], 43000);
+    assert_eq!(page["messages"][181]["text"], "body");
+    let detail = s
+        .action("history", &json!({"threadId":t["id"],"around":2,"limit":1}))
+        .unwrap();
+    assert_eq!(detail["messages"][0]["text"], "body");
+    let short = s
+        .action(
+            "history",
+            &json!({"threadId":t["id"],"limit":2,"before":182,"timeline":true,"compactTools":true}),
+        )
+        .unwrap();
+    assert_eq!(short["messages"].as_array().unwrap().len(), 24);
+    assert_eq!(short["hasMore"], true);
+}
+
+#[test]
+fn compact_history_defers_large_command_results_and_keeps_search_and_detail() {
+    let (_dir, mut s, _, t) = setup();
+    super::super::journal::init(&s.db).unwrap();
+    s.db.execute(
+        "INSERT INTO runs(id,thread,status) VALUES('run',?,'failed')",
+        [t["id"].as_str().unwrap()],
+    )
+    .unwrap();
+    let body = "needle repeated ".repeat(500);
+    let saved = s.message(&json!({"id":"tool","threadId":t["id"],"runId":"run","role":"tool","command":"read","text":body,"status":"completed"})).unwrap();
+    let page = s
+        .action("history", &json!({"threadId":t["id"],"compactTools":true}))
+        .unwrap();
+    let summary = &page["messages"][0];
+    assert_eq!(summary["runStatus"], "failed");
+    assert_eq!(summary["deferred"], true);
+    assert_eq!(summary["text"], "");
+    assert_eq!(summary["command"], "read");
+    let full = s
+        .action(
+            "history",
+            &json!({"threadId":t["id"],"around":summary["seq"],"limit":1}),
+        )
+        .unwrap();
+    assert_eq!(full["messages"][0], saved);
+    assert_eq!(
+        s.action("search", &json!({"query":"needle"})).unwrap()[0]["seq"],
+        saved["seq"]
+    );
+}
+
+#[test]
+fn permission_defaults_only_apply_to_new_threads_and_read_only_children_stay_locked() {
+    let (dir, mut s, project, original) = setup();
+    let payload = json!({"projectId":project["id"]});
+    let id = original["id"].as_str().unwrap();
+    // A pre-permission-mode database has no permission or plan keys in extra.
+    s.db.execute("UPDATE threads SET extra='{}' WHERE id=?", [id])
+        .unwrap();
+    s.action("permissionDefault", &json!({"permission":"full"}))
+        .unwrap();
+    assert_eq!(s.thread(id).unwrap()["permission"], "edits");
+    let full = s.action("create", &payload).unwrap();
+    assert_eq!(full["permission"], "full");
+    s.action(
+        "permissionDefault",
+        &json!({"permission":"supervised","projectId":project["id"]}),
+    )
+    .unwrap();
+    assert_eq!(
+        s.action("create", &payload).unwrap()["permission"],
+        "supervised"
+    );
+    s.action(
+        "update",
+        &json!({"threadId":id,"permission":"readOnly","plan":true}),
+    )
+    .unwrap();
+    let child = s
+        .action(
+            "createLinked",
+            &json!({"parentId":id,"projectId":project["id"],"permission":"full"}),
+        )
+        .unwrap();
+    assert_eq!(child["permission"], "readOnly");
+    assert_eq!(child["permissionLocked"], true);
+    s.action("update", &json!({"threadId":id,"permission":"auto"}))
+        .unwrap();
+    drop(s);
+    let mut s = Store::open_profile(dir.path(), false).unwrap();
+    let current = s.thread(id).unwrap();
+    assert_eq!(current["permission"], "auto");
+    assert_eq!(current["plan"], true);
+    let defaults = s.snapshot().unwrap()["permissionDefaults"].clone();
+    assert_eq!(defaults[""], "full");
+    assert_eq!(defaults[project["id"].as_str().unwrap()], "supervised");
+    assert!(s
+        .action(
+            "update",
+            &json!({"threadId":child["id"],"permission":"edits"})
+        )
+        .is_err());
+    assert!(s
+        .action("update", &json!({"threadId":id,"permission":"unknown"}))
+        .is_err());
+    s.action(
+        "permissionDefault",
+        &json!({"projectId":project["id"],"permission":null}),
+    )
+    .unwrap();
+    assert_eq!(s.action("create", &payload).unwrap()["permission"], "full");
+}
+
+#[test]
+fn empty_tasks_are_distinct_from_threads_with_saved_work() {
+    let (_dir, mut store, project, _) = setup();
+    let task = store
+        .action("create", &json!({"projectId":project["id"]}))
+        .unwrap();
+    let id = &task["id"];
+    let placeholder = |store: &Store| {
+        store.snapshot().unwrap()["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|thread| thread["id"] == *id)
+            .unwrap()["placeholder"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(placeholder(&store));
+    let stash = store
+        .action("stash", &json!({"threadId":id,"text":"Keep this"}))
+        .unwrap();
+    assert!(!placeholder(&store));
+    store
+        .action("deleteStash", &json!({"threadId":id,"id":stash["id"]}))
+        .unwrap();
+    assert!(placeholder(&store));
+    store
+        .message(&json!({"id":"first","threadId":id,"role":"user","text":"Hello"}))
+        .unwrap();
+    assert!(!placeholder(&store));
+}
+
+#[test]
 fn restore_drafts_and_expire_active_runs_without_replay() {
     let (dir, mut s, _, thread) = setup();
     let id = thread["id"].as_str().unwrap();
@@ -52,6 +222,8 @@ fn message_reconciliation_history_cursors_and_fts_are_consistent() {
         let item = json!({"id":format!("m{i}"),"threadId":id,"role":"assistant","text":format!("Answer{i}")});
         assert_eq!(s.message(&item).unwrap()["seq"], i);
     }
+    let snapshot = s.action("snapshot", &Value::Null).unwrap();
+    assert_eq!(snapshot["threads"][0]["preview"], "Answer10");
     let mut final_item = json!({"id":"m5","threadId":id,"role":"tool","text":"Feliz cumpleaños","exitCode":0,
         "runId":"abc","attachments":["a.png"]});
     assert_eq!(s.message(&final_item).unwrap()["seq"], 5);

@@ -10,11 +10,19 @@ export type ThreadStatus =
   | 'failed'
   | 'partial'
   | 'needsReview'
+export type Permission = 'readOnly' | 'supervised' | 'edits' | 'auto' | 'full'
 export interface Thread {
+  writers?: {id:string;title:string;paths:string[];commandActive:boolean}[]
+  permission?: Permission
+  permissionLocked?: boolean
+  plan?: boolean
   id: string
   projectId: string
   title: string
   cwd: string
+  preview?: string
+  placeholder?: boolean
+  draftLabel?: string
   status: ThreadStatus
   pinned: boolean
   archived: boolean
@@ -30,10 +38,25 @@ export interface Thread {
   revision: number
   turnId?: string | null
   runId?: string | null
+  checkpointPending?: boolean
+  checkpointError?: string | null
   usage?: unknown
   goal?: Goal | null
   error?: string | null
 }
+export function draftPreview(text:string, paths:string[]) {
+  if (text) return text.slice(0,100).replace(/\s+/g,' ').trim() || 'Untitled draft'
+  return paths[0]?.split(/[\\/]/).pop() ?? ''
+}
+
+export function isVideo(path: string) {
+  return /\.(mp4|m4v|mov|webm|mkv|avi)$/i.test(path)
+}
+
+export function threadLabel(t:Thread) {
+  return t.title==='New task' && t.draftLabel ? t.draftLabel : t.title || 'New task'
+}
+
 export interface Model {
   model: string
   displayName: string
@@ -41,7 +64,15 @@ export interface Model {
   supportedReasoningEfforts: { reasoningEffort: string; description: string }[]
   defaultReasoningEffort: string
 }
+export type RewindMode = 'edit' | 'editRevert' | 'revert'
 export interface Message {
+  runStatus?: ThreadStatus
+  runStarted?: number | null
+  runEnded?: number | null
+  toolAt?: number
+  fileCount?: number
+  operationId?: string | null
+  deferred?: boolean
   threadId: string
   id: string
   seq: number
@@ -49,6 +80,8 @@ export interface Message {
   text: string
   runId?: string | null
   command?: string | null
+  itemType?: string | null
+  toolLabel?: string | null
   cwd?: string | null
   exitCode?: number | null
   status?: string | null
@@ -56,6 +89,8 @@ export interface Message {
   truncated?: boolean
 }
 export interface PendingRequest {
+  agent?: { id: string; name: string; cwd?: string } | null
+  blockedReason?: string
   threadId: string
   requestId: string
   method: string
@@ -63,6 +98,8 @@ export interface PendingRequest {
   decisions: string[]
 }
 export interface Queued {
+  permission?: Permission
+  plan?: boolean
   id: string
   threadId: string
   text: string
@@ -79,6 +116,9 @@ export interface Goal {
   timeUsedSeconds?: number
 }
 export interface Identity {
+  permissionBlocks?: Partial<Record<Permission,string>>
+  policyKnown?: boolean
+  planAvailable?: boolean
   connected: boolean
   account?: string | null
   version?: string | null
@@ -86,6 +126,7 @@ export interface Identity {
   rateLimits?: unknown
 }
 export interface Snapshot extends Identity {
+  permissionDefaults?: Record<string,Permission>
   projects: Project[]
   threads: Thread[]
   activeId?: string | null
@@ -102,7 +143,7 @@ export type Hit = {
   seq?: number
   archived?: boolean
 }
-export type SessionEvent = { kind: string; seq: number; threadId?: string; error?: string }
+export type SessionEvent = { kind: string; seq: number; threadId?: string; error?: string; usage?: unknown; commandActive?: boolean; paths?: string[] }
 export const initial: Snapshot = {
   projects: [],
   threads: [],
@@ -190,10 +231,15 @@ export interface Preferences {
   theme: 'light' | 'dark' | 'system'
   size: number
   notifications: boolean
+  promptSuggestions: boolean
   bindings: typeof keys
   reconnect?: boolean
+  background: 'observatory' | 'plain'
+  favoriteModels: string[]
+  density: 'detailed' | 'compact'
   sidebar: boolean
   width: number
+  hiddenProjects?: string[]
   collapsed: string[]
   unread: string[]
 }
@@ -201,9 +247,14 @@ export const defaults: Preferences = {
   theme: 'system',
   size: 15,
   notifications: true,
+  promptSuggestions: true,
   bindings: keys,
+  background: 'observatory',
+  favoriteModels: [],
+  density: 'detailed',
   sidebar: true,
-  width: 436,
+  width: 0, // Follow the window until the user resizes the review pane.
+  hiddenProjects: [],
   collapsed: [],
   unread: [],
 }

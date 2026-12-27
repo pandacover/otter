@@ -31,9 +31,31 @@ export class Workspace {
 
   receive = (event: SessionEvent) => {
     if (event.kind === 'error') this.notify(event.error || 'The session was interrupted.')
+    if ((event.kind === 'usage' || event.kind === 'writerActivity') && event.seq <= this.seen) return
     const gap = !!event.seq && event.seq > this.seen + 1
     if (event.seq) this.seen = Math.max(this.seen, event.seq)
     if (gap) this.revision++
+    // Commands only change the activity of existing peers. Admission and
+    // release still trigger snapshots to reconcile checkout membership.
+    if (event.kind === 'writerActivity' && !gap && this.initialized && !this.reading) {
+      let changed = false
+      const threads = this.data.threads.map(t => {
+        if (!t.writers?.some(w => w.id === event.threadId)) return t
+        changed = true
+        return {...t, writers:t.writers.map(w => w.id === event.threadId
+          ? {...w, paths:event.paths ?? w.paths, commandActive:event.commandActive ?? w.commandActive}
+          : w)}
+      })
+      if (changed) this.data = {...this.data, threads}
+      return
+    }
+    // Accounting changes throughout a turn. Avoid reading the entire workspace
+    // for each sample, but reconcile gaps and concurrent snapshots as usual.
+    if (event.kind === 'usage' && !gap && this.initialized && !this.reading) {
+      this.data = { ...this.data, threads:this.data.threads.map(t =>
+        t.id === event.threadId ? {...t,usage:event.usage} : t) }
+      return
+    }
     if (event.kind !== 'message' || gap) void this.refresh()
   }
 
@@ -90,7 +112,7 @@ export class Workspace {
     this.jump = seq != null ? { seq, nonce: ++this.nonce } : undefined
     this.markRead()
     const current = this.thread
-    if (!id || !current) return
+    if (!id || !current) return this.cancelSelection()
     if (this.prefs.collapsed.includes(current.projectId)) {
       this.prefs.collapsed = this.prefs.collapsed.filter((key) => key !== current.projectId)
     }
@@ -99,6 +121,10 @@ export class Workspace {
     clearTimeout(this.saveTimer)
     this.pendingSelection = id
     this.saveTimer = setTimeout(() => void this.flushSelection(), 350)
+  }
+  cancelSelection() {
+    clearTimeout(this.saveTimer)
+    this.pendingSelection = undefined
   }
   flushSelection() {
     clearTimeout(this.saveTimer)
