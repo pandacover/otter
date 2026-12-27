@@ -1,9 +1,25 @@
 import { expect, it, vi } from 'vitest'
 import { call } from '../bridge'
+import { bindRecipe, recipe } from './recipes'
 import { initial, type Thread } from '../session'
 import { Workflow } from './workflow.svelte'
 
 vi.mock('../bridge',()=>({call:vi.fn()}))
+
+it('rebinds parallel prerequisites without reusing grants or silently changing reviewers',()=>{
+  const {workflow,scene}=plan()
+  workflow.steps[0].brief='Study {object} for {goal}'
+  workflow.steps[0].request={permission:'full'}
+  const saved=recipe('Check',workflow.steps,scene.collab)
+  expect(JSON.stringify(saved)).not.toContain('permission')
+  workflow.steps=bindRecipe(saved,['paint','model','review'],scene.collab,{...scene,active:'{goal}',frame:3},'fit')
+  expect(workflow.steps[0].brief).toBe('Study {goal} for fit')
+  expect(workflow.steps[2]).toMatchObject({after:['paint','model'],hold:true})
+  scene.collab.assignments=[]
+  workflow.start(scene,'')
+  expect(call).not.toHaveBeenCalled()
+  expect(workflow.issue).toContain('Reviewer')
+})
 
 function plan(){
   const threads=['model','paint','review'].map(id=>({

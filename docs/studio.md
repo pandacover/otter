@@ -185,15 +185,63 @@ and bump. The local GPU preview approximates Blender's noise and bump.
 **Apply shader** assigns a new graph to the object. It does not convert
 arbitrary existing shader networks. Verify the result in Blender before export.
 
+### Capture
+
+Select an armature and open **Create → Capture**. Choose an offset and
+0.4–10 seconds from a local reference video up to 1 GiB. The owner chooses
+the file. Local pose detection samples one person at 15 Hz. Only the derived
+track goes to the temporary Blender link. On a new Windows machine, run
+`py -3.13 tools/pose/setup.py` once from the Zero source directory to download
+the verified pose model and install its libraries in a user-local environment.
+
+Check the pose preview, heading, smoothing and bone assignments before applying.
+The clip must fit inside the timeline. Move any active action into a layer in
+**Motion** first. Capture writes in-place FK rotations to a new NLA strip.
+It assumes unmapped parents are at rest. Inspect contacts and correct sliding
+afterward. Root travel, fingers and facial expressions need separate animation.
+
+### Evaluate
+
+Select a mesh, then choose another visible mesh in **Create → Evaluate**.
+**Match silhouette** compares outlines against a reference. **Reduce occlusion**
+measures visibility past a blocker. Studio searches a bounded set of translations
+and optionally uniform scales within ±25% for matching. Review front, side and
+top projections and scores before choosing **Apply and verify**.
+
+These measurements cover the two opaque meshes at the current frame. They omit
+lighting, shading and other occluders. The limit per mesh is 120,000 vertices
+and 180,000 triangles. Applying requires an editable, unlocked, static source
+without a parent. Blender rechecks both meshes and rolls back a correction
+if the measured gain falls short.
+
 ### Agent access
 
 The `zero_blender` tool accepts `study` with a name and a tool from
-`modeling`, `rigging`, `layers` or `shader`. Provide `params` for selections
+`modeling`, `rigging`, `layers`, `shader`, `capture` or `evaluation`. Provide `params` for selections
 such as a bone and its target or a mesh element. Use the returned action
 guide, object stamp and token for a `create` proposal. Include the token and
 action in `params`. Review the parameters in Studio before applying.
 These operations require human review even when Live edits is on. Reinspect
 after a stale result. Do not retry a failed preview without checking Blender.
+
+## Preview in Godot
+
+Choose **Godot → Validate preview** to test the current GLB in a temporary,
+headless Godot 4 project. If detection fails, set `ZERO_GODOT_EXE` to the
+full executable path. Validation checks mesh presence, animation track targets
+and finite transforms at up to 25 samples per clip, with up to 64 clips.
+Gameplay behavior and rendered appearance still need review in the game.
+
+**Choose project and link** adds a new `res://ZeroStudio_<id>/` folder to
+a project previously opened in Godot. Select its `project.godot`, then
+instance the generated `Studio.tscn` inside your local debug scene. Zero
+leaves the project settings and existing scenes untouched. Use **Update
+preview** or enable automatic updates while the panel is open. Updates wait
+1.2 seconds for edits to settle and validate the model before publishing.
+
+With a debug game connected, play or hold a clip at the Studio frame, or use
+**Use game frame** to bring the game position back to Studio. **Unlink**
+stops the relay and keeps the generated scene. A new link gets its own folder.
 
 ## Collaborate with agents
 
@@ -251,6 +299,20 @@ session and continues when the panel closes. Task conversations persist.
 An agent cursor marks its target in the preview. Select the agent to follow
 its target and supported inspection angle. Orbit to take control again.
 Markers expire after 30 seconds. Camera renders have no matching orbit view.
+
+### Workflow templates
+
+Open **Workflow templates** with an empty plan to choose a preset or a
+saved project template. Link a different task for each listed role. Set the
+goal and load the draft. Check the expanded briefs and handoff gates before
+starting. Loading a template never starts agents or changes their permissions.
+
+To make a reusable template, build a draft and save it under a unique name.
+Use `{object}`, `{scene}`, `{file}`, `{frame}` and `{goal}` in briefs for
+values that change between runs. Only the owner can manage the library.
+Up to 32 templates per project retain roles, briefs, prerequisites and
+approvals. Task identities, permissions and previous results stay out of the
+library. Clear the draft to load another template or delete a saved one.
 
 ### Project direction and surface notes
 

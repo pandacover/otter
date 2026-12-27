@@ -1,6 +1,7 @@
 <script lang="ts">
   import { X, ArrowUpRight, Play, Pause } from 'lucide-svelte'
   import Picker from '../Picker.svelte'
+  import Recipes from './Recipes.svelte'
   import { permissionLabel } from '../permissions'
   import type { Scene, Collab } from './scene'
   import type { Workflow } from './workflow.svelte'
@@ -21,6 +22,9 @@
     {#if steps.length}<small>{steps.filter(s=>s.stage==='done').length} / {steps.length} complete</small>{/if}
   </div>
   {#if !workflow.started}
+    {#key scene.ticket}
+      <Recipes {scene} {access} {workflow} {actor} {pending}/>
+    {/key}
     <p>Independent steps run in parallel. Each step sends its report to the specialists that depend on it. Task drafts stay separate.</p>
   {/if}
   {#each steps as step,i (step.task)}

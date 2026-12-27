@@ -5,7 +5,7 @@
     Download,Eye,EyeOff,Focus,FolderOpen,Grid3X3,Headphones,Layers,Link2,Minus,Mouse,
     PanelLeft,Play,Pause,PersonStanding,Plus,RefreshCw,RotateCcw,Scan,Search,Shirt,SlidersHorizontal,SkipBack,
     Smile,Triangle,Unplug,X,Copy,Maximize,Minimize,MessageSquarePlus,Users,ShieldCheck,Pencil,Bone,ChevronLeft,
-    Move3d, Rotate3d, Scale3d, ChartSpline, BookOpen, Wrench } from 'lucide-svelte'
+    Move3d, Rotate3d, Scale3d, ChartSpline, BookOpen, Wrench, Gamepad2 } from 'lucide-svelte'
   import Modal from '../Modal.svelte'
   import { call } from '../bridge'
   import { reason } from '../session'
@@ -13,6 +13,7 @@
   import Presence from './Presence.svelte'
   import type { Notes, Pin } from './scene'
   import Workbench from './Workbench.svelte'
+  import Godot from './Godot.svelte'
   import Checkpoints from './Checkpoints.svelte'
   import Inspection from './Inspection.svelte'
   import CurveEditor from './CurveEditor.svelte'
@@ -34,7 +35,7 @@
   const live=$derived(connection.phase==='online'?connection:null)
   const linked=$derived('session' in connection)
   const canEdit=$derived(!!threadId&&!archived)
-  let creating=$state(false)
+  let creating=$state(false), godot=$state(false)
   let hit=$state.raw<{name:string;point:number[]}>()
   let selected=$state(-1),hidden=$state<number[]>([]),materialCount=$state(0)
   let meshes=$state.raw<Mesh[]>([])
@@ -317,7 +318,7 @@
     const newScene=old?.session!==result.session||old.ticket!==result.ticket
     if(newScene){
       for(const p of proposals)if(p.operation.session!==result.session||p.operation.ticket!==result.ticket)remove(p)
-      creating=false;hit=undefined
+      creating=godot=false;hit=undefined
       markup=chosen=undefined
       curves=preview=team=false
     }
@@ -591,8 +592,12 @@
       {/if}
       {#if live&&!live.guest}
         <button title="Creation tools" aria-expanded={creating} disabled={!object?.stamp||!current||!canEdit||!!pending}
-          onclick={()=>{creating=!creating;tool=undefined;hit=undefined;team=compare=preview=false;pause()}}>
+          onclick={()=>{creating=!creating;godot=false;tool=undefined;hit=undefined;team=compare=preview=false;pause()}}>
           <Wrench/><span>Create</span>
+        </button>
+        <button title="Godot preview and validation" aria-expanded={godot}
+          onclick={()=>{godot=!godot;creating=team=compare=preview=false;hit=undefined;tool=undefined}}>
+          <Gamepad2/><span>Godot</span>
         </button>
       {/if}
       <button title="Grid" aria-pressed={grid} onclick={()=>grid=!grid}><Grid3X3/></button>
@@ -652,7 +657,12 @@
       {/if}
       {#if markup}<Markup image={markup.image} save={saveMarkup} close={()=>markup=undefined}/>{/if}
     </div>
-    {#if creating&&live&&!live.guest&&object?.stamp&&renderer}
+    {#if godot&&live&&!live.guest}
+      {#key live.session}
+        <Godot scene={live} {threadId} busy={!!pending||!current||!canEdit}
+          frame={timeline?previewFrame:live.frame} seek={n=>{if(timeline)scrub(n)}} close={()=>godot=false}/>
+      {/key}
+    {:else if creating&&live&&!live.guest&&object?.stamp&&renderer}
       {#key live.ticket+':'+object.uid}
         <Workbench scene={live} {object} {threadId} viewport={renderer} frame={timeline?previewFrame:live.frame} {hit}
           busy={!!pending||!current||!canEdit||live.mode!=='OBJECT'} close={()=>creating=false}

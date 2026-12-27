@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Box, Bone, Layers as Stack, Blend, X } from 'lucide-svelte'
+  import { Box, Bone, Layers as Stack, Blend, X, ScanEye, Video } from 'lucide-svelte'
   import { call } from '../bridge'
   import type { Scene,Item,CreationTool } from './scene'
   import type { viewport as createViewport } from './viewport.mjs'
@@ -7,6 +7,8 @@
   import Layers from './Layers.svelte'
   import Rigging from './Rigging.svelte'
   import Shader from './Shader.svelte'
+  import Evaluation from './Evaluation.svelte'
+  import Capture from './Capture.svelte'
 
   type Params=Record<string,unknown>
   let {scene,object,threadId,viewport,frame,busy,hit,commit,close}:{
@@ -19,10 +21,12 @@
     {key:'rigging',title:'Rig',icon:Bone,mesh:false},
     {key:'layers',title:'Motion',icon:Stack,mesh:false},
     {key:'shader',title:'Shader',icon:Blend,mesh:true},
+    {key:'capture',title:'Capture',icon:Video,mesh:false},
+    {key:'evaluation',title:'Evaluate',icon:ScanEye,mesh:true},
   ] as const
   let tool=$state<CreationTool>('modeling')
   $effect(()=>{
-    if(object.type!=='MESH'&&(tool==='modeling'||tool==='shader'))tool='rigging'
+    if(object.type!=='MESH'&&tabs.some(t=>t.key===tool&&t.mesh))tool='rigging'
   })
   function inspect(params:Params){
     const {session,ticket,file,scene:name}=scene
@@ -56,6 +60,10 @@
       <Rigging {scene} {object} {busy} {inspect} {apply}/>
     {:else if tool==='layers'}
       <Layers {scene} {object} {busy} {viewport} {frame} {inspect} {apply}/>
+    {:else if tool==='capture'}
+      <Capture {scene} {object} {threadId} {busy} {inspect} {apply}/>
+    {:else if tool==='evaluation'&&object.type==='MESH'}
+      <Evaluation {scene} {object} {busy} {inspect} {apply}/>
     {:else if tool==='shader'}
       <Shader {scene} {object} {busy} {viewport} {inspect} {apply}/>
     {/if}
@@ -66,7 +74,7 @@
 <style>
   aside{width:304px;display:flex;flex-direction:column;min-height:0;background:var(--sw-panel);border-left:1px solid var(--sw-line)}
   .sw-line{padding:6px 8px 4px 14px}
-  .tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:3px;padding:0 10px 10px;border-bottom:1px solid var(--sw-line)}
+  .tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:3px;padding:0 10px 10px;border-bottom:1px solid var(--sw-line)}
   .tabs button{font-size:11px;flex-direction:column;gap:4px;padding:7px 4px;height:auto}
   .tabs button[aria-pressed=true]{color:var(--sw-blue);background:var(--sw-accent)}
   .body{overflow:auto;overscroll-behavior:contain;padding:13px;min-height:0;flex:1;scrollbar-width:thin}

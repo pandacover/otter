@@ -55,9 +55,13 @@ fn save(path: &Path, mut doc: Value, payload: &Value, pins: bool) -> Result<Valu
         ensure!(text.chars().count() <= 4000, "Use up to 4,000 characters.");
         doc["memory"] = json!(text);
     }
+    persist(path, doc)
+}
+
+pub(super) fn persist(path: &Path, mut doc: Value) -> Result<Value> {
     doc["revision"] = json!(Uuid::new_v4());
     let bytes = serde_json::to_vec(&doc)?;
-    ensure!(bytes.len() <= 1024 * 1024, "Studio notes exceed 1 MiB.");
+    ensure!(bytes.len() <= 1024 * 1024, "Studio document exceeds 1 MiB.");
     let dir = path.parent().context("Missing Studio directory.")?;
     fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
@@ -99,6 +103,10 @@ fn access(project: &str, thread: &str, action: &str, payload: &Value) -> Result<
     let key = json!([header["source"], header["scene"], header["file"]]);
     let pin_path = dir.join(format!("{:x}.json", Sha256::digest(key.to_string())));
     let _guard = WRITER.lock().unwrap();
+    if matches!(action, "templates" | "saveTemplates") {
+        ensure!(owner, "Only the owner can manage workflow templates.");
+        return recipes::access(&dir.join("workflows.json"), action, payload);
+    }
     let path = dir.join("direction.json");
     let mut doc = load(&path)?;
     let mut pins = load(&pin_path)?;

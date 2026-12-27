@@ -145,7 +145,7 @@
   {:else if !guests.length}
     <p>Open another task to share this scene with its agent.</p>
   {/if}
-  {#if workflow&&(guests.length||workflow.steps.length)}
+  {#if workflow}
     <WorkflowPanel {scene} {access} {workflow} {actor} {openTask} {memory} pending={pending||creating}/>
   {/if}
   <h4>Session history</h4>

@@ -12,6 +12,7 @@ type Step = {
   after:string[]
   hold:boolean
   stage:Stage
+  requiredRole?:string
   summary?:string
   runId?:string
   issue?:string
@@ -86,6 +87,10 @@ export class Workflow {
         return
       }
       const role=collab.assignments?.find(a=>a.task===t.id)?.role??'Contributor'
+      if(step.requiredRole&&step.requiredRole!==role){
+        this.issue='Restore the '+step.requiredRole+' role for '+t.title+' before starting.'
+        return
+      }
       if(role==='Reviewer'&&!t.readOnly){
         this.issue='Switch the reviewer task to Read only before starting.'
         return
