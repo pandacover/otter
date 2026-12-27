@@ -7,6 +7,7 @@ import {
 } from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { anchorPoint, surfaceAnchor } from './anchors.mjs'
+import { annotationPicker } from './annotation.mjs'
 import { motionOverlay } from './motion.mjs'
 import { shaderPreview } from './shader.mjs'
 import { applyMaterials, applyGeometry } from './materials.mjs'
@@ -662,6 +663,15 @@ export function viewport(canvas, pick, stats) {
     focus() {
       overlay?.navigate()
       fit(current?.groups[selected] ? boundsFor(current.groups[selected]) : current?.bounds ?? new Box3())
+    },
+    annotationPicker() {
+      const model = current, frame = model.frame
+      const pick = annotationPicker(model, camera, draft ? 'proposal' : compare && previous ? 'previous' : '')
+      return marks => {
+        if (disposed || current !== model || model.frame !== frame)
+          throw Error('The viewport changed. Capture the scene again.')
+        return pick(marks)
+      }
     },
     capture() {
       if (!current || disposed || !width || !height) throw Error('Open a scene to capture it.')

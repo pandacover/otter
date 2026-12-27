@@ -32,7 +32,8 @@ pub(super) fn init(db: &Connection) -> R<()> {
                   AND thread=messages.thread_id AND status='stopped') THEN 'interrupted' ELSE 'incomplete' END,
             '$.pending',json('false'))
             WHERE role='tool' AND json_extract(extra,'$.status') IN ('running','inProgress');
-        COMMIT;").msg()
+        COMMIT;").msg()?;
+    orchestration::init(db)
 }
 
 pub(super) fn list(db: &Connection, thread: Option<&str>) -> R<Value> {
@@ -287,6 +288,9 @@ pub(super) fn reserve(s: &mut Store, p: &Value, run: &str, queued: bool) -> R<Va
         }
     } else {
         record(&tx, p, "send")?
+    }
+    if let Some(job) = p["teamJob"].as_str() {
+        orchestration::bind_run(&tx, job, &thread, run)?;
     }
     let text = p["text"].as_str().unwrap_or_default();
     let excerpt = text

@@ -37,6 +37,14 @@ fn save(path: &Path, mut doc: Value, payload: &Value, pins: bool) -> Result<Valu
                     .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 1000)
                     && item["name"].is_string()
                     && item["frame"].is_i64()
+                    && (item["worldAtCapture"].is_null()
+                        || item["worldAtCapture"]
+                            .as_array()
+                            .is_some_and(|a| a.len() == 3 && a.iter().all(Value::is_number)))
+                    && (item["marker"].is_null()
+                        || item["marker"]
+                            .as_u64()
+                            .is_some_and(|n| (1..=32).contains(&n)))
                     && item["face"]
                         .as_array()
                         .is_some_and(|a| a.len() == 3 && a.iter().all(Value::is_u64))
@@ -113,6 +121,10 @@ fn access(project: &str, thread: &str, action: &str, payload: &Value) -> Result<
     if action == "saveMemory" {
         doc = save(&path, doc, payload, false)?;
     } else if action == "savePins" {
+        ensure!(
+            payload["snapshot"] == header["snapshot"],
+            "Preview changed. Refresh before saving surface pins."
+        );
         let old = pins["pins"].as_array().context("Invalid saved pins.")?;
         let next = payload["pins"].as_array().context("Invalid pins.")?;
         let mut ids = std::collections::HashSet::new();

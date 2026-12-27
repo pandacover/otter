@@ -197,9 +197,12 @@ impl Client {
     // authorizes every request using the live run's policy.
     fn advertises(&self, tool: &Value) -> bool {
         if tool["name"] == "zero_blender" {
-            return matches!(self.studio.as_str(), "all" | "only");
+            return matches!(self.studio.as_str(), "all" | "only" | "extras");
         }
-        if self.studio == "only" {
+        if tool["name"] == "zero_threads" {
+            return self.studio != "only";
+        }
+        if matches!(self.studio.as_str(), "only" | "extras" | "threads") {
             return false;
         }
         match self.access.as_str() {

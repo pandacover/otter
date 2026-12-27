@@ -8,6 +8,7 @@ mod controls;
 mod events;
 mod journal;
 mod native_tools;
+mod orchestration;
 mod permissions;
 mod prediction;
 mod profile;
@@ -177,6 +178,7 @@ pub fn init(app: &AppHandle, dir: &Path) -> R<()> {
             }
         }
     });
+    tauri::async_runtime::spawn(orchestration::scheduler(e));
     Ok(())
 }
 
@@ -243,6 +245,9 @@ impl Engine {
         Ok(())
     }
     fn emit(&self, mut value: Value) {
+        if matches!(value["kind"].as_str(), Some("changed" | "writerActivity")) {
+            orchestration::wake();
+        }
         value["seq"] = json!(self.seq.fetch_add(1, Ordering::AcqRel) + 1);
         if let Some(app) = &self.app {
             let _ = app.emit("zero:session", value);
@@ -370,6 +375,7 @@ pub async fn dispatch(app: AppHandle, _dir: PathBuf, action: String, p: Value) -
     let t = p["threadId"].as_str().unwrap_or_default().to_owned();
     match action.as_str() {
         "snapshot" => e.snapshot().await,
+        "orchestration" => orchestration::dashboard(e, t, p).await,
         "suggest" => e.suggest(&t, &key(&p, "runId")?).await,
         "cancelSuggestion" => {
             e.suggestions.cancel(&t, &key(&p, "runId")?);

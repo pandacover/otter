@@ -1,7 +1,29 @@
 import { expect, it } from 'vitest'
 // @ts-expect-error Three is a JS-only dependency of the lazy renderer.
-import { BufferGeometry, Float32BufferAttribute, Mesh, Raycaster, Vector3 } from 'three'
+import { BufferGeometry, Float32BufferAttribute, Group, Mesh, OrthographicCamera, Raycaster, Vector3 } from 'three'
 import { anchorPoint, surfaceAnchor } from './anchors.mjs'
+import { annotationPicker } from './annotation.mjs'
+
+it('maps all six image markers through the captured camera and ignores hidden and missed surfaces',()=>{
+  const geo=new BufferGeometry()
+  geo.setAttribute('position',new Float32BufferAttribute([-1,-1,0, 1,-1,0, 0,1,0],3))
+  const mesh=new Mesh(geo), blocker=new Mesh(geo), root=new Group()
+  mesh.position.z=-2
+  blocker.position.z=-1
+  blocker.layers.set(1)
+  root.add(mesh,blocker)
+  root.updateMatrixWorld(true)
+  const group={name:'Head',meshes:[mesh]}
+  const camera=new OrthographicCamera(-1,1,1,-1,.01,10)
+  const pick=annotationPicker({root,owners:new Map([[mesh,group]])},camera,'')
+  camera.position.x=5
+  camera.updateMatrixWorld()
+  const marks=Array.from({length:6},(_,i)=>({marker:i+1,x:(45+i)/100,y:.75}))
+  const result=pick([...marks,{marker:7,x:.05,y:.05}])
+  expect(result.filter(Boolean)).toHaveLength(6)
+  expect(result[5]).toMatchObject({name:'Head',marker:6,worldAtCapture:[0,2,-.5],face:[0,1,2]})
+  expect(result[6]).toBeUndefined()
+})
 
 it('tracks a picked triangle through deformation and rejects a reindexed surface',()=>{
   const geometry=new BufferGeometry()

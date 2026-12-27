@@ -4,7 +4,7 @@
 
   let {image,save,close}:{
     image:string
-    save:(image:string,notes:string)=>Promise<void>
+    save:(image:string,notes:string,pins:{marker:number;x:number;y:number}[],note:string)=>Promise<void>
     close:()=>void
   }=$props()
 
@@ -124,7 +124,10 @@
         if(points.length===1)return 'Pin '+(i+1)+' at '+location
         return kind==='Arrow'?'Arrow to '+location:'Freehand mark'
       })
-      await save(canvas.toDataURL('image/png'),[positions.join(' · '),note.trim()].filter(Boolean).join('\n'))
+      const pins=marks.flatMap(({points},i)=>points.length===1?[{
+        marker:i+1,x:points[0].x/canvas.width,y:points[0].y/canvas.height,
+      }]:[])
+      await save(canvas.toDataURL('image/png'),[positions.join(' · '),note.trim()].filter(Boolean).join('\n'),pins,note.trim())
     }catch(e){error=String(e)}
     finally{saving=false}
   }
