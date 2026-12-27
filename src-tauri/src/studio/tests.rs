@@ -120,6 +120,29 @@ async fn task_binding_and_status_cache() {
         .update(&link, share.clone())
         .unwrap();
     let shared = call("one", json!({"op":"status"})).await.unwrap();
+    // Polling clients may miss notifications or join late. A patch is valid
+    // against its exact base only, and presence never resends the catalog.
+    proposed(
+        "two",
+        &json!({"op":"select","session":link.id,"name":"Cube","uid":7}),
+    );
+    let delta = call("one", json!({"op":"status","revision":shared["revision"]}))
+        .await
+        .unwrap();
+    assert_eq!(delta["phase"], "patch");
+    assert!(delta.get("objects").is_none());
+    assert_eq!(delta["collab"]["presence"][0]["actor"], "two");
+    fs::write(&state, br#"{"snapshot":"2","objects":[{}],"frame":4}"#).unwrap();
+    let frame = call("two", json!({"op":"status","revision":delta["revision"]}))
+        .await
+        .unwrap();
+    assert_eq!(frame["rows"], json!([]));
+    assert_eq!(frame["fields"]["frame"], 4);
+    assert_eq!(frame["guest"], true);
+    let late = call("one", json!({"op":"status","revision":first["revision"]}))
+        .await
+        .unwrap();
+    assert_eq!(late["objects"], json!([{}]));
     assert!(linked("two"));
     assert_eq!(
         call("two", json!({"op":"status"})).await.unwrap()["guest"],
@@ -197,13 +220,15 @@ async fn roundtrip() {
     assert_eq!(&model[..4], b"glTF");
     payload["op"] = json!("frame");
     payload["frame"] = json!(22);
-    assert_eq!(call(owner, payload.clone()).await.unwrap()["frame"], 22);
+    let framed = call(owner, payload.clone()).await.unwrap();
+    assert_eq!(framed["frame"], 22);
     payload["op"] = json!("color");
     payload["color"] = json!("#2255aa");
     payload["uid"] = s["uid"].clone();
     payload["material"] = s["material"].clone();
     let material = call(owner, payload.clone()).await.unwrap();
     assert_eq!(material["material"]["color"], "#2255aa");
+    assert_eq!(material["snapshot"], framed["snapshot"]);
     assert!(call(owner, payload).await.is_err());
 
     // The same object can have an agent transform and a separate human edit.
@@ -290,17 +315,17 @@ async fn roundtrip() {
     assert_ne!(next["session"], s["session"]);
     assert!(!linked("modeler"));
     let started = Instant::now();
-    loop {
+    let branch = loop {
         let state = call(owner, json!({"op":"status"})).await.unwrap();
         if state["phase"] == "online" {
             assert_eq!(state["parentVersion"], saved[0]["id"]);
             assert_eq!(cube(&state)["scale"], cube(&live)["scale"]);
             assert_eq!(state["collab"]["live"], false);
-            break;
+            break state;
         }
         assert!(state["phase"] == "starting" && started.elapsed() < Duration::from_secs(40));
         tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    };
     assert_eq!(
         call(owner, json!({"op":"versions"}))
             .await
@@ -310,6 +335,46 @@ async fn roundtrip() {
             .len(),
         3
     );
+    // Two branches change location differently. Scale changed only on the
+    // saved branch. A live change while reviewing must invalidate the plan.
+    let context = json!({"session":branch["session"],"ticket":branch["ticket"],
+        "file":branch["file"],"scene":branch["scene"]});
+    let edit = |scene: &Value, kind: &str, value: [i32; 3]| {
+        let mut cmd = context.clone();
+        cmd["op"] = json!("edit");
+        cmd["name"] = json!("Cube");
+        cmd["uid"] = cube(scene)["uid"].clone();
+        cmd["stamp"] = cube(scene)["stamp"].clone();
+        cmd["edit"] = json!({"kind":kind,"value":value});
+        call(owner, cmd)
+    };
+    let a = edit(&branch, "location", [2, 0, 0]).await.unwrap();
+    let a = edit(&a, "scale", [2, 2, 2]).await.unwrap();
+    let mut checkpoint = context.clone();
+    checkpoint["op"] = json!("checkpoint");
+    checkpoint["name"] = json!("Incoming");
+    let incoming = call(owner, checkpoint).await.unwrap();
+    let b = edit(&a, "scale", [1, 1, 1]).await.unwrap();
+    let b = edit(&b, "location", [3, 0, 0]).await.unwrap();
+    let mut plan = context.clone();
+    plan["op"] = json!("mergePlan");
+    plan["version"] = incoming["id"].clone();
+    let preview = call(owner, plan.clone()).await.unwrap();
+    assert_eq!(preview["changes"][0]["conflict"], true);
+    assert_eq!(preview["changes"][1]["conflict"], false);
+    let mut merge = plan.clone();
+    merge["op"] = json!("mergeVersion");
+    merge["choices"] = json!("ci");
+    merge["token"] = preview["token"].clone();
+    let newer = edit(&b, "location", [4, 0, 0]).await.unwrap();
+    assert!(call(owner, merge.clone())
+        .await
+        .unwrap_err()
+        .contains("changed"));
+    merge["token"] = call(owner, plan).await.unwrap()["token"].clone();
+    let merged = call(owner, merge).await.unwrap();
+    assert_eq!(cube(&merged)["location"], cube(&newer)["location"]);
+    assert_eq!(cube(&merged)["scale"], cube(&a)["scale"]);
     call(owner, json!({"op":"disconnect"})).await.unwrap();
     let imported = import(owner, model).await.unwrap();
     assert_eq!(imported["phase"], "starting");

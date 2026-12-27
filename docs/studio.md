@@ -20,9 +20,12 @@ scratch task before connecting.
 - Choose a mesh in the tree or click it in the viewport. A linked selection
   updates Blender in Object Mode. Changes to the active Blender object
   also update Studio. The eye controls affect only the preview.
-- Studio follows transforms on simple, unparented static meshes. Use
-  **Refresh** after external geometry, parenting, visibility, rig, material or
-  action changes, or after opening another project in Blender. Drag to orbit, Shift-drag to
+- Studio follows transforms on simple, unparented static meshes. Single-user
+  materials with one slot and basic unlinked inputs can update in place.
+  Desktop Blender can also stream vertex movement on eligible static meshes
+  with distinct positions, up to 4,096 vertices per mesh and 8,192 total.
+  Use **Refresh** after changing topology, parenting, visibility, rigs, complex
+  materials or actions, and after opening another project in Blender. Drag to orbit, Shift-drag to
   pan and scroll to zoom. **Frame selection** fits a single mesh.
 - Use a swatch or the color picker and **Apply in Blender**. Check the shared
   material count first. Linked shader inputs and complex materials may be
@@ -49,7 +52,23 @@ existing headless session Studio saves a recovery copy of the outgoing scene
 before switching. Disconnect an interactive Blender window first. The new
 session starts in review mode with no guests. Its base version is marked in
 the list. Saving another version records the branch it came from. Branches
-are full scene copies. Studio does not automatically merge them.
+are full scene copies.
+
+### Merge a branch
+
+Save a named base, open it with **Branch**, make changes and save another
+named checkpoint. Branch from the same base again and work on the other
+version. Choose **Merge** on the incoming checkpoint to compare both sides
+with their common ancestor. Choose which changes to keep, resolving every
+conflict, then use **Merge selected**. Studio saves a recovery checkpoint and
+rechecks the plan in Blender before applying it. Reopen the plan if it is stale.
+
+This works in background Blender for matching named objects with stable data
+names, static unparented transforms and simple single-user color, roughness
+and metallic settings. Mesh topology, animation, hierarchy, object creation
+and deletion stay as they are in the current branch. A checkpoint needs
+merge metadata for this comparison. For older versions, save a fresh base and
+branch from it. Keep the common ancestor until the merge is complete.
 
 Enabling **Live edits** first saves an automatic recovery copy. In a headless
 session the first subsequent direct agent edit schedules another copy after
@@ -130,6 +149,41 @@ to edit up to 32 distinct frames on one channel as one undoable change.
    before disconnecting. Manual Blender edits and legacy selection, frame
    and material commands are outside this history.
 
+### Coordinate specialists
+
+In **Collaboration and history**, choose **New specialist** and **Create for
+workflow**, or add an already linked specialist. Each guest gets one step.
+Choose earlier steps as prerequisites and add approval gates as needed.
+**Start workflow** launches independent turns up to the session concurrency
+limit. Each dependent turn receives a bounded handoff from its prerequisites.
+A reviewer uses a read-only task and requires approval of its report.
+Approving a report leaves any pending scene proposals for separate review.
+
+**Pause dispatch** holds future steps. Use the individual task to steer or
+stop a running agent. A changed scene, sharing policy or task can block
+dispatch. Check the task before replanning. The plan lasts for this app
+session and continues when the panel closes. Task conversations persist.
+
+**Pins** shows recent tool activity for each linked task, including proposals.
+An agent cursor marks its target in the preview. Select the agent to follow
+its target and supported inspection angle. Orbit to take control again.
+Markers expire after 30 seconds. Camera renders have no matching orbit view.
+
+### Project direction and surface notes
+
+On a connected scene the owner can open **Project memory** in the header.
+Save up to 4,000 characters of style, character and asset guidance. Studio
+stores it locally per project and includes it in specialist briefs and the
+first page of agent inspections. Treat these notes as shared with linked agents.
+
+Use **Pins** and **Place surface pin** to click a triangle and write a note.
+The pin tracks that surface through motion, skinning and deformation. Locate
+returns to the saved playback frame. Draft adds the note to the composer.
+The owner can delete any pin. Guests can delete their own. Up to 128 pins
+are stored per source and scene within the project. A new file path or a
+different checkpoint has its own pins. Topology changes can invalidate them.
+Agent inspections include up to eight recent notes matching the object filter.
+
 ### Direct the work
 
 **Add selection to draft** includes the active mesh details. The camera adds a
@@ -179,8 +233,10 @@ Other changes are described numerically for review.
   Sampled segment hits and endpoint distances can miss clipping.
 - Agents work concurrently. Blender commits one command at a time and
   checks the target's version before writing. A stale target requires
-  inspection again. Simple transforms use incremental viewport updates.
-  Changes to geometry or animation can require a new GLB export. If the
+  inspection again. Polls send changed object rows when the viewer has the
+  previous revision. Missing a revision triggers a full catalog refresh.
+  Existing sampled playback supports frame changes without re-exporting.
+  Geometry or animation changes can still require a new GLB export. If the
   preview fails after an edit, refresh and inspect before retrying.
 - The tool cannot execute arbitrary Python, launch Blender, save the
   project or change sharing permissions.

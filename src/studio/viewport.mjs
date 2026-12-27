@@ -5,6 +5,8 @@ import {
   Euler, PerspectiveCamera, Quaternion, Raycaster, Scene, TextureLoader, Vector3, WebGLRenderer,
 } from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { anchorPoint, surfaceAnchor } from './anchors.mjs'
+import { applyMaterials, applyGeometry } from './materials.mjs'
 
 const COMPARE_BYTES = 96 * 1024 * 1024
 const MAX_PIXELS = 1_600_000
@@ -77,6 +79,14 @@ async function decode(buffer, timing, frame) {
     }
     return [mesh]
   })
+  // An agent can inspect a rig or parent that has no geometry of its own.
+  // Retain just its node reference. Gather descendant meshes on first use.
+  model.parents = new Map()
+  root.traverse(node => {
+    const source = json.nodes?.[parser.associations.get(node)?.nodes]
+    if (source?.name && source.mesh === undefined && node.children.length)
+      model.parents.set(source.name, model.parents.has(source.name) ? null : {node})
+  })
   if (seek) {
     model.seek = n => {
       seek(n)
@@ -126,6 +136,7 @@ function indexModel(root, format, identify) {
       group = { name, owner, index: groups.length, bounds: new Box3(), meshes: [], materials: new Set(), triangles: 0 }
       groups.push(group)
       owners.set(owner, group)
+      if (names.has(name)) names.get(name).ambiguous = group.ambiguous = true
       names.set(name, group)
     }
     group.meshes.push(o)
@@ -199,6 +210,79 @@ export function viewport(canvas, pick, stats) {
   const target = new Vector3(), fitSize = new Vector3()
   let extent = 0
   let yaw = .395, pitch = .17, zoom = 1, drag
+  let overlay, tracking
+  const boxes = [], point = new Vector3(), meshBox = new Box3()
+
+  function visibleGroup(name) {
+    const group = current.names.get(name)
+    return hidden.has(name) || group?.ambiguous ? undefined : group
+  }
+  function targetMeshes(name) {
+    if (current.names.has(name)) return visibleGroup(name)?.meshes
+    const parent = current.parents?.get(name)
+    if (!parent) return
+    if (!parent.meshes) {
+      parent.meshes = []
+      parent.node.traverse(node => { if (node.isMesh) parent.meshes.push(node) })
+    }
+    return parent.meshes
+  }
+  function updatePresence() {
+    // Keep a bounded pool, so polling never allocates new GL resources.
+    for (const box of boxes) if (box) box.visible = false
+    if (!overlay || draft || compare) { tracking = undefined; return }
+    let following
+    for (const [index, agent] of overlay.agents.entries()) {
+      const meshes = targetMeshes(agent.name)
+      if (!meshes?.length) continue
+      let box = boxes[index]
+      if (!box) {
+        box = boxes[index] = new Box3Helper(new Box3())
+        box.material.transparent = true
+        box.material.opacity = .7
+        box.material.depthWrite = false
+        scene.add(box)
+      }
+      box.material.color.set(agent.color)
+      // Transform cached local bounds. Reskinning every vertex for every
+      // participant on every animation frame would stall large characters.
+      box.box.makeEmpty()
+      for (const mesh of meshes) {
+        if (!mesh.layers.isEnabled(0)) continue
+        const source = mesh.isSkinnedMesh || mesh.isInstancedMesh ? mesh : mesh.geometry
+        box.box.union(meshBox.copy(source.boundingBox).applyMatrix4(mesh.matrixWorld))
+      }
+      if (box.box.isEmpty()) continue
+      box.visible = true
+      if (agent.actor === overlay.follow) following = agent
+      if (agent === following && !drag && !manipulator?.dragging()) {
+        if (tracking?.actor !== agent.actor || tracking?.name !== agent.name || tracking?.angle !== agent.angle) {
+          // Match Blender view.py's inspection directions in glTF Y-up space.
+          const angle = {front:[0,0],side:[Math.PI/2,0],top:[0,1.565],
+            iso:[Math.atan2(1,2), Math.atan2(1,Math.sqrt(5))]}[agent.angle]
+          if (angle) [yaw,pitch] = angle
+          fit(box.box)
+        } else box.box.getCenter(target)
+      }
+    }
+    tracking = following
+  }
+
+  function projectMarkers() {
+    if (!overlay || draft || compare) return
+    function project(key, valid) {
+      if (valid) point.project(camera)
+      const visible = valid && Math.abs(point.z) <= 1 && Math.abs(point.x) <= 1 && Math.abs(point.y) <= 1
+      overlay.position(key, visible, (point.x+1)*width/2, (1-point.y)*height/2)
+    }
+    overlay.agents.forEach((agent,i) => {
+      const box = boxes[i]
+      if (box?.visible) box.box.getCenter(point)
+      project(agent.actor, box?.visible)
+    })
+    for (const pin of overlay.pins)
+      project('pin-'+pin.id, anchorPoint(visibleGroup(pin.name), pin, point))
+  }
 
   function drawSide(model, x, w, selection) {
     current.root.visible = current === model
@@ -213,6 +297,7 @@ export function viewport(canvas, pick, stats) {
   function render() {
     requested = 0
     if (!current || !width || !height || disposed) return
+    updatePresence()
     const split = draft || compare && previous, w = split ? width / 2 : width
     camera.aspect = w / height
     // Fit the front face with room for the object's depth. Both sides share
@@ -239,6 +324,7 @@ export function viewport(canvas, pick, stats) {
       if (split) drawSide(previous, 0, w, previous.names.get(selection?.name))
       drawSide(current, split ? w : 0, w, selection)
     }
+    projectMarkers()
   }
   function schedule() {
     if (!disposed && current && !requested) requested = requestAnimationFrame(render)
@@ -277,6 +363,7 @@ export function viewport(canvas, pick, stats) {
     schedule()
   }
   function reset(side = .395, angle = .17) {
+    overlay?.navigate()
     yaw = side
     pitch = angle
     if (current) fit(current.bounds)
@@ -312,6 +399,7 @@ export function viewport(canvas, pick, stats) {
     if (!drag) manipulator?.move(e)
     if (drag?.id !== e.pointerId) return
     const dx = e.clientX - drag.x, dy = e.clientY - drag.y
+    if (tracking && Math.hypot(dx,dy) >= 5) overlay?.navigate()
     if (drag.pan) {
       const direction = new Vector3(-dx, dy, 0).applyQuaternion(camera.quaternion)
       target.copy(drag.target).addScaledVector(direction, drag.units)
@@ -350,6 +438,10 @@ export function viewport(canvas, pick, stats) {
     ray.setFromCamera({ x:e.offsetX % w / w * 2 - 1, y:1 - e.offsetY / height * 2 }, camera)
     const hit = ray.intersectObject(model.root).find(h => h.object.isMesh)
     const group = model.owners.get(hit?.object)
+    if (overlay?.place && !split) {
+      overlay.place(group && !group.ambiguous && surfaceAnchor(group, hit))
+      return
+    }
     if (group) {
       const index = model === current ? group.index : current.names.get(group.name)?.index
       if (index !== undefined) pick(index)
@@ -407,6 +499,19 @@ export function viewport(canvas, pick, stats) {
     },
     canCompare: () => !!previous,
     canPlay: () => !!current?.seek,
+    presence(options) {
+      overlay = options
+      canvas.style.cursor = options?.place ? 'crosshair' : ''
+      schedule()
+    },
+    focusPin(pin) {
+      const group = current && visibleGroup(pin.name)
+      if (!group || !anchorPoint(group, pin, point)) return false
+      overlay?.navigate()
+      fit(boundsFor(group))
+      target.copy(point)
+      return true
+    },
     async tool(item, channel, apply) {
       const version = ++toolVersion
       manipulator?.detach()
@@ -426,7 +531,10 @@ export function viewport(canvas, pick, stats) {
       if (!current || !changes.length) return
       for (const change of changes) {
         const group = current.names.get(change.name)
-        if (group && !manipulator?.reconciled(group, change)) transform(group, change)
+        if (!group) continue
+        applyMaterials(group, change)
+        applyGeometry(group, change)
+        if (!manipulator?.reconciled(group, change)) transform(group, change)
       }
       current.bounds.makeEmpty()
       for (const group of current.groups) current.bounds.union(boundsFor(group))
@@ -482,7 +590,10 @@ export function viewport(canvas, pick, stats) {
       schedule()
     },
     reset, scale, portrait,
-    focus() { fit(current?.groups[selected] ? boundsFor(current.groups[selected]) : current?.bounds ?? new Box3()) },
+    focus() {
+      overlay?.navigate()
+      fit(current?.groups[selected] ? boundsFor(current.groups[selected]) : current?.bounds ?? new Box3())
+    },
     capture() {
       if (!current || disposed || !width || !height) throw Error('Open a scene to capture it.')
       // Render synchronously for this copy only. No preserveDrawingBuffer on normal frames.
@@ -510,6 +621,7 @@ export function viewport(canvas, pick, stats) {
       current = previous = undefined
       grid.dispose()
       outline.dispose()
+      for (const box of boxes) box?.dispose()
       renderer.dispose()
     },
   }

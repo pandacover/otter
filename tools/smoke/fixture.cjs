@@ -6,7 +6,14 @@ const { join } = require('node:path')
 const { createInterface } = require('node:readline')
 const { randomUUID } = require('node:crypto')
 
-assert.deepEqual(process.argv.slice(2), ['--listen', 'stdio://'])
+assert.deepEqual(process.argv.slice(2,4), ['--listen', 'stdio://'])
+// The desktop host isolates the SQLite and log directories with -c pairs.
+const config = process.argv.slice(4)
+assert(config.length === 0 || config.length === 4)
+for (let i=0; i<config.length; i+=2) {
+  assert.equal(config[i], '-c')
+  assert.match(config[i+1], /^(sqlite_home|log_dir)=/)
+}
 assert.equal(process.cwd(), process.env.ZERO_SMOKE_DIR)
 const log = entry => appendFileSync(join(process.cwd(), 'fixture.log'), JSON.stringify(entry) + '\n')
 const send = frame => process.stdout.write(JSON.stringify(frame) + '\n')

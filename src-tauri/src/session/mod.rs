@@ -336,7 +336,7 @@ impl Engine {
     }
 }
 
-pub(crate) async fn studio_task(id: &str, guests: Option<&[Value]>) -> R<()> {
+pub(crate) async fn studio_task(id: &str, guests: Option<&[Value]>) -> R<String> {
     let engine = ENGINE.get().ok_or("Session service is starting.")?;
     let owner = engine.thread(id).await?;
     if owner["archived"] == true {
@@ -357,7 +357,12 @@ pub(crate) async fn studio_task(id: &str, guests: Option<&[Value]>) -> R<()> {
             }
         }
     }
-    Ok(())
+    Ok(
+        match owner["projectId"].as_str().filter(|s| !s.is_empty()) {
+            Some(project) => format!("project/{project}"),
+            None => format!("scratch/{id}"),
+        },
+    )
 }
 
 pub async fn dispatch(app: AppHandle, _dir: PathBuf, action: String, p: Value) -> R<Value> {

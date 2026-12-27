@@ -9,6 +9,11 @@ cargo build --locked --features custom-protocol,smoke-test
 node tools/smoke/native.mjs --exe target/debug/zero.exe
 ~~~
 
+Add `--studio` to run the Studio journey alone. It requires Blender in the
+standard Windows install location. It opens the sample in background Blender,
+saves a surface note and project direction, reloads both, and verifies a
+specialist turn against the local fixture.
+
 The harness refuses a binary without the test-only profile setting. It checks the runtime profile before issuing task commands. Never distribute a build with the smoke-test feature enabled.
 
 The test starts Zero three times with a disposable app directory and a new WebView2 profile for each launch. Playwright attaches only to that launch's ephemeral loopback endpoint. A local copy of the Node executable named codex.exe runs the fixture over stdio. The test child environment excludes API credentials and normal user tool paths. The fixture never runs the command shown in the approval card.

@@ -1,6 +1,6 @@
 <script lang="ts">
   import './zero.css'
-  import { onMount, tick, untrack } from 'svelte'
+  import { onMount, setContext, tick, untrack } from 'svelte'
   import {
     Activity,
     Box,
@@ -54,6 +54,7 @@
   type Overlay = 'search' | 'settings' | 'scratch' | 'manage' | 'close' | 'acknowledge'
   type Panel = 'studio' | 'activity' | 'changes' | 'visual' | 'automation'
   import type { Proposal } from './studio/scene'
+  import { Workflow } from './studio/workflow.svelte'
   const proposals = new SvelteMap<string, Proposal[]>()
   let studioOwner = $state(''), closingStudio = $state(false)
   type WindowEvent = { studio?:boolean; kind: 'focus' | 'close'; threadId?: string; busy?: boolean }
@@ -96,6 +97,12 @@
     notify,
   )
   const data = $derived(workspace.data)
+  // Keep following accepted turns when opening a specialist or hiding Studio.
+  const workflow = setContext(Workflow, new Workflow(workspace, notify))
+  $effect(() => {
+    const snapshot = data
+    untrack(() => workflow.observe(snapshot))
+  })
   const thread = $derived(workspace.thread)
   // Draft saves are debounced. Include the live draft even before the next snapshot.
   const localDrafts = new SvelteMap<string,string>()
@@ -341,12 +348,16 @@
     await open(t.id)
     await workspace.refresh()
   }
-  async function createStudioTask(title:string,brief:string) {
+  async function createStudioTask(title:string,brief:string,reviewer=false) {
     if(!thread||thread.archived)throw Error('Choose an active Studio task.')
     const created=await call<Thread>('session','create',{
-      projectId:thread.projectId,title,activate:false,permission:thread.permission,
-      readOnly:thread.readOnly,plan:thread.plan,model:thread.model,effort:thread.effort,
+      projectId:thread.projectId,title,activate:false,permission:reviewer?'readOnly':thread.permission,
+      readOnly:reviewer||thread.readOnly,plan:thread.plan,model:thread.model,effort:thread.effort,
     })
+    if(!brief){
+      workspace.append([created])
+      return created.id
+    }
     try {
       const draft=await call<Thread>('session','draft',{
         threadId:created.id,revision:created.revision,text:brief,attachments:[],

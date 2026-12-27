@@ -3,6 +3,7 @@
 //! A checkpoint is visible only once its manifest is atomically published.
 use super::*;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
 #[derive(Serialize, Deserialize)]
@@ -16,6 +17,8 @@ pub(super) struct Version {
     bytes: u64,
     automatic: bool,
     parent: Option<Uuid>,
+    #[serde(default)]
+    mergeable: bool,
 }
 
 #[cfg(test)]
@@ -81,6 +84,9 @@ pub(super) fn versions(owner: &str) -> Result<Value> {
 fn remove_files(dir: &Path, id: Uuid) -> Result<()> {
     let base = dir.join(id.to_string());
     fs::remove_file(base.join("scene.blend"))?;
+    if base.join("merge.json").try_exists()? {
+        fs::remove_file(base.join("merge.json"))?;
+    }
     fs::remove_file(base.join("version.json"))?;
     fs::remove_dir(base)?;
     Ok(())
@@ -121,7 +127,61 @@ fn start_branch(owner: &str, id: Uuid, previous: Option<&Link>) -> Result<Value>
     start_session(owner, "background", Some(source), None, Some(id), previous)
 }
 
+// Follow immutable branch provenance, never file names or client-supplied paths.
+// A deleted ancestor ends the chain. A malformed cycle cannot hang the host.
+fn lineage(parents: &HashMap<Uuid, Option<Uuid>>, mut id: Uuid) -> Vec<Uuid> {
+    let mut seen = HashSet::new();
+    let mut chain = Vec::new();
+    while let Some(parent) = parents.get(&id) {
+        if !seen.insert(id) {
+            break;
+        }
+        chain.push(id);
+        let Some(next) = parent else { break };
+        id = *next;
+    }
+    chain
+}
+
 impl Link {
+    pub(super) fn merge_version(&self, payload: &Value) -> Result<Value> {
+        ensure!(
+            self.preflight(payload)?["headless"] == true,
+            "Open a checkpoint in background Blender before merging."
+        );
+        let parent = self.parent.context("Open a branch before merging.")?;
+        let incoming: Uuid = serde_json::from_value(payload["version"].clone())?;
+        let dir = root(&self.owner)?;
+        let versions = list(&dir)?;
+        let parents = versions.iter().map(|v| (v.id, v.parent)).collect();
+        let current: HashSet<_> = lineage(&parents, parent).into_iter().collect();
+        let base = lineage(&parents, incoming)
+            .into_iter()
+            .find(|id| current.contains(id))
+            .context("These branches have no saved common base.")?;
+        ensure!(incoming != base, "That checkpoint is already an ancestor.");
+        let manifest = |id: Uuid| dir.join(id.to_string()).join("merge.json");
+        ensure!(
+            manifest(incoming).is_file() && manifest(base).is_file(),
+            "The common base and incoming checkpoint both need merge data. Save a new base and branch from it."
+        );
+        let mut command = json!({
+            "op": payload["op"], "ticket": payload["ticket"], "scene": payload["scene"],
+            "file": payload["file"], "basePath": manifest(base), "incomingPath": manifest(incoming)
+        });
+        if payload["op"] == "mergePlan" {
+            let mut plan = self.command(command, None)?;
+            plan["base"] = json!(base);
+            return Ok(plan);
+        }
+        command["token"] = payload["token"].clone();
+        command["choices"] = payload["choices"].clone();
+        // Blender recomputes the plan inside the actual write command. A live
+        // edit between preview, recovery save and commit invalidates the token.
+        self.checkpoint(payload, "Before merging branches", true, None)?;
+        self.command(command, None)
+    }
+
     // Coalesce live changes on the existing lease tick, without delaying
     // heartbeats or blocking the worker that accepts new agent requests.
     pub(super) fn schedule_recovery(self: &Arc<Self>) {
@@ -170,11 +230,12 @@ impl Link {
             bytes: 0,
             automatic,
             parent: self.parent,
+            mergeable: false,
         };
         fs::create_dir_all(&dir)?;
         fs::create_dir(&base)?;
         let command = json!({"op":"checkpoint","ticket":payload["ticket"],"scene":payload["scene"],"file":payload["file"],
-            "checkpointPath":base.join("scene.blend")});
+            "checkpointPath":base.join("scene.blend"),"manifest":true});
         let result = self.exchange(command, None, Some((version, restore)));
         if result.is_err() {
             // Never erase a possibly complete file if Blender timed out.
@@ -195,6 +256,7 @@ impl Version {
         self.bytes = scene.metadata()?.len();
         ensure!(self.bytes > 0, "Blender wrote an empty checkpoint.");
         scene.sync_all()?;
+        self.mergeable = base.join("merge.json").is_file();
         self.frame = link.status(&Value::Null, true)?["frame"]
             .as_i64()
             .unwrap_or_default();
@@ -203,12 +265,27 @@ impl Version {
         manifest.flush()?;
         manifest.as_file().sync_all()?;
         manifest.persist_noclobber(base.join("version.json"))?;
-        // Keep the four newest recovery points and any active or requested base.
-        // User-named versions are never rotated.
+        // Preserve ancestors of named and active branches for future merges.
         if self.automatic {
             if let Ok(versions) = list(&dir) {
+                let parents: HashMap<_, _> = versions.iter().map(|v| (v.id, v.parent)).collect();
+                let mut keep = HashSet::new();
+                for mut id in versions
+                    .iter()
+                    .filter(|v| !v.automatic)
+                    .map(|v| v.id)
+                    .chain(restore)
+                    .chain(link.parent)
+                {
+                    while keep.insert(id) {
+                        let Some(Some(parent)) = parents.get(&id) else {
+                            break;
+                        };
+                        id = *parent;
+                    }
+                }
                 for old in versions.iter().filter(|v| v.automatic).skip(4) {
-                    if Some(old.id) != restore && Some(old.id) != link.parent && old.id != self.id {
+                    if !keep.contains(&old.id) && old.id != self.id {
                         let _ = remove_files(&dir, old.id);
                     }
                 }
