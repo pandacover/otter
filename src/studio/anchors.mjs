@@ -1,7 +1,8 @@
 // @ts-nocheck
 import { Triangle, Vector3 } from 'three'
 
-// Store triangle coordinates, never viewport pixels or a frozen world position.
+// Keep a capture-time XYZ for agent handoff. Moving markers always use
+// triangle coordinates. GLB is Y-up, Blender is Z-up.
 // getVertexPosition accounts for morph targets and skinning at the current frame.
 const a = new Vector3(), b = new Vector3(), c = new Vector3()
 export function surfaceAnchor(group, hit) {
@@ -15,6 +16,7 @@ export function surfaceAnchor(group, hit) {
   return {
     name:group.name, part:group.meshes.indexOf(mesh), vertices:mesh.geometry.attributes.position.count,
     triangle:hit.faceIndex, face:[i,j,k], weights:weights.toArray(),
+    worldAtCapture:[hit.point.x,-hit.point.z,hit.point.y],
   }
 }
 

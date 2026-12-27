@@ -1,0 +1,76 @@
+# Coordinating Zero threads
+
+Open **Thread orchestration** in the task header. Choose **New specialist**
+to give a separate task a title and a brief. A specialist starts read-only
+by default. For a writer, enable **Allow edits** and list its intended output
+files, one workspace-relative path per line. Zero checks and reserves them
+together at dispatch. Reservations coordinate concurrent work and do not
+change filesystem permissions. See [shared checkouts](shared-worktrees.md)
+for limitations on external tools and undeclared writes.
+
+## Plan a review
+
+1. Delegate two independent tasks, such as implementation and a read-only
+   investigation of edge cases. They can work in parallel when slots are free.
+2. Create a reviewer and choose both tasks under **Wait for handoffs**.
+   The reviewer receives their results once both runs finish successfully.
+3. Expand a task to read the brief, output paths, handoff and blockers. Open
+   its thread to see the full conversation or answer an approval. Use **Steer**
+   for a live turn. A stale turn ID is rejected.
+4. **Pause dispatch** holds future work. Cancel queued jobs individually.
+   Stop active work from its own thread.
+
+The dashboard shows up to 64 jobs, with open work first. Existing task
+history remains accessible in its own thread. At most 16 jobs may be open
+per coordinator. The normal concurrency limit includes the coordinator
+itself. With a single slot, end its turn so the children can start.
+
+## Access
+
+A coordinator can read and direct the specialists it creates. Under **Access**,
+grant it access to another trusted thread in the same project and folder.
+This is directional. It exposes user and assistant messages, including older
+ones, and permits follow-up instructions and steering subject to the target's
+permissions. Private drafts, tool logs and approval controls are excluded.
+Revocation prevents future access and cancels pending work for that link.
+It cannot retract previously read text or stop already dispatched work.
+
+Plan-mode agents cannot dispatch. A read-only coordinator cannot direct a
+writer. Writable specialists inherit the parent's policy up to normal edit
+access. A delegated turn cannot recursively create more work. Native provider
+subagents continue to use their separate, restricted tool surface.
+
+## Native agent tool
+
+Use `zero_threads` with an `action` field. Zero resolves the caller from the
+live provider session. Use the returned IDs when referring to tasks and jobs.
+
+| Action | Arguments and behavior |
+| --- | --- |
+| `list` | Discover linked targets, current turn IDs and jobs. |
+| `read` | Give a `targetId`, optionally `query`, `limit` and an exclusive `before` sequence. Continue with `nextBefore`. |
+| `delegate` | Give `title`, `brief`, `requestId`, optional prerequisite job IDs in `after`, and `readOnly: false` with `paths` for a writer. |
+| `send` | Give `targetId`, `brief`, `requestId`, optional `after` and a writer's `paths`. The target must be idle with no draft or pending queue. |
+| `steer` | Give `targetId`, current `turnId`, `requestId` and `brief`. Check the thread if delivery is uncertain. |
+| `wait` | Subscribe to state changes for `jobIds` or `targetIds` for up to 25 seconds per request. Check `timedOut` and the returned states. |
+| `result` | Give a `jobId` to retrieve the handoff for the exact run. |
+
+Use a fresh request ID for each intent. Retrying an identical delegation or
+follow-up with the same ID returns the existing job. The final assistant
+message can end with a block like this one.
+
+```zero-handoff
+{"summary":"Fixed the projection and verified six hits.","artifacts":["src/studio/annotation.mjs"],"blockers":[]}
+```
+
+The fallback is a bounded excerpt of the final reply. A missing result,
+reported blocker, interrupted run, failed checkpoint or superseded dependency
+prevents automatic handoff. Inspect the issue and create a revised task.
+
+## Recovery
+
+The session database records the job and child in one transaction. Dispatch
+links the job to its run in the same transaction as the outgoing message.
+After restart, unsent jobs wait for **Resume**. An interrupted run requiring
+review is never automatically replayed. Check the actual outcome before
+starting another task.

@@ -37,6 +37,7 @@
   import { positions } from './timeline/history'
   import type { RewindMode } from './session'
   import Agents from './Agents.svelte'
+  import Orchestration from './Orchestration.svelte'
   import { isTauri } from '@tauri-apps/api/core'
   import { getCurrentWebview } from '@tauri-apps/api/webview'
   import WindowControls from './WindowControls.svelte'
@@ -620,7 +621,10 @@
         <span class={['state',{hot:busy,'z-danger':review||thread.status==='failed'}]} role="status">{labels[thread.status]}</span>
       {/if}
       <div class="actions z-flex">
-        {#key thread.id}<Agents {thread}/>{/key}
+        {#key thread.id}
+          <Orchestration {thread} threads={data.threads} openTask={id=>void open(id)}/>
+          <Agents {thread}/>
+        {/key}
         {#each panels.filter(p=>p.id!=='changes'&&p.id!=='studio') as p}
           <button class={['z-icon',{chosen:panel===p.id}]} title={p.name} aria-label={p.name} aria-pressed={panel===p.id} onclick={()=>togglePanel(p.id)}><p.icon size={16}/></button>
         {/each}

@@ -344,6 +344,20 @@ impl Lease {
         })
     }
 
+    // An admitted specialist owns its declared paths before the provider
+    // sees the prompt. Use the same checks as other local writers.
+    pub fn reserve_outputs(&self, paths: &Value) -> Result<(), String> {
+        self.prepare("reserve_outputs", &json!({"writePaths":paths}), true)
+            .map(drop)
+            .map_err(|err| {
+                if err == GIT_BUSY || err.ends_with(RESERVED) {
+                    format!("Reservation pending: {err}")
+                } else {
+                    err
+                }
+            })
+    }
+
     pub fn prepare(
         &self,
         name: &str,
@@ -363,7 +377,8 @@ impl Lease {
         // An auto-executed provider command can start after both turns were
         // admitted. While a known Git mutation is active, withhold writes
         // without preventing ordinary file reads or searches.
-        if (name == "zero_edit" || (name == "zero_shell" && writable_shell))
+        if (name == "zero_edit"
+            || (matches!(name, "zero_shell" | "reserve_outputs") && writable_shell))
             && (me.git_active() || me.peers(&all).any(Writer::git_active))
         {
             return Err(GIT_BUSY.into());
@@ -391,7 +406,7 @@ impl Lease {
                 ));
                 all[index].claims.insert(key, file);
             }
-            "zero_shell" => {
+            "zero_shell" | "reserve_outputs" => {
                 if git && me.peers(&all).next().is_some() {
                     return Err(GIT_SHARED.into());
                 }
@@ -409,6 +424,9 @@ impl Lease {
                         }
                     }
                     all[index].claims.extend(claims);
+                }
+                if name == "reserve_outputs" {
+                    return Ok(op);
                 }
                 // Arm the guard only after every check passed. Drop re-locks
                 // WRITERS, so an early return must never carry an armed guard.

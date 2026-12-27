@@ -333,9 +333,17 @@ Agent inspections include up to eight recent notes matching the object filter.
 
 **Add selection to draft** includes the active mesh details. The camera adds a
 PNG. **Annotate viewport** freezes the image and lets you pin, draw or point
-with arrows. Add instructions and choose **Add to draft**. Marks refer to this
-capture and frame. They do not track a surface through subsequent animation.
-Review the draft before sending.
+with arrows. **Add to draft** saves numbered pins that hit a visible live
+mesh as surface notes before attaching the image. Pins on the background
+or on a comparison's non-live side are labeled image-only. Drawings and
+arrows stay on the image. Review the draft before sending.
+
+On the first object page of `zero_blender inspect`, match `surfacePins`
+by `marker`, mesh name and frame. `worldAtCapture` is the Blender XYZ point
+at that frame. Triangle indices and weights refer to the GLB preview.
+Selection and ownership filters do not hide pins. Pass `nextPinOffset` as
+`pinOffset` for older notes. Previous image-only annotations have no saved
+surface data. Recapture them in the linked scene.
 
 Try asking for three labeled color variants on a single-material mesh. Select
 a variant to compare the current view on the left with the candidate on the

@@ -100,14 +100,35 @@ impl Engine {
 
     pub(super) async fn admit(
         &'static self,
+        p: Value,
+        queued: bool,
+        reservation: Option<compare::Slot>,
+    ) -> R<Value> {
+        self.admit_inner(p, queued, reservation, None).await
+    }
+
+    pub(super) async fn dispatch_job(&'static self, job: String, target: String) -> R<Value> {
+        self.admit_inner(json!({"threadId":target}), false, None, Some(job))
+            .await
+    }
+
+    async fn admit_inner(
+        &'static self,
         mut p: Value,
         queued: bool,
         reservation: Option<compare::Slot>,
+        job: Option<String>,
     ) -> R<Value> {
         let t = key(&p, "threadId")?;
         let mut live = self.live.lock().await;
         if super::branch::rewinding(&t) {
             return Err("Wait for this task to finish rewinding.".into());
+        }
+        if let Some(id) = job.clone() {
+            p = self.db(move |s| orchestration::prepare(s, &id)).await?;
+            if p.is_null() {
+                return Ok(Value::Null);
+            }
         }
         // Convert our reservation to an active run under the same lock.
         drop(reservation);
@@ -150,7 +171,8 @@ impl Engine {
             {
                 return Err("Task settings changed. Check the current mode before sending.".into());
             }
-            p = json!({"threadId":t,"text":p["text"],"attachments":p["attachments"],"model":p["model"],"effort":p["effort"],
+            let paths = p["paths"].clone();
+            p = json!({"teamJob":job,"paths":paths,"threadId":t,"text":p["text"],"attachments":p["attachments"],"model":p["model"],"effort":p["effort"],
                 "studioWorkflow":p["studioWorkflow"],
                 "permission":permissions::mode(&thread),"plan":thread["plan"]==true,
                 "mode":p["mode"],"goalOp":p["goalOp"],"tokenBudget":p["tokenBudget"],"operationId":p["operationId"],"cwd":thread["cwd"],"readOnly":thread["readOnly"]});
@@ -229,6 +251,11 @@ impl Engine {
                 } else {
                     Some(crate::lease::interactive(path)?)
                 };
+                if body["teamJob"].is_string() {
+                    if let Some(l) = &lease {
+                        l.reserve_outputs(&body["paths"])?;
+                    }
+                }
                 attachments::input(s, &body)?;
                 let message = journal::reserve(s, &body, &r, queued)?;
                 Ok((lease, message))
@@ -352,7 +379,7 @@ impl Engine {
         let tools_version = if binding.studio {
             native_tools::STUDIO_TOOLS_VERSION as i64
         } else {
-            1
+            native_tools::THREAD_TOOLS_VERSION as i64
         };
         let tools = self.bind_tools(t, binding, &session, &thread).await;
         let checkpoint = {
@@ -641,6 +668,9 @@ impl Engine {
         Ok(())
     }
     pub(super) async fn steer(&self, p: Value) -> R<Value> {
+        self.steer_from(p, None).await
+    }
+    pub(super) async fn steer_from(&self, p: Value, source: Option<(&str, &str)>) -> R<Value> {
         let t = key(&p, "threadId")?;
         let turn = key(&p, "turnId")?;
         let token = uid();
@@ -650,6 +680,12 @@ impl Engine {
                 .get(&t)
                 .filter(|r| r.turn.as_ref() == Some(&turn) && !r.stopping && !r.finishing)
                 .ok_or("The turn changed. Review where to send this draft.")?;
+            if let Some((owner, run)) = source {
+                orchestration::verify_caller(&live, owner, run)?;
+                let (a, b) = (owner.to_string(), t.clone());
+                self.db(move |s| orchestration::check_steer(s, &a, &b))
+                    .await?;
+            }
             let (run, message_id) = (r.id.clone(), token.clone());
             let queued = p["queueId"].is_string();
             let (input, body) = self

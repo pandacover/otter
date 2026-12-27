@@ -43,7 +43,9 @@
   const object=$derived(live?.objects.find(o=>live?.guest&&part?o.name===part.name:o.uid===live?.uid))
   const others=$derived(live?.objects.filter(o=>o.type!=='MESH')??[])
   const access=$derived(live?.guest?undefined:live?.collab)
-  let team=$state(false), markup=$state<{image:string;text:string}>()
+  type MarkupPin={marker:number;x:number;y:number}
+  type PickPins=ReturnType<ReturnType<typeof viewport>['annotationPicker']>
+  let team=$state(false), markup=$state.raw<{image:string;text:string;id:string;key:string;pick?:PickPins}>()
   const candidates=$derived(tasks.filter(t=>t.id!==threadId))
   const names=$derived(new Map(candidates.map(t=>[t.id,t.title])))
   function actor(id:string){
@@ -66,7 +68,7 @@
   async function onpins(next:Pin[]){
     if(!notes)throw new Error('Wait for Studio notes to load.')
     const key=notesKey
-    const doc=await call<Notes>('studio','savePins',{threadId,...args(),revision:notes.pinRevision,pins:next})
+    const doc=await call<Notes>('studio','savePins',{threadId,...args(),snapshot,revision:notes.pinRevision,pins:next})
     if(key===notesKey&&notes)notes={...notes,pins:doc.pins,pinRevision:doc.pinRevision}
   }
   async function saveMemory(){
@@ -233,22 +235,46 @@
     if(showing)text+='\nLeft is current. Right is a proposal preview. '+proposal.description
     return timeline&&previewFrame!==live?.frame ? text+'\nStudio preview frame '+previewFrame : text
   }
+  function captureKey(){
+    return JSON.stringify([notesKey,snapshot,timeline?previewFrame:live?.frame,hidden,live?.deltas])
+  }
   function annotate(){
     if(!renderer)return
     pause()
     try{
-      markup={image:renderer.capture(),text:context()}
+      // capture() synchronously updates the camera before the picker clones it.
+      const image=renderer.capture()
+      markup={image,text:context(),id:crypto.randomUUID(),key:captureKey(),
+        pick:current?renderer.annotationPicker():undefined}
       team=false
     }catch(e){notify(reason(e))}
   }
-  async function saveMarkup(image:string,notes:string){
+  async function saveMarkup(image:string,description:string,marks:MarkupPin[],note:string){
     if(!markup)return
-    const {text}=markup
+    const {text,pick,id,key}=markup
+    const missed:number[]=[]
+    if(pick&&marks.length){
+      if(!current||!live||key!==captureKey())throw Error('The scene changed. Capture the viewport again.')
+      const scene=live
+      // A retried image attachment must never duplicate saved surface pins.
+      const next=pins.filter(p=>!p.id.startsWith(id+':'))
+      const hits=pick(marks)
+      for(const [i,mark] of marks.entries()){
+        const hit=hits[i]
+        const item=hit&&scene.objects.find(o=>o.name===hit.name)
+        if(!hit||!item){missed.push(mark.marker);continue}
+        next.push({...hit,id:id+':'+mark.marker,author:threadId,uid:item.uid,scene:scene.scene,
+          file:scene.file,frame:timeline?previewFrame:scene.frame,text:note||'Pin '+mark.marker})
+      }
+      if(missed.length<marks.length)await onpins(next)
+      if(disposed||markup?.id!==id)return
+    }else missed.push(...marks.map(m=>m.marker))
+    if(missed.length)description+='\nImage only (no live surface) · '+missed.join(', ')
     await attach(image)
-    if(disposed)return
-    compose(text+'\n'+notes)
+    if(disposed||markup?.id!==id)return
+    compose(text+'\n'+description)
     markup=undefined
-    notify('Annotated view added to your draft.')
+    notify(missed.length?'Added to draft. Image-only pins · '+missed.join(', '):'Annotated view added to your draft.')
   }
   async function capture(){
     try{
