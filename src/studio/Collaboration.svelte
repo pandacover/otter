@@ -1,15 +1,21 @@
 <script lang="ts">
   import { Shield, ShieldCheck, Undo2, X, UserPlus, ArrowUpRight } from 'lucide-svelte'
+  import { getContext } from 'svelte'
   import Picker from '../Picker.svelte'
+  import WorkflowPanel from './WorkflowPanel.svelte'
+  import { Workflow } from './workflow.svelte'
   import { reason } from '../session'
   import type { Scene, Task, Collab, Edit } from './scene'
 
-  let { scene, access, tasks, actor, close, update, undo, pending, createTask, openTask }:{
-    createTask?:(title:string,brief:string)=>Promise<string>;openTask?:(id:string)=>Promise<void>
+  let { scene, access, tasks, actor, close, update, undo, pending, createTask, openTask, memory='' }:{
+    memory?:string
+    createTask?:(title:string,brief:string,reviewer?:boolean)=>Promise<string>;openTask?:(id:string)=>Promise<void>
     scene:Scene;access:Collab;tasks:Task[];actor:(id:string)=>string
     close:()=>void;update:(changes:Partial<Collab>)=>void;undo:(id:string)=>void;pending:boolean
   }=$props()
   const guests=$derived(access.guests)
+  const workflow=getContext<Workflow|undefined>(Workflow)
+  $effect(()=>workflow?.bind(scene))
   const candidates=$derived(tasks.filter(t=>!guests.includes(t.id)).map(t=>({value:t.id,label:t.title})))
   const locked=$derived(access.protected.includes(scene.uid))
   const assignments=$derived(access.assignments??[])
@@ -31,23 +37,26 @@
     const objects=assignments.find(a=>a.task===task)?.objects??[]
     update({assignments:[...others,{task,role,objects}]})
   }
-  async function create(){
+  async function create(schedule=false){
     if(!createTask||!brief.trim()||creating||pending)return
     const {uid,active,ticket}=scene
-    const reserve=!!uid&&!assigned&&!locked
+    const reviewer=role==='Reviewer'
+    const reserve=!!uid&&!assigned&&!locked&&!reviewer
     const epoch=access.epoch
     const text=['Studio role · '+role,brief.trim(),
       reserve?'Work on '+JSON.stringify(active)+'.':'',
-      'Inspect the linked scene and check your assignments before editing. Verify your results in Studio.'].filter(Boolean).join('\n')
+      'Inspect the linked scene and check your assignments before editing. Verify your results in Studio.',
+      memory&&'Project reference\n'+memory].filter(Boolean).join('\n')
     creating=true
     issue=''
     try{
-      const task=await createTask(role+' · '+(reserve?active:'Studio').slice(0,64),text)
-      brief=''
+      const task=await createTask(role+' · '+(reserve?active:'Studio').slice(0,64),schedule?'':text,reviewer)
       if(epoch!==access.epoch||scene.ticket!==ticket||pending){
         issue='Task created. Sharing changed during setup. Add the task below.'
         return
       }
+      if(schedule)workflow?.add(task,brief)
+      brief=''
       update({guests:[...guests,task],assignments:[...assignments,{task,role,objects:reserve?[uid]:[]}]})
     }catch(e){issue=reason(e)}
     finally{creating=false}
@@ -120,8 +129,11 @@
       <summary>New specialist</summary>
       <Picker label="New role" value={role} options={roles.map(label=>({value:label,label}))} disabled={creating} onchange={v=>role=v}/>
       <textarea placeholder="Describe their part of the scene…" aria-label="Specialist brief" rows="3" bind:value={brief} maxlength="4000" disabled={creating}></textarea>
-      <p>{scene.uid&&!locked&&!assigned?'Assigns '+scene.active+'. ':''}Open the shared task to review and send its draft.</p>
-      <button class="sw-btn" disabled={creating||pending||!brief.trim()} onclick={create}><UserPlus/>Create and share</button>
+      <p>{role==='Reviewer'?'Creates a read-only reviewer. ':scene.uid&&!locked&&!assigned?'Assigns '+scene.active+'. ':''}Create a draft or plan a workflow step.</p>
+      <button class="sw-btn" disabled={creating||pending||!brief.trim()} onclick={()=>create()}><UserPlus/>Create and share</button>
+      {#if workflow&&!workflow.started}
+        <button class="sw-btn" disabled={creating||pending||!brief.trim()||workflow.steps.length>=8} onclick={()=>create(true)}>Create for workflow</button>
+      {/if}
       {#if issue}<p role="alert">{issue}</p>{/if}
     </details>
   {/if}
@@ -132,6 +144,9 @@
     </Picker>
   {:else if !guests.length}
     <p>Open another task to share this scene with its agent.</p>
+  {/if}
+  {#if workflow&&(guests.length||workflow.steps.length)}
+    <WorkflowPanel {scene} {access} {workflow} {actor} {openTask} {memory} pending={pending||creating}/>
   {/if}
   <h4>Session history</h4>
   {#each scene.history??[] as change (change.id)}

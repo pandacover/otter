@@ -5,11 +5,13 @@
     Download,Eye,EyeOff,Focus,FolderOpen,Grid3X3,Headphones,Layers,Link2,Minus,Mouse,
     PanelLeft,Play,Pause,PersonStanding,Plus,RefreshCw,RotateCcw,Scan,Search,Shirt,SlidersHorizontal,SkipBack,
     Smile,Triangle,Unplug,X,Copy,Maximize,Minimize,MessageSquarePlus,Users,ShieldCheck,Pencil,Bone,ChevronLeft,
-    Move3d, Rotate3d, Scale3d, ChartSpline } from 'lucide-svelte'
+    Move3d, Rotate3d, Scale3d, ChartSpline, BookOpen } from 'lucide-svelte'
   import Modal from '../Modal.svelte'
   import { call } from '../bridge'
   import { reason } from '../session'
   import { matches,sceneContext,type Mesh,type Proposal,type Reply,type Result,type Task,type Collab,type Details,type Channel,type Edit } from './scene'
+  import Presence from './Presence.svelte'
+  import type { Notes, Pin } from './scene'
   import Checkpoints from './Checkpoints.svelte'
   import Inspection from './Inspection.svelte'
   import CurveEditor from './CurveEditor.svelte'
@@ -23,7 +25,7 @@
     threadId:string;archived:boolean;owner:(id:string)=>void;close:()=>void;choose:()=>void
     notify:(s:string)=>void;compose:(s:string)=>void;attach:(path:string)=>Promise<void>
     follow:(id:string)=>Promise<void>;proposals:Proposal[];remove:(p:Proposal)=>void
-    project?:string;cwd:string;busy:boolean;tasks?:Task[];createTask?:(title:string,brief:string)=>Promise<string>
+    project?:string;cwd:string;busy:boolean;tasks?:Task[];createTask?:(title:string,brief:string,reviewer?:boolean)=>Promise<string>
   }=$props()
   let canvas:HTMLCanvasElement
   let renderer=$state.raw<ReturnType<typeof viewport>>()
@@ -42,6 +44,38 @@
   const names=$derived(new Map(candidates.map(t=>[t.id,t.title])))
   function actor(id:string){
     return id==='You'?'You':id===threadId?'Task agent':names.get(id)??'Shared task '+id.slice(0,8)
+  }
+  let notes=$state.raw<Notes>(), editingMemory=$state(false), direction=$state(''), saving=$state(false)
+  const pins=$derived(notes?.pins??[])
+  const notesKey=$derived(live?.source?JSON.stringify([threadId,live.ticket,live.file,live.scene]):'')
+  $effect(()=>{
+    const key=notesKey
+    notes=undefined
+    editingMemory=false
+    if(!key||archived)return
+    let stale=false
+    const payload=untrack(()=>({threadId,...args()}))
+    call<Notes>('studio','memory',payload).then(doc=>{if(!stale)notes=doc})
+      .catch(e=>{if(!stale)notify(reason(e))})
+    return ()=>{stale=true}
+  })
+  async function onpins(next:Pin[]){
+    if(!notes)throw new Error('Wait for Studio notes to load.')
+    const key=notesKey
+    const doc=await call<Notes>('studio','savePins',{threadId,...args(),revision:notes.pinRevision,pins:next})
+    if(key===notesKey&&notes)notes={...notes,pins:doc.pins,pinRevision:doc.pinRevision}
+  }
+  async function saveMemory(){
+    if(!notes||saving)return
+    const key=notesKey
+    saving=true
+    try{
+      const doc=await call<Notes>('studio','saveMemory',{threadId,...args(),revision:notes.revision,memory:direction})
+      if(key===notesKey&&notes){
+        notes={...notes,revision:doc.revision,memory:doc.memory}
+        editingMemory=false
+      }
+    }catch(e){notify(reason(e))}finally{saving=false}
   }
   let revoking=$state(false)
   async function configure(patch:Partial<Collab>){
@@ -247,10 +281,18 @@
     color='#ff681c';sample=true;selected=0
     previous=compare=false;snapshot=ticket=materialKey=''
   }
-  async function accept(result:Reply){
+  async function accept(result:Reply):Promise<void>{
     if(disposed||'canceled' in result)return
     if('saved' in result){notify('Saved '+result.path);return}
     if(result.phase==='unchanged')return
+    if(result.phase==='patch'){
+      if(!live||result.base!==live.revision)return
+      const {busy,revision,collab,fields,rows}=result
+      if(!fields){connection={...live,busy,revision,collab};return}
+      const objects=rows?.length?live.objects.slice():live.objects
+      for(const [index,item] of rows??[])objects[index]=item
+      return accept({...live,...fields,objects,busy,revision,collab})
+    }
     const old=live
     if(result.phase!=='online'||result.snapshot!==snapshot)pause()
     const firstPair=result.phase==='starting'&&connection.phase!=='starting'
@@ -313,7 +355,7 @@
   function schedule(){
     clearTimeout(timer)
     if(!disposed&&!document.hidden&&linked){
-      timer=window.setTimeout(poll,connection.phase==='starting'?500:retryPreview||live?.collab?.live?300:live?.headless?4000:1200)
+      timer=window.setTimeout(poll,connection.phase==='starting'?500:retryPreview||live?.collab?.live||live?.collab?.guests.length?300:live?.headless?1000:500)
     }
   }
   async function poll(){
@@ -394,6 +436,19 @@
   })
 </script>
 
+{#if editingMemory}
+  <Modal title="Project memory" close={()=>editingMemory=false}>
+    <p>Keep character details, style decisions and asset conventions here. Linked agents receive these notes when inspecting a scene in this project.</p>
+    <textarea data-focus aria-label="Project direction" style="width:100%;resize:vertical;padding:10px" rows="10" maxlength="4000"
+      placeholder="Describe the visual direction and constraints to preserve…" bind:value={direction}></textarea>
+    <div class="z-flex">
+      <span class="z-fill">{direction.length} / 4000</span>
+      <button class="z-btn" disabled={saving} onclick={()=>editingMemory=false}>Cancel</button>
+      <button class="z-btn primary" disabled={saving||direction===notes?.memory} onclick={saveMemory}>Save memory</button>
+    </div>
+  </Modal>
+{/if}
+
 <div class={['studio-work',{wide,sidebar}]} aria-label="Studio workspace" role="region">
   <div class="sw-header">
     <button class="sw-icon" title="Toggle scene" onclick={()=>sidebar=!sidebar}><PanelLeft/></button>
@@ -402,6 +457,9 @@
     <span class="sw-file z-clip" title={display}>{display}</span>
     <span class="z-fill"></span>
     {#if threadId&&connection.phase!=='occupied'&&!live?.guest}
+      {#if notes}
+        <button class="sw-icon" title="Project memory" onclick={()=>{direction=notes?.memory??'';editingMemory=true}}><BookOpen/></button>
+      {/if}
       <Checkpoints {threadId} scene={live} {archived} {notify} {pending} refresh={poll}/>
     {/if}
     {#if live?.headless&&!live.guest}
@@ -525,6 +583,13 @@
     <div class={['sw-viewport',{grid}]}>
       <canvas bind:this={canvas} tabindex={timeline?0:undefined} onkeydown={viewportKey}
         aria-label={timeline?'Animation viewport. Space to play or pause, arrow keys to step.':'Drag to orbit, Shift-drag to pan and scroll to zoom'}></canvas>
+      {#if live&&!compare&&!showing&&!markup&&renderer}
+        {#key live.ticket}
+          <Presence scene={live} viewport={renderer} {pins} {onpins} {threadId} {actor}
+            frame={timeline?previewFrame:live.frame} seek={n=>{if(timeline)scrub(n)}} {compose} {notify}
+            ready={current} writable={canEdit&&!!notes} prepare={()=>{pause();tool=undefined}}/>
+        {/key}
+      {/if}
       {#if showing}
         <span class="sw-tag">Current</span><span class="sw-tag sw-right">Proposal</span>
       {:else if compare}
@@ -559,11 +624,8 @@
         </div>
       {/if}
       {#if live&&access}
-        {#if access.active}
-          <span class="sw-agent z-clip">{actor(access.active.actor)} · {access.active.name}</span>
-        {/if}
         {#if team}
-          <Collaboration scene={live} {access} tasks={candidates} {actor} {createTask} openTask={follow} close={()=>team=false}
+          <Collaboration scene={live} memory={notes?.memory??''} {access} tasks={candidates} {actor} {createTask} openTask={follow} close={()=>team=false}
             pending={!!pending||!canEdit} update={configure} undo={changeId=>run('undoEdit',{changeId})}/>
         {/if}
       {/if}

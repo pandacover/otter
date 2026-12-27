@@ -24,6 +24,7 @@ pub(super) struct Collaboration {
     ticket: Value,
     grants: Grants,
     active: Option<Value>,
+    presence: Vec<Value>,
     pub revision: u64,
 }
 
@@ -35,6 +36,8 @@ impl Collaboration {
     pub fn scene(&mut self, ticket: &Value) {
         if self.ticket != *ticket || self.grants.epoch.is_empty() {
             self.ticket = ticket.clone();
+            self.presence.clear();
+            self.active = None;
             self.grants = Grants {
                 epoch: Uuid::new_v4().to_string(),
                 ..Default::default()
@@ -43,8 +46,19 @@ impl Collaboration {
         }
     }
 
+    fn focus(&mut self, actor: &str, cmd: &Value) {
+        self.presence.retain(|p| p["actor"] != actor);
+        self.presence.push(json!({
+            "actor":actor, "op":cmd["op"], "uid":cmd["uid"].as_u64().unwrap_or(0),
+            "name":cmd["name"].as_str().unwrap_or("Scene"), "angle":cmd["angle"],
+            "at":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()
+        }));
+        self.revision += 1;
+    }
+
     pub fn describe(&self) -> Value {
         let mut state = json!(self.grants);
+        state["presence"] = json!(self.presence);
         if let Some(active) = &self.active {
             state["active"] = active.clone();
         }
@@ -102,6 +116,8 @@ impl Collaboration {
             },
         )?;
         fs::rename(temp, link.path("grant"))?;
+        self.presence
+            .retain(|p| p["actor"] == link.owner || grants.guests.iter().any(|g| p["actor"] == *g));
         self.grants = grants;
         self.revision += 1;
         Ok(())
@@ -157,7 +173,7 @@ impl Link {
             );
         }
         state.active = Some(json!({"actor":actor, "name":cmd["name"].as_str().unwrap_or("Scene")}));
-        state.revision += 1;
+        state.focus(actor, cmd);
         Ok(Activity(self))
     }
 }
@@ -169,6 +185,20 @@ impl Drop for Activity<'_> {
         let mut state = self.0.collab.lock().unwrap();
         state.active = None;
         state.revision += 1;
+    }
+}
+
+// Proposed actions also have a real target even though they do not execute.
+pub(crate) fn proposed(actor: &str, cmd: &Value) {
+    let Some(link) = ACTIVE.lock().unwrap().clone() else {
+        return;
+    };
+    let mut state = link.collab.lock().unwrap();
+    if cmd["session"] == link.id
+        && cmd["ticket"] == state.ticket
+        && (actor == link.owner || state.admits(actor))
+    {
+        state.focus(actor, cmd);
     }
 }
 

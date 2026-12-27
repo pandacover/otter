@@ -21,8 +21,10 @@ use uuid::Uuid;
 mod assets;
 mod checkpoints;
 mod collab;
+pub(crate) mod memory;
+pub(crate) mod workflow;
 use base64::{engine::general_purpose::STANDARD, Engine};
-pub(crate) use collab::agent;
+pub(crate) use collab::{agent, proposed};
 #[cfg(test)]
 mod tests;
 
@@ -75,6 +77,35 @@ struct Cache {
     stamp: (SystemTime, u64),
     revision: String,
     state: Value,
+    previous: Option<(String, Vec<usize>)>,
+}
+
+// Keep one step of indices only. A slow/rejoining viewer receives a full
+// catalog if it missed the base or object ordering changed.
+fn changed_rows(previous: &Cache, state: &Value) -> Option<(String, Vec<usize>)> {
+    if previous.state["ticket"] != state["ticket"]
+        || previous.state["snapshot"] != state["snapshot"]
+    {
+        return None;
+    }
+    let before = previous.state["objects"].as_array()?;
+    let after = state["objects"].as_array()?;
+    if before.len() != after.len() {
+        return None;
+    }
+    let mut changed = Vec::new();
+    for (i, (a, b)) in before.iter().zip(after).enumerate() {
+        if a["uid"] != b["uid"] {
+            return None;
+        }
+        if a != b {
+            changed.push(i);
+            if changed.len() > after.len() / 2 {
+                return None;
+            }
+        }
+    }
+    Some((previous.revision.clone(), changed))
 }
 
 fn blender() -> Result<PathBuf> {
@@ -171,6 +202,14 @@ fn start_session(
         file("view.py"),
         include_bytes!("../../tools/blender/view.py"),
     )?;
+    fs::write(
+        file("merge.py"),
+        include_bytes!("../../tools/blender/merge.py"),
+    )?;
+    fs::write(
+        file("incremental.py"),
+        include_bytes!("../../tools/blender/incremental.py"),
+    )?;
     fs::write(file("lease"), [])?;
     let id = Uuid::new_v4().to_string();
     let mut response = json!({"phase":"starting","session":id});
@@ -199,7 +238,10 @@ fn start_session(
                 "blend" => {
                     cmd.arg(path);
                 }
-                "glb" | "vrm" => assets::import(&path, &file("asset.glb"))?,
+                "glb" | "vrm" => {
+                    cmd.env("ZERO_SOURCE_PATH", &path);
+                    assets::import(&path, &file("asset.glb"))?
+                }
                 _ => bail!("Choose a .blend, .glb or .vrm file."),
             }
         }
@@ -328,6 +370,7 @@ impl Link {
             ensure!(state.is_object(), "Invalid Blender state.");
             *cache = Some(Cache {
                 stamp,
+                previous: cache.as_ref().and_then(|old| changed_rows(old, &state)),
                 revision: Uuid::new_v4().to_string(),
                 state,
             });
@@ -340,7 +383,7 @@ impl Link {
             let state = &entry.state;
             return Ok(json!({
                 "phase":"online", "file":state["file"], "scene":state["scene"],
-                "ticket":state["ticket"], "frame":state["frame"], "snapshot":state["snapshot"], "headless":state["headless"]
+                "ticket":state["ticket"], "source":state["source"], "frame":state["frame"], "snapshot":state["snapshot"], "headless":state["headless"]
             }));
         }
         let revision = format!("{}-{}", entry.revision, policy.revision);
@@ -349,6 +392,29 @@ impl Link {
         }
         let collab = policy.describe();
         drop(policy);
+        if let Some((base, _)) = known.as_str().and_then(|s| s.rsplit_once('-')) {
+            let mut patch = json!({"phase":"patch","base":known,"revision":revision,"busy":busy,"collab":collab});
+            if base == entry.revision {
+                return Ok(patch);
+            }
+            if let Some((_, indices)) = entry.previous.as_ref().filter(|(id, _)| id == base) {
+                let rows: Vec<_> = indices
+                    .iter()
+                    .map(|&i| (i, &entry.state["objects"][i]))
+                    .collect();
+                let fields: serde_json::Map<_, _> = entry
+                    .state
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != "objects")
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                patch["fields"] = Value::Object(fields);
+                patch["rows"] = json!(rows);
+                return Ok(patch);
+            }
+        }
         let mut result = entry.state.clone();
         result["owner"] = json!(self.owner);
         result["parentVersion"] = json!(self.parent);
@@ -403,6 +469,8 @@ impl Link {
                     | "edit"
                     | "details"
                     | "undoEdit"
+                    | "mergePlan"
+                    | "mergeVersion"
                     | "view"
                     | "diagnose"
             ) || (op == "checkpoint" && checkpoint.is_some()),
@@ -476,7 +544,7 @@ impl Link {
                     *self.recovery_due.lock().unwrap() = None;
                     return Ok(saved);
                 }
-                if matches!(op.as_str(), "details" | "view" | "diagnose") {
+                if matches!(op.as_str(), "details" | "view" | "diagnose" | "mergePlan") {
                     let mut result = reply["result"].clone();
                     ensure!(result.is_object(), "Blender returned no inspection data.");
                     if op == "view" {
@@ -578,7 +646,10 @@ fn dispatch(thread: &str, payload: Value) -> Result<Value> {
             let mut status = link.status(&payload["revision"], false)?;
             // Reading status may itself discover a new file and revoke guests.
             if link.admits(thread)
-                && matches!(status["phase"].as_str(), Some("online" | "unchanged"))
+                && matches!(
+                    status["phase"].as_str(),
+                    Some("online" | "unchanged" | "patch")
+                )
             {
                 status["guest"] = json!(true);
                 return Ok(status);
@@ -600,6 +671,9 @@ fn dispatch(thread: &str, payload: Value) -> Result<Value> {
         return Ok(json!({"phase":"offline"}));
     }
     link.check(thread, payload["session"].as_str().unwrap_or_default())?;
+    if matches!(op, "mergePlan" | "mergeVersion") {
+        return link.merge_version(&payload);
+    }
     if op == "checkpoint" {
         return link.checkpoint(
             &payload,

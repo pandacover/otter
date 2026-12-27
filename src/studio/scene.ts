@@ -22,21 +22,29 @@ export type Item = Partial<Transform> & {
 }
 export type Task = {id:string;title:string}
 export type Assignment = {task:string;role:string;objects:number[]}
-export type Collab = {assignments?:Assignment[];live:boolean;guests:string[];protected:number[];epoch:string;active?:{actor:string;name:string}}
+export type Presence = {actor:string;uid:number;name:string;op:string;angle?:string;at:number}
+export type Pin = {id:string;author:string;scene:string;file:string;name:string;uid:number;part:number;triangle:number;face:Vector;weights:Vector;vertices:number;frame:number;text:string}
+export type Notes = {revision:string;memory:string;pinRevision:string;pins:Pin[]}
+export type Collab = {presence?:Presence[];assignments?:Assignment[];live:boolean;guests:string[];protected:number[];epoch:string;active?:{actor:string;name:string}}
 export type Change = {id:string;actor:string;name:string;uid:number;edit:Edit;undone?:boolean}
 export type Identity = {session:string; ticket:string; file:string; scene:string}
 export type Playback = {start:number; end:number; fps:number}
+export type Delta = Transform & {
+  name:string;uid:number
+  surface?:{color:string;metallic:number;roughness:number}
+  geometry?:{before:Vector[];after:Vector[]}
+}
 export type Scene = Identity & {
-  guest?:boolean;owner?:string;parentVersion?:string|null
+  source?:string;guest?:boolean;owner?:string;parentVersion?:string|null
   playback?:Playback|null
-  collab?:Collab;history?:Change[];deltas?:(Transform & {name:string;uid:number})[]
+  collab?:Collab;history?:Change[];deltas?:Delta[]
   phase:'online'; revision:string; version:string; snapshot:string; headless:boolean; busy:boolean
   active:string; uid:number; selected:string[]; objects:Item[]; material:Material|null
   frame:number; start:number; end:number; mode:string
 }
 export type Result = Scene | {phase:'offline'} | {phase:'occupied';threadId:string}
   | {phase:'starting';session:string;console?:string} | {phase:'lost';session:string;error:string}
-export type Reply = Result | {phase:'unchanged'} | {saved:true;path:string} | {canceled:true}
+export type Reply = Result | {phase:'unchanged'} | {phase:'patch';base:string;revision:string;busy:boolean;collab:Collab;fields?:Partial<Scene>;rows?:[number,Item][]} | {saved:true;path:string} | {canceled:true}
 export type Proposal = {
   threadId:string;description:string;actor?:string
   operation:Identity & ({op:'frame';frame:number}|{op:'select';uid:number;name:string}|

@@ -127,6 +127,17 @@ impl Engine {
         } else if !p["revision"].is_null() && p["revision"] != thread["revision"] {
             return Err("Draft changed. Review it before sending.".into());
         }
+        if !p["studioWorkflow"].is_null() {
+            if queued
+                || p["mode"] != "send"
+                || thread["checkpointPending"] == true
+                || thread["runId"] != p["previousRun"]
+                || (p["studioWorkflow"]["review"] == true && thread["readOnly"] != true)
+            {
+                return Err("Specialist task changed. Review it before dispatch.".into());
+            }
+            crate::studio::workflow::verify(&t, &p["studioWorkflow"])?;
+        }
         if thread["permissionLocked"] == true && thread["readOnly"] != true {
             return Err("The parent is read-only. Select Read only before continuing.".into());
         }
@@ -140,6 +151,7 @@ impl Engine {
                 return Err("Task settings changed. Check the current mode before sending.".into());
             }
             p = json!({"threadId":t,"text":p["text"],"attachments":p["attachments"],"model":p["model"],"effort":p["effort"],
+                "studioWorkflow":p["studioWorkflow"],
                 "permission":permissions::mode(&thread),"plan":thread["plan"]==true,
                 "mode":p["mode"],"goalOp":p["goalOp"],"tokenBudget":p["tokenBudget"],"operationId":p["operationId"],"cwd":thread["cwd"],"readOnly":thread["readOnly"]});
         }
@@ -423,6 +435,9 @@ impl Engine {
                     }
                 }
             }
+        }
+        if !p["studioWorkflow"].is_null() {
+            crate::studio::workflow::verify(t, &p["studioWorkflow"])?;
         }
         let (body, operation) = (p.clone(), run.to_owned());
         let mut input = self

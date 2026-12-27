@@ -95,7 +95,10 @@ async fn dispatch(
                 let guests = (action == "collab")
                     .then(|| payload["guests"].as_array())
                     .flatten();
-                session::studio_task(&id, guests.map(Vec::as_slice)).await?;
+                let project = session::studio_task(&id, guests.map(Vec::as_slice)).await?;
+                if matches!(action.as_str(), "memory" | "saveMemory" | "savePins") {
+                    return studio::memory::call(project, &id, &action, payload).await;
+                }
             }
             let mut body = payload;
             body["op"] = Value::String(action);

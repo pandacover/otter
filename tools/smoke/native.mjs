@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 
 const { values } = parseArgs({ options: {
-  exe: { type: 'string' }, 'self-test': { type: 'boolean' }, 'keep': { type: 'boolean' }
+  exe: { type: 'string' }, studio: { type: 'boolean' }, 'self-test': { type: 'boolean' }, 'keep': { type: 'boolean' }
 } })
 assert.equal(process.platform, 'win32')
 assert(process.versions.node && !process.versions.bun, 'Run with node.exe')
@@ -28,7 +28,7 @@ const system = process.env.SystemRoot
 const env = {
   SystemRoot: system, WINDIR: system, TEMP: root, TMP: root,
   USERPROFILE: home, APPDATA: join(home, 'AppData', 'Roaming'), LOCALAPPDATA: join(home, 'AppData', 'Local'),
-  CODEX_HOME: join(home, 'codex'), ZERO_SMOKE_DIR: home,
+  CODEX_HOME: join(root, 'shared-codex'), ZERO_SMOKE_DIR: home,
   PATH: [home, join(system, 'System32')].join(';'),
   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-address=127.0.0.1 --remote-debugging-port=0'
 }
@@ -166,6 +166,47 @@ async function pasteVideo(page) {
   await page.keyboard.press('Escape')
 }
 
+// Exercise the real WebView, headless Blender and a fixture-backed specialist.
+// Reopening the panel checks that a saved marker replaces its draft cleanly.
+async function studioJourney(page,threadId) {
+  page.setDefaultTimeout(25000)
+  const studio = page.getByTitle('Blender Studio',{exact:true})
+  await studio.click()
+  await page.getByText('Edit sample in Blender',{exact:true}).click()
+  const book=page.getByTitle('Project memory')
+  await book.click()
+  await page.getByLabel('Project direction').fill('Amber lighting')
+  await page.getByText('Save memory',{exact:true}).click()
+  await expect(page.getByLabel('Project direction')).toBeHidden({timeout:10000})
+  const state=await dispatch(page,'studio','status',{threadId})
+  const {session,ticket,file,scene}=state
+  const payload={threadId,session,ticket,file,scene}
+  const pins=page.getByTitle('Surface pins and agent activity')
+  await pins.click()
+  await page.getByText('Place surface pin').click()
+  const canvas=page.locator('.sw-viewport canvas')
+  await canvas.click()
+  await page.getByLabel('Surface note').fill('Check this seam')
+  await page.getByText('Save pin',{exact:true}).click()
+  await expect.poll(async()=> (await dispatch(page,'studio','memory',payload)).pins.length).toBe(1)
+  await studio.click()
+  await studio.click()
+  await expect(pins).toContainText('1',{timeout:15000})
+  await book.click()
+  assert.equal(await page.getByLabel('Project direction').inputValue(),'Amber lighting')
+  await page.keyboard.press('Escape')
+  await page.getByTitle('Collaboration and history').click()
+  await page.getByText('New specialist',{exact:true}).click()
+  await page.getByLabel('Specialist brief').fill('Resume work')
+  await page.getByText('Create for workflow').click()
+  await page.getByText('Start workflow',{exact:true}).click()
+  await expect.poll(async()=> (await dispatch(page,'session','snapshot')).threads.find(t=>t.id!==threadId)?.status,{timeout:25000}).toBe('completed')
+  await expect(page.getByText('Clear workflow')).toBeVisible({timeout:10000})
+
+  await dispatch(page,'studio','disconnect',payload)
+  console.log('Passed Studio pin persistence, shared project direction and dispatch')
+}
+
 async function journey() {
   let threadId
   await launch('initial', async page => {
@@ -175,6 +216,7 @@ async function journey() {
     await page.getByRole('button', { name: 'Create folder' }).click()
     await page.getByRole('button', { name: 'Model', exact:true }).waitFor()
     threadId = (await dispatch(page, 'session', 'snapshot')).threads[0].id
+    if (values.studio) return studioJourney(page,threadId)
     for (const [label, mode] of [['Supervised','supervised'],['Auto','auto'],['Full access','full'],['Auto-accept edits','edits']]) {
       await pick(page,'Permission scope',label)
       await expect.poll(async () => (await dispatch(page,'session','snapshot')).threads[0].permission).toBe(mode)
@@ -249,6 +291,7 @@ async function journey() {
     await expect.poll(async () => (await dispatch(page,'session','snapshot')).activeId).toBe(threadId)
     console.log('Passed modes, streaming, approval, steering, queue promotion, interruption and forking through a previous turn')
   })
+  if (values.studio) return
   await launch('restart', async page => {
     const data = await dispatch(page, 'session', 'snapshot')
     assert.equal(data.activeId, threadId)

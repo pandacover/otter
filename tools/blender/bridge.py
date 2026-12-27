@@ -1,4 +1,5 @@
 """Zero Studio session. Run via the Studio launcher or its one-time console command."""
+import hashlib
 import importlib.util
 import json
 import os
@@ -22,6 +23,10 @@ def helper(name):
 edits = helper("edits")
 edits.modifiers = helper("modifiers")
 view = helper("view")
+merge = helper("merge")
+merge.edits = edits
+incremental = helper("incremental")
+source_path = os.environ.pop("ZERO_SOURCE_PATH", "") if bpy.app.background else ""
 folder = Path(globals().get("ZERO_LINK") or os.environ.pop("ZERO_BLENDER_LINK"))
 # Only one Blender process can accept this session.
 (folder / "claim").touch(exist_ok=False)
@@ -56,7 +61,13 @@ def changed(scene, depsgraph):
     # never starts a blocking export on its own in an interactive session.
     for update in depsgraph.updates:
         if isinstance(update.id, bpy.types.Object):
-            dirty.add(update.id.original.session_uid)
+            uid = update.id.original.session_uid
+            dirty.add(uid)
+            if update.is_updated_geometry and uid in incremental.geometry:
+                incremental.changed.add(uid)
+        elif isinstance(update.id, bpy.types.Material):
+            mid = update.id.original.session_uid
+            dirty.update(uid for uid, (mat, _) in incremental.surfaces.items() if mat == mid)
 
 
 def plain_mesh(o):
@@ -71,13 +82,17 @@ def record(o, counts=None):
     pose = edits.transform(o)
     uid = o.session_uid
     plain = bool(uid in baseline and o.name == baseline[uid][0] and plain_mesh(o))
-    if plain:
-        # Absolute deltas, including moves back to the starting pose, allow
-        # the UI to skip intermediate revisions or rejoin an existing link.
-        if uid in deltas or pose != baseline[uid][1]:
-            deltas[uid] = dict(uid=uid, name=o.name, **pose)
     info = edits.material_info(o, counts)
     surface = edits.surface(o, counts)
+    if plain:
+        # Keep cumulative patches immutable for comparisons with last_state.
+        delta = deltas.get(uid, {}).copy()
+        incremental.patch(o, info, surface, delta)
+        if delta or pose != baseline[uid][1]:
+            delta.update(uid=uid, name=o.name, **pose)
+            deltas[uid] = delta
+    else:
+        deltas.pop(uid, None)
     return dict(name=o.name, uid=uid, type=o.type, stamp=edits.stamp(o, surface), **pose,
                 plain=plain and o.is_editable, **surface,
                 vertices=len(o.data.vertices) if o.type == "MESH" else 0,
@@ -98,6 +113,7 @@ def state(refresh=False):
         edits.history.clear()
         baseline.clear()
         deltas.clear()
+        incremental.reset()
     key = (ticket, len(c.view_layer.objects))
     frame = c.scene.frame_current_final
     rebuild = refresh or key != catalog_key or time.monotonic() - catalog_time > 12
@@ -130,6 +146,7 @@ def state(refresh=False):
     return dict(version=bpy.app.version_string, headless=bpy.app.background,
                 file=bpy.path.basename(bpy.data.filepath) or "Untitled.blend",
                 scene=scene.name, ticket=ticket, snapshot=snapshot,
+                source=hashlib.sha256(os.fsencode(source_path or bpy.data.filepath or "scratch")).hexdigest(),
                 playback=playback if snapshot else None,
                 mode=c.mode, frame=scene.frame_current, start=scene.frame_start, end=scene.frame_end,
                 active=obj.name if obj else "", uid=obj.session_uid if obj else 0,
@@ -190,7 +207,9 @@ def export_preview(key):
     snapshot = key
     deltas.clear()
     baseline.clear()
+    incremental.reset()
     if not timing:
+        counts = Counter(o.data.session_uid for o in bpy.data.objects if o.type == "MESH")
         objects = bpy.context.view_layer.objects
         parents = {o.parent.session_uid for o in objects if o.parent}
         # The viewport keeps original glTF node names. Library duplicates
@@ -200,6 +219,7 @@ def export_preview(key):
             if (o.session_uid not in parents and names[o.name] == 1 and plain_mesh(o)
                     and o.visible_get()):
                 baseline[o.session_uid] = (o.name, edits.transform(o))
+                incremental.remember(o, edits, counts)
 
 
 def apply_color(command, current):
@@ -268,7 +288,12 @@ def execute(cmd):
             check_existing=False, relative_remap=True)
         if "FINISHED" not in result or not path.is_file():
             raise ValueError("Blender could not save the checkpoint.")
+        if cmd.get("manifest"):
+            merge.save(path)
         return
+    if op == "mergePlan":
+        require_idle(c)
+        return merge.plan(cmd)
     if op == "details":
         dirty.add(cmd["uid"])
         return edits.details(cmd)
@@ -298,13 +323,25 @@ def execute(cmd):
         if (entry["edit"]["kind"] in edits.channels and entry["uid"] in baseline
                 and plain_mesh(edits.resolve(entry))):
             return
+        if (entry["edit"]["kind"] in ("color", "roughness", "metallic")
+                and entry["uid"] in incremental.surfaces):
+            return
+    elif op == "mergeVersion":
+        require_idle(c)
+        merge.apply(cmd)
     elif op == "frame":
         n = cmd["frame"]
         if type(n) != int or not c.scene.frame_start <= n <= c.scene.frame_end:
             raise ValueError("Frame outside the scene range.")
         c.scene.frame_set(n)
+        dirty.update(o.session_uid for o in c.view_layer.objects if o.animation_data)
+        if snapshot and playback and playback["start"] <= n <= playback["end"]:
+            return
     elif op == "color":
         apply_color(cmd, current)
+        dirty.add(cmd["uid"])
+        if cmd["uid"] in incremental.surfaces:
+            return
     elif op != "sync":
         raise ValueError("Unknown Studio action.")
     try:
