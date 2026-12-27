@@ -1,0 +1,327 @@
+use super::*;
+
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn glb(data: &str) -> Vec<u8> {
+    let mut bytes = b"glTF\x02\0\0\0".to_vec();
+    bytes.extend_from_slice(&(20 + data.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(b"JSON");
+    bytes.extend_from_slice(data.as_bytes());
+    bytes
+}
+
+#[test]
+fn embedded_resources_only() {
+    let mut bytes = glb(r#"{"images":[{"uri":"data:image/png;base64,Zg=="}],"buffers":[{}]}"#);
+    assets::validate(&bytes).unwrap();
+    bytes.pop();
+    assert!(assets::validate(&bytes).is_err());
+    assert!(assets::validate(&glb(r#"{"images":[{"uri":"file:///D:/secret.png"}]}"#)).is_err());
+    assert!(assets::validate(&glb(r#"{"buffers":[{"uri":"../model.bin"}]}"#)).is_err());
+}
+
+#[test]
+fn save_never_replaces_existing_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("source");
+    let target = dir.path().join("export.blend");
+    fs::write(&src, b"first").unwrap();
+    assets::save(&src, &target).unwrap();
+    fs::write(&src, b"second").unwrap();
+    assert!(assets::save(&src, &target).is_err());
+    assert_eq!(fs::read(target).unwrap(), b"first");
+}
+
+#[tokio::test]
+async fn renewal_advances_the_timestamp_blender_checks() {
+    let _guard = SERIAL.lock().await;
+    let owner = "lease-test";
+    call(owner, json!({"op":"attach"})).await.unwrap();
+    let link = ACTIVE.lock().unwrap().clone().unwrap();
+    let path = link.path("lease");
+    for _ in 0..2 {
+        let old = SystemTime::now() - Duration::from_secs(120);
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        link.renew_lease().await.unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(modified > old + Duration::from_secs(90));
+    }
+    call(owner, json!({"op":"disconnect"})).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Blender and waits past the 90-second bridge timeout"]
+async fn idle_link_stays_online() {
+    let _guard = SERIAL.lock().await;
+    let owner = "idle-test";
+    let source = std::env::var_os("ZERO_STUDIO_TEST_BLEND").map(PathBuf::from);
+    start(owner, "background", source, None).unwrap();
+    let start = Instant::now();
+    let state = loop {
+        let current = call(owner, json!({"op":"status"})).await.unwrap();
+        if current["phase"] == "online" {
+            break current;
+        }
+        assert!(current["phase"] == "starting" && start.elapsed() < Duration::from_secs(40));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    println!("Leaving {} idle with no Studio polling", state["file"]);
+    tokio::time::sleep(Duration::from_secs(105)).await;
+    let sync = json!({"op":"sync","session":state["session"],"ticket":state["ticket"],
+        "file":state["file"],"scene":state["scene"]});
+    let updated = call(owner, sync).await.unwrap();
+    assert_eq!(updated["ticket"], state["ticket"]);
+    assert!(!updated["snapshot"].as_str().unwrap().is_empty());
+    call(owner, json!({"op":"disconnect"})).await.unwrap();
+}
+
+#[tokio::test]
+async fn task_binding_and_status_cache() {
+    let _guard = SERIAL.lock().await;
+    let pair = call("one", json!({"op":"attach"})).await.unwrap();
+    assert!(linked("one"));
+    assert!(!linked("two"));
+    assert_eq!(
+        call("two", json!({"op":"status"})).await.unwrap(),
+        json!({"phase":"occupied","threadId":"one"})
+    );
+    assert!(call("two", json!({"op":"disconnect"})).await.is_err());
+    assert!(call("one", json!({"op":"sync","session":"stale"}))
+        .await
+        .is_err());
+    assert!(call("one", json!({"op":"run","session":pair["session"]}))
+        .await
+        .is_err());
+    let link = ACTIVE.lock().unwrap().clone().unwrap();
+    let state = link.path("state.json");
+    fs::write(&state, br#"{"snapshot":"1","objects":[]}"#).unwrap();
+    let first = call("one", json!({"op":"status"})).await.unwrap();
+    let poll = json!({"op":"status","revision":first["revision"]});
+    assert_eq!(
+        call("one", poll.clone()).await.unwrap()["phase"],
+        "unchanged"
+    );
+    fs::write(&state, br#"{"snapshot":"2","objects":[{}]}"#).unwrap();
+    assert_eq!(call("one", poll).await.unwrap()["snapshot"], "2");
+    let share = json!({"op":"collab", "session":link.id, "live":true,
+        "guests":["two"], "protected":[7], "epoch":first["collab"]["epoch"]});
+    // This mock link has no Blender process. Supply a preexisting live grant.
+    let mut share = share;
+    share["assignments"] = json!([{"task":"one","role":"Animator","objects":[9]}]);
+    link.collab
+        .lock()
+        .unwrap()
+        .update(&link, share.clone())
+        .unwrap();
+    let shared = call("one", json!({"op":"status"})).await.unwrap();
+    assert!(linked("two"));
+    assert_eq!(
+        call("two", json!({"op":"status"})).await.unwrap()["guest"],
+        true
+    );
+    assert!(call("two", json!({"op":"edit","session":link.id}))
+        .await
+        .is_err());
+    let mut edit =
+        json!({"op":"edit", "session":link.id, "epoch":shared["collab"]["epoch"], "uid":7});
+    assert!(agent("two", edit.clone())
+        .await
+        .unwrap_err()
+        .contains("protected"));
+    edit["uid"] = json!(9);
+    assert!(agent("two", edit.clone())
+        .await
+        .unwrap_err()
+        .contains("specialist"));
+    assert!(call("two", share.clone()).await.is_err());
+    assert!(call("one", share.clone()).await.is_err()); // stale owner controls
+    let mut paused = share;
+    paused["live"] = json!(false);
+    paused["epoch"] = shared["collab"]["epoch"].clone();
+    let hold = link.pending.lock().unwrap();
+    link.configure(paused).unwrap(); // pause even during an in-flight request
+    drop(hold);
+    edit["uid"] = json!(8);
+    assert!(agent("two", edit).await.unwrap_err().contains("paused"));
+    fs::write(
+        &state,
+        br#"{"ticket":"a different Blender scene","objects":[]}"#,
+    )
+    .unwrap();
+    assert!(agent("two", json!({"op":"status"})).await.is_err());
+    assert!(!linked("two"));
+    assert!(preview("two", &link.id, "2").await.is_err());
+    assert!(preview("one", &link.id, "1").await.is_err());
+    call("one", json!({"op":"disconnect","session":link.id}))
+        .await
+        .unwrap();
+    assert!(!active());
+}
+
+#[tokio::test]
+#[ignore = "requires Blender; never opens a window"]
+async fn roundtrip() {
+    let _guard = SERIAL.lock().await;
+    let owner = "studio-smoke";
+    let vault = tempfile::tempdir().unwrap();
+    *checkpoints::TEST_ROOT.lock().unwrap() = Some(vault.path().to_owned());
+    call(owner, json!({"op":"background"})).await.unwrap();
+    let start = Instant::now();
+    let s = loop {
+        let state = call(owner, json!({"op":"status"})).await.unwrap();
+        if state["phase"] == "online" {
+            break state;
+        }
+        assert!(
+            state["phase"] == "starting" && start.elapsed() < Duration::from_secs(40),
+            "{state}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(s["headless"], true);
+    let mut payload = json!({"op":"sync","session":s["session"],"ticket":s["ticket"],"file":s["file"],"scene":s["scene"]});
+    let synced = call(owner, payload.clone()).await.unwrap();
+    let model = preview(
+        owner,
+        s["session"].as_str().unwrap(),
+        synced["snapshot"].as_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(&model[..4], b"glTF");
+    payload["op"] = json!("frame");
+    payload["frame"] = json!(22);
+    assert_eq!(call(owner, payload.clone()).await.unwrap()["frame"], 22);
+    payload["op"] = json!("color");
+    payload["color"] = json!("#2255aa");
+    payload["uid"] = s["uid"].clone();
+    payload["material"] = s["material"].clone();
+    let material = call(owner, payload.clone()).await.unwrap();
+    assert_eq!(material["material"]["color"], "#2255aa");
+    assert!(call(owner, payload).await.is_err());
+
+    // The same object can have an agent transform and a separate human edit.
+    let base =
+        json!({"session":s["session"],"ticket":s["ticket"],"file":s["file"],"scene":s["scene"]});
+    let mut grants = base.clone();
+    grants["op"] = json!("collab");
+    grants["live"] = json!(true);
+    grants["guests"] = json!(["modeler"]);
+    grants["protected"] = json!([]);
+    grants["epoch"] = material["collab"]["epoch"].clone();
+    let live = call(owner, grants).await.unwrap();
+    let cube = |scene: &Value| {
+        scene["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|object| object["name"] == "Cube")
+            .unwrap()
+            .clone()
+    };
+    let mut change = base.clone();
+    change["op"] = json!("edit");
+    change["uid"] = cube(&live)["uid"].clone();
+    change["name"] = json!("Cube");
+    change["epoch"] = live["collab"]["epoch"].clone();
+    change["stamp"] = cube(&live)["stamp"].clone();
+    change["edit"] = json!({"kind":"location","value":[2,1,0]});
+    let moved = agent("modeler", change.clone()).await.unwrap();
+    assert!(agent("modeler", change.clone())
+        .await
+        .unwrap_err()
+        .contains("changed"));
+    let mut undo = base.clone();
+    undo["op"] = json!("undoEdit");
+    let movement = moved["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["actor"] == "modeler")
+        .unwrap();
+    undo["changeId"] = movement["id"].clone();
+    change["stamp"] = cube(&moved)["stamp"].clone();
+    change["edit"] = json!({"kind":"scale","value":[1,2,3]});
+    let scaled = call(owner, change.clone()).await.unwrap();
+    let restored = call(owner, undo).await.unwrap();
+    assert_eq!(cube(&restored)["location"], cube(&live)["location"]);
+    assert_eq!(cube(&restored)["scale"], cube(&scaled)["scale"]);
+
+    change["stamp"] = cube(&restored)["stamp"].clone();
+    change["edit"] = json!({"kind":"modifier","value":"bevel"});
+    let beveled = agent("modeler", change).await.unwrap();
+    assert_eq!(cube(&beveled)["modifiers"][0], "Studio Bevel");
+    let mut view = base.clone();
+    view["op"] = json!("view");
+    assert!(agent("modeler", view).await.unwrap()["image"]
+        .as_str()
+        .unwrap()
+        .starts_with("iVBORw0KGgo"));
+    // A branch starts from the pre-live state. The outgoing scene must be
+    // recoverable and guests must not inherit access to the replacement.
+    let saved = call(owner, json!({"op":"versions"})).await.unwrap();
+    // Advance only the recovery deadline. Exercise the same background save
+    // the lease tick uses without sleeping for a full minute in this test.
+    let link = ACTIVE.lock().unwrap().clone().unwrap();
+    assert!(link
+        .recovery_due
+        .lock()
+        .unwrap()
+        .replace(Instant::now())
+        .is_some());
+    link.schedule_recovery();
+    let until = Instant::now() + Duration::from_secs(15);
+    while link.recovery_due.lock().unwrap().is_some() {
+        assert!(Instant::now() < until, "No recovery copy published");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(link);
+    let mut open = base;
+    open["op"] = json!("openVersion");
+    open["version"] = saved[0]["id"].clone();
+    assert!(call("modeler", open.clone()).await.is_err());
+    let next = call(owner, open).await.unwrap();
+    assert_ne!(next["session"], s["session"]);
+    assert!(!linked("modeler"));
+    let started = Instant::now();
+    loop {
+        let state = call(owner, json!({"op":"status"})).await.unwrap();
+        if state["phase"] == "online" {
+            assert_eq!(state["parentVersion"], saved[0]["id"]);
+            assert_eq!(cube(&state)["scale"], cube(&live)["scale"]);
+            assert_eq!(state["collab"]["live"], false);
+            break;
+        }
+        assert!(state["phase"] == "starting" && started.elapsed() < Duration::from_secs(40));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        call(owner, json!({"op":"versions"}))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    call(owner, json!({"op":"disconnect"})).await.unwrap();
+    let imported = import(owner, model).await.unwrap();
+    assert_eq!(imported["phase"], "starting");
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let state = call(owner, json!({"op":"status"})).await.unwrap();
+        if state["phase"] == "online" {
+            assert_eq!(state["active"], "Cube");
+            call(owner, json!({"op":"disconnect"})).await.unwrap();
+            return;
+        }
+        assert_eq!(state["phase"], "starting");
+    }
+    panic!("Timed out importing the preview in headless Blender.");
+}

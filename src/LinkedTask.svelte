@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { permissionLabel } from './permissions'
   import { ChevronsUpDown, GitCompare, ArrowUpRight } from 'lucide-svelte'
   import { call } from './bridge'
   import { labels, reason, type Message, type Thread } from './session'
@@ -49,7 +50,7 @@
   <button class="z-row" aria-expanded={expanded} onclick={()=>expanded=!expanded}>
     <span class="z-fill">
       <strong>{child.title}</strong>
-      <small>{child.readOnly?'Read only':'Workspace write'} · {waiting?'Needs input':labels[child.status]||'Ready'}</small>
+      <small>{permissionLabel(child)} · {waiting?'Needs input':labels[child.status]||'Ready'}</small>
       <small>{child.model||'Default model'} · {child.cwd}</small>
     </span>
     <ChevronsUpDown size={15}/>
@@ -81,6 +82,6 @@
   small { display:block; font-size:12px; color:var(--muted); margin-top:3px }
   .result { border-top:1px solid var(--line); padding:9px }
   p { white-space:pre-wrap; line-height:1.55 }
-  code { font:12px var(--mono) }
+  code { font:12px var(--display) }
   footer { margin-top:10px }
 </style>

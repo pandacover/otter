@@ -1,59 +1,10 @@
 use super::*;
 use std::time::Duration;
 
-fn decisions(method: &str, ro: bool) -> Option<Value> {
-    match method {
-        "item/tool/requestUserInput" => Some(json!(["submit", "cancel"])),
-        "item/commandExecution/requestApproval"
-        | "item/fileChange/requestApproval"
-        | "item/permissions/requestApproval" => Some(if ro {
-            json!(["decline"])
-        } else {
-            json!(["accept", "decline"])
-        }),
-        _ => None,
-    }
-}
-pub(super) fn answer_value(request: &Value, p: &Value) -> R<Value> {
-    let decision = key(p, "decision")?;
-    if !request["decisions"]
-        .as_array()
-        .is_some_and(|v| v.iter().any(|d| d == &decision))
-    {
-        return Err("Decision unavailable.".into());
-    }
-    match request["method"].as_str() {
-        Some("item/permissions/requestApproval") => {
-            let grant = if decision == "accept" {
-                request["params"]["permissions"].clone()
-            } else {
-                json!({})
-            };
-            Ok(json!({"permissions":grant,"scope":"turn"}))
-        }
-        Some("item/tool/requestUserInput") => {
-            let mut answers = json!({});
-            if decision == "submit" {
-                for question in request["params"]["questions"]
-                    .as_array()
-                    .ok_or("Missing questions.")?
-                {
-                    let id = key(question, "id")?;
-                    let a = p["answers"][&id]
-                        .as_array()
-                        .filter(|a| !a.is_empty() && a.iter().all(Value::is_string))
-                        .ok_or("Answer all questions.")?;
-                    answers[id] = json!({"answers":a});
-                }
-            }
-            Ok(json!({"answers":answers}))
-        }
-        Some("item/commandExecution/requestApproval" | "item/fileChange/requestApproval") => {
-            Ok(json!({"decision":decision}))
-        }
-        _ => Err("Unsupported request.".into()),
-    }
-}
+mod choices;
+mod elicitation;
+mod evidence;
+pub(super) use choices::answer_value;
 
 pub(super) fn outcome(turn: &Value) -> &'static str {
     match turn["status"].as_str() {
@@ -82,6 +33,7 @@ fn bound(m: &mut Value) {
 pub(super) fn item_message(t: &str, run: &str, item: &Value, done: bool) -> Option<Value> {
     let id = item["id"].as_str()?;
     let kind = item["type"].as_str()?;
+    let mut tool_label = None;
     let (role, text) = match kind {
         "userMessage" | "reasoning" => return None,
         "agentMessage" => (
@@ -96,32 +48,26 @@ pub(super) fn item_message(t: &str, run: &str, item: &Value, done: bool) -> Opti
                 .unwrap_or_default()
                 .to_owned(),
         ),
-        "fileChange" => (
-            "tool",
-            item["changes"]
-                .as_array()
+        "fileChange" | "mcpToolCall" | "dynamicToolCall" => {
+            let (title, text) = evidence::details(item);
+            tool_label = Some(title);
+            ("tool", text)
+        }
+        "collabAgentToolCall" => {
+            tool_label = Some(format!(
+                "Codex subagent · {}",
+                item["tool"].as_str().unwrap_or("task")
+            ));
+            let states = item["agentsStates"]
+                .as_object()
                 .into_iter()
                 .flatten()
-                .filter_map(|c| c["path"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
-        "collabAgentToolCall" => (
-            "tool",
-            format!(
-                "Codex subagent · {}\n{}",
-                item["tool"].as_str().unwrap_or("task"),
-                item["agentsStates"]
-            ),
-        ),
-        "mcpToolCall" | "dynamicToolCall" => (
-            "tool",
-            format!(
-                "{} · {}",
-                item["server"].as_str().unwrap_or("Tool"),
-                item["tool"].as_str().unwrap_or_default()
-            ),
-        ),
+                .map(|(id, state)| {
+                    format!("{id} · {}", state["status"].as_str().unwrap_or("unknown"))
+                })
+                .collect::<Vec<_>>();
+            ("tool", states.join("\n"))
+        }
         "webSearch" => (
             "tool",
             format!("Search · {}", item["query"].as_str().unwrap_or_default()),
@@ -134,11 +80,76 @@ pub(super) fn item_message(t: &str, run: &str, item: &Value, done: bool) -> Opti
         .unwrap_or(if done { "completed" } else { "running" });
     let mut m = json!({"id":format!("{run}:{id}"),"threadId":t,"runId":run,"role":role,"text":text,"status":status,
         "command":item["command"],"cwd":item["cwd"],"exitCode":item["exitCode"],"itemType":kind});
+    if kind == "fileChange" {
+        if let Some(changes) = item["changes"].as_array() {
+            m["fileCount"] = changes.len().into();
+        }
+    }
+    if let Some(label) = tool_label {
+        m["toolLabel"] = json!(label);
+    }
+    if item["success"] == false || !item["error"].is_null() {
+        m["status"] = json!("failed");
+    }
     bound(&mut m);
     Some(m)
 }
 
+fn register_agent(agents: &mut HashMap<String, Value>, child: &Value) {
+    if let Ok(id) = key(child, "id") {
+        let name = child["agentNickname"]
+            .as_str()
+            .or_else(|| child["agentRole"].as_str())
+            .unwrap_or(&id);
+        let entry = agents
+            .entry(id.clone())
+            .or_insert_with(|| json!({"id":id,"name":name,"started":now(),"status":"running"}));
+        if name != id {
+            entry["name"] = json!(name)
+        }
+        if child["cwd"].is_string() {
+            entry["cwd"] = child["cwd"].clone()
+        }
+    }
+}
+
 impl Engine {
+    fn observe_workspace(&self, run: &Run, lease: &crate::lease::Lease, item: &Value, done: bool) {
+        if matches!(
+            item["type"].as_str(),
+            Some("fileChange" | "commandExecution")
+        ) {
+            lease.observe(item, done);
+            self.writer_activity(&run.thread, lease);
+        }
+    }
+    async fn expire_child(&self, r: &mut Run, native: &str) -> R<()> {
+        let mut tokens = Vec::new();
+        r.requests.retain(|token, req| {
+            if req.public["params"]["threadId"] == native {
+                tokens.push(token.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !tokens.is_empty() {
+            self.db(move |s| {
+                for token in tokens {
+                    s.db.execute(
+                        "UPDATE decisions SET state='expired' WHERE token=? AND state='pending'",
+                        [token],
+                    )
+                    .msg()?;
+                }
+                Ok(())
+            })
+            .await?;
+            r.save(self).await?;
+        }
+        Ok(())
+    }
+
     // An idle notification can precede the terminal event. Give the event
     // pump time to drain, then read only the exact turn we dispatched.
     async fn verify_idle(
@@ -215,6 +226,19 @@ impl Engine {
             .get(&token)
             .ok_or("This request expired or has already been answered.")?;
         let result = answer_value(&pending.public, &p)?;
+        // A second writer can arrive while a permission prompt is open.
+        let method = pending.public["method"].as_str().unwrap_or_default();
+        if method.ends_with("/requestApproval")
+            && !matches!(p["decision"].as_str(), Some("decline" | "cancel"))
+        {
+            if let Some(reason) = r
+                ._lease
+                .as_ref()
+                .and_then(|lease| lease.approval_conflict(method, &pending.public["params"]))
+            {
+                return Err(reason);
+            }
+        }
         let g = r.generation;
         let (key, run, decision) = (token.clone(), r.id.clone(), key(&p, "decision")?);
         self.db(move |s| {
@@ -237,24 +261,58 @@ impl Engine {
         sent?;
         Ok(Value::Null)
     }
-    async fn approval(&self, r: &mut Run, wire: Value, method: &str, params: Value) -> R<()> {
+    async fn approval(&self, r: &mut Run, wire: Value, method: &str, mut params: Value) -> R<()> {
         let g = r.generation;
-        let Some(options) = decisions(method, r.read_only).filter(|_| {
-            !r.stopping
-                && !r.finishing
-                && r.turn.is_some()
-                && params["turnId"].as_str() == r.turn.as_deref()
-        }) else {
+        let native = params["threadId"].as_str().unwrap_or_default();
+        let agent = r.agents.get(native);
+        let turn = params["turnId"].as_str();
+        let matches_turn = if method == elicitation::METHOD && params["turnId"].is_null() {
+            r.turn.is_some()
+        } else if let Some(agent) = agent {
+            turn.is_some() && agent["turnId"].as_str().is_none_or(|id| Some(id) == turn)
+        } else {
+            turn.is_some() && turn == r.turn.as_deref()
+        };
+        if r.stopping || r.finishing || !matches_turn || r.turn.is_none() {
             return self
                 .client
-                .respond(g, wire, Err("Unsupported or expired request.".into()))
+                .respond(g, wire, Err("Expired request.".into()))
                 .await;
+        }
+        if method == "item/fileChange/requestApproval" {
+            if let Some(item) = params["itemId"]
+                .as_str()
+                .and_then(|id| match agent {
+                    Some(agent) => agent["pendingFiles"].get(id),
+                    None => r.items.get(&format!("{}:{id}", r.id)),
+                })
+                .filter(|item| item["itemType"] == "fileChange" && item["truncated"] != true)
+            {
+                params["proposedChanges"] = item["text"].clone();
+            }
+        }
+        let conflict = r._lease.as_ref().and_then(|lease| {
+            method
+                .ends_with("/requestApproval")
+                .then(|| lease.approval_conflict(method, &params))
+                .flatten()
+        });
+        let Some((options, blocked)) =
+            choices::decisions(method, &mut params, r.read_only || conflict.is_some())
+        else {
+            self.client
+                .respond(g, wire, Err("Unsupported request.".into()))
+                .await?;
+            return self.message(json!({"id":uid(),"threadId":r.thread,"runId":r.id,"role":"system",
+                "text":format!("Zero cannot handle this Codex request ({method}). No approval was granted.")})).await;
         };
         if r.requests.values().any(|p| p.wire == wire) {
             return Ok(());
         }
+        let blocked = conflict.or(blocked);
         let token = uid();
-        let public = json!({"requestId":token,"threadId":r.thread,"method":method,"params":params,"decisions":options});
+        let agent = agent.map(|a| json!({"id":a["id"],"name":a["name"],"cwd":a["cwd"]}));
+        let public = json!({"requestId":token,"threadId":r.thread,"method":method,"params":params,"decisions":options,"agent":agent,"blockedReason":blocked});
         let (key, run, m) = (token.clone(), r.id.clone(), method.to_owned());
         if let Err(err) = self
             .db(move |s| {
@@ -292,6 +350,10 @@ impl Engine {
                 params,
             } => (generation, method, id, params),
             Event::Closed { generation, reason } => {
+                self.bindings
+                    .lock()
+                    .await
+                    .retain(|_, b| !b.belongs_to(generation));
                 if self
                     .generation
                     .compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire)
@@ -333,25 +395,118 @@ impl Engine {
         }
         let native = p["threadId"].as_str().unwrap_or_default();
         let mut live = self.live.lock().await;
-        let Some(r) = live
-            .values_mut()
-            .find(|r| r.generation == g && r.native == native && !r.finishing && !r.terminal)
+        let active = |r: &Run| {
+            r.generation == g && r.dispatched && !r.finishing && !r.terminal && !r.native.is_empty()
+        };
+        if method == "thread/started" {
+            let child = &p["thread"];
+            if let Some(parent) = child["parentThreadId"].as_str() {
+                if let Some(r) = live
+                    .values_mut()
+                    .find(|r| active(r) && (r.native == parent || r.agents.contains_key(parent)))
+                {
+                    register_agent(&mut r.agents, child);
+                    self.agents_changed(&r.thread);
+                }
+            }
+            return Ok(());
+        }
+        // A child may issue requests under its own native turn ID. Only follow
+        // ancestry observed on this generation of the trusted app-server.
+        let direct = live.values().find(|r| active(r) && r.native == native);
+        let owner = direct.or_else(|| {
+            live.values()
+                .find(|r| active(r) && r.agents.contains_key(native))
+        });
+        let Some(r) = owner
+            .map(|r| r.thread.clone())
+            .and_then(|id| live.get_mut(&id))
         else {
+            drop(live);
             if let Some(wire) = wire {
+                self.error("",format!("Rejected {method}. Codex did not identify an active task or a verified subagent."));
                 self.client
                     .respond(g, wire, Err("Request outside active run.".into()))
                     .await?
             }
             return Ok(());
         };
+        if r.native != native && wire.is_none() && method != "serverRequest/resolved" {
+            if matches!(method.as_str(), "item/started" | "item/completed")
+                && r.agents
+                    .get(native)
+                    .is_some_and(|a| a["turnId"].is_null() || a["turnId"] == p["turnId"])
+            {
+                if let Some(lease) = &r._lease {
+                    self.observe_workspace(r, lease, &p["item"], method == "item/completed");
+                }
+                if let (Some(tools), Some(turn)) = (&mut r.native_tools, p["turnId"].as_str()) {
+                    tools.observe(
+                        &p["item"],
+                        method == "item/completed",
+                        Some((native.to_owned(), turn.to_owned())),
+                    );
+                }
+            }
+            if matches!(method.as_str(), "item/started" | "item/completed")
+                && p["item"]["type"] == "fileChange"
+            {
+                // Hold only the pending patch for the matching child approval. Never
+                // append the child's output to the parent transcript.
+                let id = key(&p["item"], "id")?;
+                if let Some(agent) = r
+                    .agents
+                    .get_mut(native)
+                    .filter(|a| a["turnId"].is_null() || a["turnId"] == p["turnId"])
+                {
+                    if method == "item/started" {
+                        if let Some(message) = item_message(&r.thread, &r.id, &p["item"], false) {
+                            agent["pendingFiles"][&id] = message;
+                        }
+                    } else if let Some(files) = agent["pendingFiles"].as_object_mut() {
+                        files.remove(&id);
+                    }
+                }
+            } else if method == "turn/started" {
+                if let Some(agent) = r.agents.get_mut(native) {
+                    agent["pendingFiles"] = Value::Null;
+                    agent["status"] = json!("running");
+                    self.agents_changed(&r.thread);
+                    agent["turnId"] = p["turn"]["id"].clone()
+                }
+            } else if matches!(method.as_str(), "turn/completed" | "thread/closed") {
+                if let Some(agent) = r.agents.get_mut(native) {
+                    if method == "turn/completed"
+                        && agent["turnId"].is_string()
+                        && agent["turnId"] != p["turn"]["id"]
+                    {
+                        return Ok(());
+                    }
+                    agent["pendingFiles"] = Value::Null;
+                    agent["turnId"] = json!("");
+                    agent["status"] = json!(outcome(&p["turn"]));
+                }
+                self.expire_child(r, native).await?;
+                if method == "thread/closed" {
+                    r.agents.remove(native);
+                }
+                self.agents_changed(&r.thread);
+            }
+            return Ok(());
+        }
         let (t, run) = (r.thread.clone(), r.id.clone());
         if let Some(wire) = wire {
+            if method == "item/tool/call" {
+                let invocation = native_tools::admit(r, &p);
+                drop(live);
+                return self.host_tool(g, wire, p, invocation).await;
+            }
             return self.approval(r, wire, &method, p).await;
         }
         if method == "serverRequest/resolved" {
             let mut resolved = None;
             r.requests.retain(|token, req| {
-                if req.wire == p["requestId"] {
+                if req.wire == p["requestId"] && req.public["params"]["threadId"] == native {
                     resolved = Some(token.clone());
                     false
                 } else {
@@ -430,6 +585,9 @@ impl Engine {
                 if r.goal && status == "completed" && !r.stopping {
                     r.turn = None;
                     r.items.clear();
+                    if let Some(tools) = &mut r.native_tools {
+                        tools.clear_pending();
+                    }
                     return Ok(());
                 }
                 r.terminal = true;
@@ -463,7 +621,52 @@ impl Engine {
             }
             "item/started" | "item/completed" => {
                 let done = method == "item/completed";
+                if let Some(lease) = &r._lease {
+                    self.observe_workspace(r, lease, &p["item"], done);
+                }
+                if let Some(tools) = &mut r.native_tools {
+                    tools.observe(&p["item"], done, None);
+                }
+                if p["item"]["type"] == "subAgentActivity" {
+                    let item = &p["item"];
+                    register_agent(
+                        &mut r.agents,
+                        &json!({"id":item["agentThreadId"],"agentNickname":item["agentPath"]}),
+                    );
+                    if let Some(agent) = item["agentThreadId"]
+                        .as_str()
+                        .and_then(|id| r.agents.get_mut(id))
+                    {
+                        agent["status"] = json!(match item["kind"].as_str() {
+                            Some("completed") => "completed",
+                            Some("interrupted") => "stopped",
+                            _ => "running",
+                        });
+                        for field in ["model", "reasoningEffort"] {
+                            if item[field].is_string() {
+                                agent[field] = item[field].clone();
+                            }
+                        }
+                        self.agents_changed(&r.thread);
+                    }
+                }
+                if p["item"]["type"] == "collabAgentToolCall"
+                    && p["item"]["tool"] == "spawnAgent"
+                    && p["item"]["senderThreadId"] == r.native
+                {
+                    for id in p["item"]["receiverThreadIds"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                    {
+                        register_agent(&mut r.agents, &json!({"id":id}));
+                    }
+                    self.agents_changed(&r.thread);
+                }
                 if let Some(mut m) = item_message(&t, &run, &p["item"], done) {
+                    if m["role"] == "tool" {
+                        m["toolAt"] = now().into();
+                    }
                     let id = key(&m, "id")?;
                     if done {
                         if let Some(old) = r.items.remove(&id) {

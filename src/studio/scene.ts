@@ -1,0 +1,69 @@
+export type Mesh = {name:string;triangles:number;materials:number}
+export type Material = {name:string;uid:number;editable:boolean;color:string;users:number}
+export type Channel = 'location'|'rotation'|'scale'
+export type Vector = [number,number,number]
+export type Transform = Record<Channel,Vector>
+export type Pose = Transform & {name:string;keys:Record<Channel,number[]>}
+export type CurvePoint = {frame:number;value:Vector;interpolation:string}
+export type Details = Pose & {curve?:CurvePoint[];curveSamples?:{frame:number;value:Vector}[];uid:number;stamp:string;bones:Pose[];nextOffset?:number}
+export type Edit =
+  | {kind:Channel;value:Vector;bone?:string}
+  | {kind:'color';value:string}
+  | {kind:'roughness'|'metallic';value:number}
+  | {kind:'moveKey';channel:Channel;bone?:string;frame:number;to:number}
+  | {kind:'interpolation';channel:Channel;bone?:string;frame:number;value:'LINEAR'|'CONSTANT'|'BEZIER'}
+  | {kind:'keys';channel:Channel;bone?:string;points:{frame:number;value:Vector}[]}
+  | {kind:'modifier';value:'bevel'|'solidify'|'mirror'|'subdivision'|'array'|'decimate'|'smooth'|'wireframe';amount?:number}
+  | {kind:'key';value:Vector;channel:Channel;bone?:string;frame:number}
+  | {kind:'unkey';channel:Channel;bone?:string;frame:number}
+export type Item = Partial<Transform> & {
+  name:string;uid:number;type:string;vertices:number;bones:number;modifiers:string[];materials:string[]
+  stamp?:string;color?:string;plain?:boolean
+}
+export type Task = {id:string;title:string}
+export type Assignment = {task:string;role:string;objects:number[]}
+export type Collab = {assignments?:Assignment[];live:boolean;guests:string[];protected:number[];epoch:string;active?:{actor:string;name:string}}
+export type Change = {id:string;actor:string;name:string;uid:number;edit:Edit;undone?:boolean}
+export type Identity = {session:string; ticket:string; file:string; scene:string}
+export type Playback = {start:number; end:number; fps:number}
+export type Scene = Identity & {
+  guest?:boolean;owner?:string;parentVersion?:string|null
+  playback?:Playback|null
+  collab?:Collab;history?:Change[];deltas?:(Transform & {name:string;uid:number})[]
+  phase:'online'; revision:string; version:string; snapshot:string; headless:boolean; busy:boolean
+  active:string; uid:number; selected:string[]; objects:Item[]; material:Material|null
+  frame:number; start:number; end:number; mode:string
+}
+export type Result = Scene | {phase:'offline'} | {phase:'occupied';threadId:string}
+  | {phase:'starting';session:string;console?:string} | {phase:'lost';session:string;error:string}
+export type Reply = Result | {phase:'unchanged'} | {saved:true;path:string} | {canceled:true}
+export type Proposal = {
+  threadId:string;description:string;actor?:string
+  operation:Identity & ({op:'frame';frame:number}|{op:'select';uid:number;name:string}|
+    {op:'edit';name:string;uid:number;stamp:string;edit:Edit;label?:string;group?:string;epoch?:string}|
+    {op:'color';uid:number;color:string;material:Material})
+}
+export function matches(op:Proposal['operation'], s:Scene|null){
+  if(!s || op.ticket!==s.ticket || op.session!==s.session || op.scene!==s.scene || op.file!==s.file)return false
+  switch(op.op){
+    case 'edit':return !!op.stamp && s.objects.some(o=>o.uid===op.uid&&o.name===op.name&&o.stamp===op.stamp)
+    case 'select':return s.objects.some(o=>o.uid===op.uid&&o.name===op.name)
+    case 'frame':return op.frame>=s.start&&op.frame<=s.end
+    case 'color':return s.uid===op.uid && !!s.material?.editable &&
+      s.material.uid===op.material.uid && s.material.color===op.material.color && s.material.users===op.material.users
+  }
+}
+export function sceneContext(s:Scene|null, part:Mesh|undefined, object:Item|undefined, comparison:boolean){
+  // Keep user-entered names quoted and keep the handoff small, even for big rigs.
+  const name=(value:string)=>JSON.stringify(value.slice(0,140))
+  const lines=[s?('Blender · '+name(s.file)+' · '+name(s.scene)+' · frame '+s.frame):'Studio · Kiko sample (local preview)']
+  if(comparison)lines.push('Left is the previous sync. Right is current.')
+  if(object)lines.push('Active '+object.type.toLowerCase()+' '+name(object.name)+
+    (object.bones?' · '+object.bones+' bones':'')+(object.vertices?' · '+object.vertices+' vertices':''))
+  if(part)lines.push('Preview '+name(part.name)+' · '+part.triangles+' triangles · '+part.materials+' materials')
+  if(s?.material&&s.uid===object?.uid)lines.push('Material '+name(s.material.name)+' · '+s.material.color+
+    (s.material.users>1?' · '+s.material.users+' users':''))
+  if(object?.modifiers.length)lines.push('Modifiers '+object.modifiers.slice(0,5).map(name).join(', '))
+  if(s&&s.selected.length>1)lines.push('Selected '+s.selected.length+' objects')
+  return lines.join('\n')
+}

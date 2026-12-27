@@ -61,6 +61,7 @@ beforeEach(() => {
     'ResizeObserver',
     class {
       observe() {}
+      unobserve() {}
       disconnect() {}
     },
   )
@@ -78,7 +79,7 @@ beforeEach(() => {
       case 'history':
         return {
           messages: [
-            { id: 'm', role: 'user', text: 'Original question', seq: 14, threadId: payload?.threadId },
+            { id: 'm', role: 'user', text: 'Original question', seq: 14, runId:'r', threadId: payload?.threadId },
           ],
           hasMore: false,
         }
@@ -95,6 +96,7 @@ beforeEach(() => {
       }
       case 'runs':
         return []
+      case 'branchAt':
       case 'fork': {
         const fork = {
           ...sample,
@@ -138,6 +140,167 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+it('shows peer files without blocking a different task in the checkout', async () => {
+  state.connected=true
+  state.account='fixture'
+  state.models=[{model:'test',displayName:'Test',isDefault:true,defaultReasoningEffort:'',supportedReasoningEfforts:[]}]
+  state.threads=[{...sample,readOnly:false,writers:[{id:'other',title:'Update settings',paths:['config.toml'],commandActive:true}],draft:'Check this file'}]
+  render(App)
+  await fireEvent.click(await screen.findByRole('button',{name:/Sharing with Update settings.*config.toml/}))
+  expect(await screen.findByText('Command running')).toBeTruthy()
+  const before = actions('snapshot').length
+  session({kind:'writerActivity',seq:1,threadId:'other',paths:['src/lib.rs'],commandActive:false})
+  await screen.findByText('src/lib.rs')
+  expect(screen.getByText('Task active')).toBeTruthy()
+  session({kind:'writerActivity',seq:2,threadId:'other',paths:['src/lib.rs'],commandActive:true})
+  await screen.findByText('Command running')
+  expect(actions('snapshot')).toHaveLength(before)
+  expect((screen.getByRole('button',{name:'Send message'}) as HTMLButtonElement).disabled).toBe(false)
+  state.threads[0].writers=undefined
+  session({kind:'changed',seq:3,threadId:'other'})
+  await waitFor(()=>expect(screen.queryByText(/Sharing with/)).toBeNull())
+  expect(field().value).toBe('Check this file')
+})
+
+it.each([
+  ['Edit from here','edit'],
+  ['Edit and revert from here','editRevert'],
+  ['Revert to here','revert'],
+])('previews and confirms %s on the original thread', async (name, mode) => {
+  const base = ipc.getMockImplementation()!
+  const files = mode !== 'edit'
+  const edit = mode !== 'revert'
+  state.threads=[{...sample, readOnly:false, draft:edit ? '' : 'Unsent'}]
+  ipc.mockImplementation(async (service, action, p) => {
+    if(action !== 'rewind') return base(service,action,p)
+    if(p?.preview) return {turns:2,paths:files?['new.ts']:[],deleted:files?['new.ts']:[],token:'preview-1',excluded:1}
+    state.threads[0]={...state.threads[0],status:'idle',draft:edit?'Original question':'Unsent',revision:1}
+    return {...state.threads[0],recovery:files?'backup':null}
+  })
+  render(App)
+  await fireEvent.click(await screen.findByLabelText('Message actions'))
+  await fireEvent.click(screen.getByRole('menuitem',{name}))
+  await screen.findByText(files ? 'new.ts' : /files will stay/)
+  expect(actions('rewind').map(c=>c[2])).toEqual([{threadId:'a',messageId:'m',revision:0,mode,preview:true}])
+  if(files) {
+    expect(screen.getByText('Delete')).toBeTruthy()
+    expect(screen.getByText(/outside checkpoint coverage/)).toBeTruthy()
+  }
+  await fireEvent.click(screen.getByRole('button',{name}))
+  await waitFor(()=>expect(screen.queryByRole('dialog')).toBeNull())
+  expect(actions('rewind')[1][2]).toEqual({threadId:'a',messageId:'m',revision:0,mode,token:'preview-1'})
+  expect(actions('branchAt')).toHaveLength(0)
+  expect(field().value).toBe(edit ? 'Original question' : 'Unsent')
+  expect(screen.queryAllByTestId('message')).toHaveLength(0)
+  if(files) expect(screen.getByText('Show backup')).toBeTruthy()
+})
+
+it('keeps a live unsent draft when editing a previous turn', async () => {
+  render(App)
+  await screen.findByText('Original question')
+  await input('Keep this draft')
+  await fireEvent.click(screen.getByLabelText('Message actions'))
+  await fireEvent.click(screen.getByRole('menuitem',{name:'Edit from here'}))
+  await screen.findByText(/Stash or clear/)
+  expect(actions('rewind')).toHaveLength(0)
+  expect(field().value).toBe('Keep this draft')
+})
+
+it('forks through the chosen prompt without rewinding the parent or its draft', async () => {
+  state.threads = [{...sample, draft:'Keep working here', nativeId:'existing'}]
+  render(App)
+  await fireEvent.click(await screen.findByLabelText('Message actions'))
+  await fireEvent.click(screen.getByRole('menuitem',{name:'Fork from here'}))
+  const back = await screen.findByText('Forked from Offline task')
+  expect(actions('branchAt')[0][2]).toEqual({threadId:'a',messageId:'m',edit:false})
+  expect(actions('rewind')).toHaveLength(0)
+  expect(field().value).toBe('')
+  await fireEvent.click(back)
+  expect(field().value).toBe('Keep working here')
+})
+
+it('cancels a preview and never replays a failed restore', async () => {
+  const base = ipc.getMockImplementation()!
+  ipc.mockImplementation(async (service, action, p) => {
+    if (action !== 'rewind') return base(service,action,p)
+    if (p?.preview) return {turns:1,paths:['src/config.ts'],token:'preview',excluded:0}
+    throw Error('File changed after preview')
+  })
+  state.threads=[{...sample,readOnly:false}]
+  render(App)
+  for (const confirm of [false,true]) {
+    await fireEvent.click(await screen.findByLabelText('Message actions'))
+    await fireEvent.click(screen.getByRole('menuitem',{name:'Edit and revert from here'}))
+    await screen.findByText('src/config.ts')
+    await fireEvent.click(screen.getByRole('button',{name:confirm ? 'Edit and revert from here' : 'Cancel'}))
+    if (!confirm) expect(actions('rewind')).toHaveLength(1)
+  }
+  await screen.findByText('File changed after preview')
+  expect(screen.queryByRole('button',{name:'Edit and revert from here'})).toBeNull()
+  expect(actions('rewind').filter(c=>!c[2]?.preview)).toHaveLength(1)
+  expect(screen.getByTestId('message').textContent).toContain('Original question')
+  expect(field().value).toBe('')
+})
+
+it('keeps a completed conversation usable during checkpoint saving and surfaces a failed save', async () => {
+  state.threads = [{ ...sample, readOnly:false, checkpointPending:true }]
+  render(App)
+  await screen.findByText('Saving checkpoint…')
+  await screen.findByText('Original question')
+  expect(screen.queryByLabelText('Stop run')).toBeNull()
+  await input('Keep this draft')
+  state.threads = [{ ...sample, readOnly:false, checkpointError:'Storage unavailable' }]
+  session({kind:'changed',seq:1,threadId:sample.id})
+  await screen.findByText('Storage unavailable')
+  expect(screen.queryByText('Saving checkpoint…')).toBeNull()
+  expect(field().value).toBe('Keep this draft')
+})
+
+it('keeps both sidebar toggles in the title bar across repeated clicks', async () => {
+  render(App)
+  await screen.findByText('Original question')
+  const left = screen.getByLabelText('Hide sidebar')
+  const right = screen.getByRole('button', { name: 'Changes and files' })
+  for (const expanded of [false, true]) {
+    await fireEvent.click(left)
+    expect(screen.getByLabelText(expanded ? 'Hide sidebar' : 'Show sidebar')).toBe(left)
+    expect(!!screen.queryByRole('navigation')).toBe(expanded)
+  }
+  for (const expanded of [true, false]) {
+    await fireEvent.click(right)
+    expect(screen.getByRole('button', { name: 'Changes and files' })).toBe(right)
+    expect(right.getAttribute('aria-pressed')).toBe(String(expanded))
+    expect(!!screen.queryByLabelText('Close panel')).toBe(expanded)
+    expect(right.closest('[inert]')).toBeNull()
+  }
+})
+
+it('switches from the project tree without losing the draft', async () => {
+  state.threads = [sample, { ...sample, id: 'b', title: 'Second task', preview: 'Saved changes' }]
+  render(App)
+  await screen.findByText('Original question')
+  await input('Finish this later')
+  await fireEvent.click(screen.getByText('Saved changes'))
+  expect(field().value).toBe('')
+  await fireEvent.click(screen.getAllByTestId('thread-row')[0])
+  await waitFor(() => expect(field().value).toBe('Finish this later'))
+  expect(screen.getAllByTestId('thread-row')).toHaveLength(2)
+  expect(screen.getByText('Saved changes')).toBeTruthy()
+  expect(actions('delete')).toHaveLength(0)
+})
+
+it('browses threads and projects separately in search before typing', async () => {
+  render(App)
+  await screen.findByText('Original question')
+  await fireEvent.click(screen.getByLabelText('Search'))
+  const results = await screen.findByTestId('search-results')
+  await fireEvent.click(screen.getByRole('button', { name: 'Threads' }))
+  expect(results.textContent).toContain('Offline task')
+  await fireEvent.click(screen.getByRole('button', { name: 'Projects' }))
+  expect(results.textContent).toContain(project.cwd)
+  expect(results.textContent).not.toContain('Offline task')
+})
+
 it('coalesces rapid navigation and persists the final selection before close', async () => {
   vi.useFakeTimers()
   try {
@@ -171,6 +334,25 @@ it('paints a usable offline workspace and suppresses benchmark reconnection', as
   expect(actions('send')).toHaveLength(0)
 })
 
+it('navigates settings vertically and cancels a picker without closing the dialog', async () => {
+  render(App)
+  await screen.findByText('Original question')
+  await fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
+  const codex = screen.getByRole('tab', { name: 'Codex', selected: true })
+  await fireEvent.keyDown(codex, { key: 'ArrowDown' })
+  expect(document.activeElement).toBe(screen.getByRole('tab', { name: 'Workspace', selected: true }))
+  const theme = screen.getByRole('combobox', { name: 'Appearance' })
+  await fireEvent.click(theme)
+  await fireEvent.keyDown(theme, { key: 'End' })
+  await fireEvent.keyDown(theme, { key: 'Escape' })
+  expect(screen.queryByRole('listbox')).toBeNull()
+  expect(theme.textContent).toContain('Use system')
+  await fireEvent.keyDown(theme, { key: 'd' })
+  await fireEvent.keyDown(theme, { key: 'Enter' })
+  expect(document.documentElement.dataset.theme).toBe('dark')
+  expect(screen.getByRole('dialog', { name: 'Settings' })).toBeTruthy()
+})
+
 it('reconnects a previous account only after ready and never replays history', async () => {
   state.threads = [{ ...sample, nativeId: 'saved' }]
   render(App)
@@ -187,7 +369,7 @@ it('adds a scratch folder to the unbound draft without sending anything', async 
   await fireEvent.click(screen.getByText('Start a scratch task'))
   await fireEvent.input(screen.getByLabelText('Scratch folder name'), { target: { value: 'Example' } })
   await fireEvent.click(screen.getByText('Create folder'))
-  await screen.findByLabelText('Permission scope')
+  await screen.findByLabelText('Model')
   expect(field().value).toBe('Keep my work')
   expect(actions('project')[0][2]).toEqual({ scratch: true, name: 'Example' })
   shell(false)
@@ -302,4 +484,87 @@ it('reserves newline and prevents overlapping keyboard commands', () => {
   expect(bindingError(keys, 'search', 'Ctrl+N')).toContain('new task')
   expect(bindingError(keys, 'send', 'Shift+Enter')).toBeTruthy()
   expect(bindingError(keys, 'send', 'Ctrl+Enter')).toBe('')
+})
+
+it('copies the selected local or Codex thread ID from task management', async () => {
+  state.threads = [{ ...sample, nativeId: 'native-session' }]
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } })
+  render(App)
+  for (const [name, id] of [['Copy thread ID', sample.id], ['Copy Codex thread ID', 'native-session']]) {
+    await fireEvent.click(await screen.findByLabelText('Manage current task'))
+    expect(screen.getByRole('menu')).toBeTruthy()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    await fireEvent.click(screen.getByLabelText(name))
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(id))
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull())
+  }
+})
+
+it('reuses an empty project thread and keeps drafts accessible across navigation', async () => {
+  state.permissionDefaults = {'':'readOnly'}
+  const blank = {...sample, title:'New task', status:'idle' as const, placeholder:true}
+  state.threads = [sample, {...blank,id:'b'}, {...blank,id:'c'}, {...blank,id:'d',draft:'Keep me'}]
+  render(App)
+  await screen.findByText('Original question')
+  expect(screen.getAllByTestId('thread-row')).toHaveLength(2)
+  const start = screen.getByLabelText('Start task in Demo')
+  await fireEvent.click(start)
+  await fireEvent.click(start)
+  expect(actions('create')).toHaveLength(0)
+  await input('My new draft')
+  await waitFor(()=>expect(screen.getAllByTestId('thread-row')).toHaveLength(3))
+  expect(screen.getByLabelText('Manage My new draft')).toBeTruthy()
+  expect(screen.getByLabelText('Manage Keep me')).toBeTruthy()
+  await fireEvent.click(start)
+  expect(field().value).toBe('')
+  await fireEvent.click(screen.getAllByTestId('thread-row')[1])
+  expect(field().value).toBe('My new draft')
+  expect(actions('delete')).toHaveLength(0)
+})
+
+it('opens project actions at the row and renames only on request', async () => {
+  render(App)
+  const trigger = await screen.findByLabelText('Manage project Demo')
+  await fireEvent.click(trigger)
+  expect(screen.queryByLabelText('Name')).toBeNull()
+  await fireEvent.click(screen.getByRole('menuitem',{name:'Rename…'}))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  const name = screen.getByLabelText('Name')
+  expect(document.activeElement).toBe(name)
+  await fireEvent.keyDown(name,{key:'Escape'})
+  expect(screen.queryByLabelText('Name')).toBeNull()
+  expect(actions('updateProject')).toHaveLength(0)
+})
+
+it('keeps pending requests visible through filters, hidden projects and a closed sidebar',async()=>{
+  state.threads.push({...sample,id:'b',title:'Waiting task',status:'waiting'})
+  state.requests=[{threadId:'b',requestId:'r',method:'item/commandExecution/requestApproval',
+    params:{command:'git status'},decisions:['decline']}]
+  render(App)
+  const pending = await screen.findByLabelText('Review pending requests (1)')
+  await fireEvent.click(screen.getByLabelText('Filter tasks'))
+  await fireEvent.click(screen.getByRole('option',{name:'Pinned tasks'}))
+  expect(screen.queryByText('Waiting task')).toBeNull()
+  await fireEvent.click(screen.getByLabelText('Hide sidebar'))
+  await fireEvent.click(pending)
+  await screen.findByText('git status')
+  state.requests=[]
+  session({kind:'changed',seq:6})
+  await waitFor(()=>expect(screen.queryByLabelText('Review pending requests (1)')).toBeNull())
+})
+
+it('hides and restores a project without deleting tasks or losing access to pending work', async()=>{
+  state.threads=[{...sample,status:'waiting'}]
+  state.requests=[{threadId:sample.id,requestId:'r',method:'item/commandExecution/requestApproval',
+    params:{command:'git status'},decisions:['decline']}]
+  render(App)
+  await fireEvent.click(await screen.findByLabelText('Manage project Demo'))
+  await fireEvent.click(screen.getByRole('menuitem',{name:'Hide project'}))
+  expect(screen.queryByTestId('thread-row')).toBeNull()
+  expect(screen.getByLabelText('Review pending requests (1)')).toBeTruthy()
+  await fireEvent.click(screen.getByText('Hidden projects (1)'))
+  await fireEvent.click(screen.getByRole('button',{name:/Demo\s*Show/}))
+  expect(screen.getByTestId('thread-row')).toBeTruthy()
+  expect(actions('delete')).toHaveLength(0)
 })

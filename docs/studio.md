@@ -1,0 +1,204 @@
+# Blender Studio in Zero
+
+Open **Studio** in the title bar or search for it with Ctrl+K. The viewport sits
+beside the task's normal conversation. The sample is local. One task owns the Blender connection and can
+invite up to eight other tasks in the same project. Select a project or start a
+scratch task before connecting.
+
+## Work with a scene
+
+- **Open model** starts a two-thread background Blender process with a trusted
+  .blend file, self-contained GLB or VRM. The glTF importer handles VRM geometry.
+  VRM-specific expressions, spring bones and custom shaders may not transfer.
+  Keep the editable VRoid original.
+- **Edit sample in Blender** transfers Kiko as six named meshes to a new
+  headless session. The idle animation is a preview feature.
+- **Blender** also offers a new headless scene, a new desktop window or a link
+  to an already open Blender window. For an existing window, run the one-time
+  command from Zero in Blender's Python console. It loads the bundled script
+  into that session. Disconnect to remove the link.
+- Choose a mesh in the tree or click it in the viewport. A linked selection
+  updates Blender in Object Mode. Changes to the active Blender object
+  also update Studio. The eye controls affect only the preview.
+- Studio follows transforms on simple, unparented static meshes. Use
+  **Refresh** after external geometry, parenting, visibility, rig, material or
+  action changes, or after opening another project in Blender. Drag to orbit, Shift-drag to
+  pan and scroll to zoom. **Frame selection** fits a single mesh.
+- Use a swatch or the color picker and **Apply in Blender**. Check the shared
+  material count first. Linked shader inputs and complex materials may be
+  read only. **Compare** shows the last two synced previews in one viewport
+  when their combined estimated asset size fits the 96 MiB comparison budget.
+  Comparison is visual and does not create a restorable checkpoint.
+- **Save copy** writes a new .blend from headless Blender. Choose an unused
+  destination. Check external resource paths after moving a project. Save
+  interactive projects in Blender. Closing Studio keeps the link active.
+  Disconnecting or quitting Zero ends a headless session and discards
+  unsaved edits. Keep Zero in the tray to retain the session.
+
+## Save a version or open a branch
+
+Open **Scene checkpoints** in the owner's toolbar. Name the current scene and
+choose **Save checkpoint**. Studio saves a complete Blender copy on this
+device under the task's app data directory. Relative paths are remapped.
+External textures and libraries still need their source files. Use **Save copy**
+or Blender's Save As for a project file you manage outside Zero.
+
+**Branch** opens the selected checkpoint in a new headless session. You can
+do this from a disconnected task, including after restarting Zero. For an
+existing headless session Studio saves a recovery copy of the outgoing scene
+before switching. Disconnect an interactive Blender window first. The new
+session starts in review mode with no guests. Its base version is marked in
+the list. Saving another version records the branch it came from. Branches
+are full scene copies. Studio does not automatically merge them.
+
+Enabling **Live edits** first saves an automatic recovery copy. In a headless
+session the first subsequent direct agent edit schedules another copy after
+about a minute. Changes during that interval share a save. Recovery requires
+a working link and space on disk. Save explicitly before closing, especially
+for manual changes. Studio rotates automatic copies beyond the four most recent,
+preserving active and requested bases. Named checkpoints remain until deleted.
+Manage them in the owning task before deleting that task.
+
+## Play an animation
+
+Open an animated Blender project. Press **Play** below the viewport to loop
+the current scene at its Blender frame rate. Drag the timeline to pause and
+scrub, use **First frame** to rewind, or choose a speed from 0.25× to 2×.
+With the viewport focused, Space toggles playback and the left and right
+arrow keys step one frame.
+
+Playback runs locally. **Go** sends the displayed frame to Blender. **Refresh**
+reloads the timeline at Blender's current frame. In Compare, the previous
+preview stays frozen while the current one plays.
+
+Studio samples the active scene, including the rig and animated props, during
+sync. For static scenes, unsupported exports or ranges longer than 3,600
+frames, use **Frame** and **Go**. Shorten the range in Blender for playback.
+Headless sessions open pose-mode projects in Object Mode. For a linked
+desktop window, switch to Object Mode in Blender before refreshing.
+
+### Direct manipulation and curves
+
+Select an eligible static mesh and choose **Move**, **Rotate** or **Scale**.
+Drag a handle to preview a local transform. Release to send one edit, or press
+Escape to cancel. A newer edit to the same object invalidates a stale drag.
+Use the numeric inspector for parented, constrained or animated objects.
+
+Open **Frame range and curves** on the timeline. Drag across the graph to
+select an inclusive range and choose **Range** to put the scope in your draft.
+Pick a transform channel, bone and axis to inspect its curve. Drag a key
+horizontally to change its frame or vertically to change the selected value.
+Confirm the adjustment or discard it. Retiming refuses an occupied destination.
+Use the interpolation picker for Bézier, linear or constant interpolation.
+The display shows up to 256 key times per channel. Agents can use `keys`
+to edit up to 32 distinct frames on one channel as one undoable change.
+
+## Collaborate with agents
+
+1. Connect Blender and open **Review** in the viewport toolbar. New links
+   default to **Review first**. This keeps changes pending until you select
+   **Apply**. Use **Protect** to exclude the selected object from direct agent
+   edits. Protection applies to the target object. A parent transform can still
+   affect where its children appear.
+2. For parallel work, create a task for each specialist in the same project.
+   Choose **Share scene with task** in the owner's collaboration panel. Give
+   each task its own brief, such as posing the character and adjusting props.
+   Or choose **New specialist**, select a role and write a brief. **Create
+   and share** prepares a task with a draft. Open the task to review and send it.
+   The selected free, unprotected object is assigned to the new task. You can
+   change roles and assignments in the owner's panel. A role describes the
+   work. Object assignment restricts direct agent writes to the assigned task.
+   Unassigned objects are shared. Protection takes priority. Agents can use
+   `inspect` with `mine: true` to list their own targets.
+   A guest task can watch, navigate and annotate the shared view. Use **Back
+   to owner** to manage permissions, history and proposals. Sharing gives
+   the invited task's agent access to the scene, including visual inspection.
+3. Start a new turn in each linked task. The agent uses `zero_blender` through
+   Zero's native tools or local MCP bridge. Plan and read-only tasks can inspect.
+   Use a writable Build task for changes. **Live edits** allows all linked
+   writable agents to apply supported edits to unprotected objects. Closing
+   the panel leaves this permission active.
+4. Use **Pause live agent edits** to return to review. Pausing, protecting or
+   changing membership invalidates queued writes. An operation that has
+   already begun can finish. Choose **Steer current turn** in the relevant
+   task's composer to redirect work. Use the task's stop control to cancel it.
+5. Open **Session history** to undo a specific Studio edit. Undo checks the
+   affected property or animation channel, preserving unrelated changes. If
+   the property has changed, inspect the conflict in Blender. The last 64
+   structured edits are held in memory. Switching scenes or view layers,
+   reloading a file or disconnecting resets history and sharing. Save your work
+   before disconnecting. Manual Blender edits and legacy selection, frame
+   and material commands are outside this history.
+
+### Direct the work
+
+**Add selection to draft** includes the active mesh details. The camera adds a
+PNG. **Annotate viewport** freezes the image and lets you pin, draw or point
+with arrows. Add instructions and choose **Add to draft**. Marks refer to this
+capture and frame. They do not track a surface through subsequent animation.
+Review the draft before sending.
+
+Try asking for three labeled color variants on a single-material mesh. Select
+a variant to compare the current view on the left with the candidate on the
+right. The preview changes no source data. Applying one retires its siblings.
+Agents can propose two to four alternatives per set. Split previews support
+simple material colors, metallic and roughness settings and unskinned
+top-level transforms in static previews.
+Other changes are described numerically for review.
+
+### Edit and verify
+
+- Select a mesh or armature in the tree, expand **Transform & keys**, choose
+  the object or a bone, and edit local XYZ values. Rotations are degrees.
+  Apply a pose or insert, replace or remove a key. Use the arrows to visit
+  neighboring keys. Check the Blender frame before keying. Scene playback
+  and scrubbing in the Zero preview are local until you choose **Go**.
+- Agents can inspect objects, pose bones and key times, edit transforms,
+  set single-user material colors, roughness and metallic values, and add
+  adjustable bevel, solidify, subdivision, array, smooth, decimate or
+  wireframe modifiers, or an X-axis mirror. Key edits support simple
+  single-user actions. Use Blender for locked, driven or NLA channels,
+  shared materials and advanced modifier settings. Keep Blender in Object
+  Mode with playback paused while writing.
+- Ask the agent to inspect the result and correct it. The `view` operation
+  returns an orthographic 384 × 384 PNG of evaluated mesh geometry from
+  the front, side, top or an isometric angle. It approximates base colors
+  without scene lighting or textures. Requests over 400,000 vertices or
+  600,000 triangles require a smaller target. Agents can also verify
+  numeric values and keys with `details`.
+- Choose **Inspect motion and rendering** in the inspector. **Render camera**
+  uses the active scene camera in headless Blender. Its four-sample CPU
+  Cycles preview uses up to 512 pixels on the longer edge and simplified
+  geometry. Compositing, sequencing and motion blur are disabled. Agents
+  can request this view with `angle: "camera"`.
+- Choose **Analyze** to measure motion and optionally compare with another
+  mesh. In headless Blender, sample a range of up to 24 distinct frames.
+  Desktop sessions inspect the current frame. A bone name measures its tip.
+  Use **Add results to draft** to share the samples. Agents can access the
+  same data through `diagnose`. Check possible intersections visually.
+  Sampled segment hits and endpoint distances can miss clipping.
+- Agents work concurrently. Blender commits one command at a time and
+  checks the target's version before writing. A stale target requires
+  inspection again. Simple transforms use incremental viewport updates.
+  Changes to geometry or animation can require a new GLB export. If the
+  preview fails after an edit, refresh and inspect before retrying.
+- The tool cannot execute arbitrary Python, launch Blender, save the
+  project or change sharing permissions.
+
+## Runtime
+
+Blender Studio uses the native desktop app. No prototype server, Node
+installation, CDN or separate add-on is required at runtime. On Windows,
+Zero searches the standard Blender Foundation installation directory.
+To choose a specific build, set `ZERO_BLENDER_EXE` to the absolute
+blender.exe path before launching Zero. Tested headlessly with Blender 5.3.1.
+
+The renderer and model loader load only on demand. Preview transfers use
+binary IPC. The initial GLB/VRM import limit is 128 MiB and the sync preview
+limit is 256 MiB. Blender exchanges bounded actions and snapshots through
+a temporary local folder. Only open trusted projects. Zero disables Blender
+auto-execution when starting a new process. Existing sessions keep their
+own settings.
+
+For headless verification run `cargo test -p zero studio::tests::roundtrip -- --ignored`
+and `bun run test src/studio/Studio.test.ts`.

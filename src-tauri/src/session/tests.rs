@@ -85,6 +85,111 @@ fn queue_and_recovery() {
 }
 
 #[test]
+fn checkpoint_completion_retains_queue_and_protects_the_next_run() {
+    for mode in ["success", "error", "restart"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, t) = local(dir.path());
+        let p = json!({"threadId":t,"operationId":"op","text":"first"});
+        journal::reserve(&mut s, &p, "r", false).unwrap();
+        journal::save_state(&mut s, &t, "r", Some("turn"), "completed", None, true).unwrap();
+        let thread = s.thread(&t).unwrap();
+        assert_eq!(thread["status"], "completed");
+        assert_eq!(thread["checkpointPending"], true);
+        assert!(s.action("delete", &p).is_err());
+        assert!(s
+            .action("update", &json!({"threadId":t,"archived":true}))
+            .is_err());
+        let next = json!({"threadId":t,"operationId":"followup","text":"second"});
+        journal::enqueue(&mut s, &next, false).unwrap();
+        let message = journal::list(&s.db, Some(&t)).unwrap()[0].clone();
+        assert!(journal::reserve(&mut s, &message, "premature", true).is_err());
+        assert!(journal::settle_checkpoint(&mut s, &t, "other", None).is_err());
+        if mode == "restart" {
+            drop(s);
+            s = Store::open(dir.path()).unwrap();
+            journal::init(&s.db).unwrap();
+        } else {
+            journal::settle_checkpoint(&mut s, &t, "r", (mode == "error").then_some("disk full"))
+                .unwrap();
+        }
+        let thread = s.thread(&t).unwrap();
+        assert_eq!(thread["status"], "completed");
+        assert!(thread["checkpointPending"].is_null());
+        assert_eq!(thread["checkpointError"].is_string(), mode != "success");
+        let queue = journal::list(&s.db, Some(&t)).unwrap();
+        assert_eq!(queue[0]["paused"], mode != "success");
+        assert_eq!(queue[0]["text"], "second");
+        if mode == "success" {
+            journal::reserve(&mut s, &message, "next", true).unwrap();
+            assert!(journal::settle_checkpoint(&mut s, &t, "r", Some("late")).is_err());
+            assert_eq!(s.thread(&t).unwrap()["runId"], "next");
+        }
+    }
+}
+
+#[test]
+fn terminal_and_recovered_runs_retire_stale_tool_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, thread) = local(dir.path());
+    let p = json!({"threadId":thread,"text":"check","operationId":"check"});
+    journal::reserve(&mut store, &p, "run", false).unwrap();
+    let item = json!({"threadId":thread,"id":"run:tool","runId":"run","role":"tool","text":"partial output","status":"inProgress","pending":true});
+    store.message(&item).unwrap();
+    journal::state(&mut store, &thread, "run", Some("turn"), "stopped", None).unwrap();
+    let history = store.action("history", &p).unwrap();
+    assert_eq!(history["messages"][1]["status"], "interrupted");
+    assert_eq!(history["messages"][1]["pending"], false);
+    store.message(&item).unwrap();
+    journal::init(&store.db).unwrap();
+    let history = store.action("history", &p).unwrap();
+    assert_eq!(history["messages"][1]["status"], "interrupted");
+    assert_eq!(history["messages"][1]["text"], "partial output");
+}
+#[test]
+fn videos_are_validated_copied_and_sent_by_private_path() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _) = local(dir.path());
+    let mp4 = b"\0\0\0\x18ftypisom";
+    let file = dir.path().join("Screen Recording.MP4");
+    let attach = json!({"path":file});
+    std::fs::write(&file, b"not a video!").unwrap();
+    assert!(attachments::add(&mut s, dir.path(), &attach).is_err());
+    std::fs::write(&file, mp4).unwrap();
+    let resize = |len| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(len)
+            .unwrap()
+    };
+    resize(256 * 1024 * 1024 + 1);
+    assert!(attachments::add(&mut s, dir.path(), &attach).is_err());
+    resize(9 * 1024 * 1024);
+    let saved = attachments::add(&mut s, dir.path(), &attach).unwrap();
+    let path = saved["path"].as_str().unwrap();
+    assert_ne!(path, file.to_str().unwrap());
+    assert_eq!(attachments::preview(&s, &saved).unwrap()["video"], path);
+    let send = json!({"text":"Watch this", "attachments":[path]});
+    let input = attachments::input(&s, &send).unwrap();
+    assert_eq!(
+        input[1],
+        json!({"type":"text","text":format!("Attached video (local file): {path}")})
+    );
+    std::fs::write(&file, mp4).unwrap();
+    assert!(attachments::input(&s, &send).is_err());
+    std::fs::write(path, mp4).unwrap();
+    assert!(attachments::preview(&s, &saved).is_err());
+    assert!(attachments::input(&s, &send).is_err());
+    let mut paste = json!({"videoName":"clip.webm","data":format!("data:video/webm;base64,{}", STANDARD.encode(b"\x1a\x45\xdf\xa3webmdata"))});
+    let clip = attachments::add(&mut s, dir.path(), &paste).unwrap();
+    assert!(attachments::input(&s, &json!({"attachments":[clip["path"]]})).is_ok());
+    paste["videoName"] = json!("../escaped.webm");
+    assert!(attachments::add(&mut s, dir.path(), &paste).is_err());
+}
+
+#[test]
 fn immutable_attachment_validation() {
     let dir = tempfile::tempdir().unwrap();
     let (mut s, t) = local(dir.path());
@@ -127,6 +232,8 @@ $turn=0
         'account/read' {$result=@{account=@{type='apiKey'}}}
         'model/list' {$result=@{data=@()}}
         'account/rateLimits/read' {$result=@{}}
+        'configRequirements/read' {$result=@{requirements=$null}}
+        'collaborationMode/list' {$result=@{data=@()}}
         'thread/start' {$result=@{thread=@{id='n'};cwd=$r.params.cwd;approvalPolicy='on-request';approvalsReviewer='user';sandbox=@{type='readOnly'}}}
         'thread/resume' {if($r.params.threadId -ne 'n'){exit 4};$result=@{thread=@{id='n'};cwd=$r.params.cwd;approvalPolicy='on-request';approvalsReviewer='user';sandbox=@{type='readOnly'}}}
         'thread/goal/set' {
@@ -163,9 +270,13 @@ $turn=0
             }
             Write-Frame @{id=$r.id;result=@{turn=@{id='x'}}}
             Write-Frame @{method='turn/started';params=@{threadId='n';turn=@{id='x'}}}
-            foreach($id in 11,12){
-                Write-Frame @{id=$id;method='item/commandExecution/requestApproval';params=@{threadId='n';turnId='x';itemId="$id";command='echo ok'}}
-            }
+            Write-Frame @{id=10;method='item/commandExecution/requestApproval';params=@{threadId='other';turnId='x';command='echo ignored'}}
+            $other=[Console]::ReadLine()|ConvertFrom-Json
+            if ($other.id -ne 10 -or !$other.error){exit 14}
+            Write-Frame @{id=11;method='item/commandExecution/requestApproval';params=@{threadId='n';turnId='x';itemId='11';command='echo ok'}}
+            Write-Frame @{method='thread/started';params=@{thread=@{id='child';parentThreadId='n';agentNickname='Scout'}}}
+            Write-Frame @{method='turn/started';params=@{threadId='child';turn=@{id='child-turn'}}}
+            Write-Frame @{id=12;method='item/commandExecution/requestApproval';params=@{threadId='child';turnId='child-turn';itemId='12';command='echo child'}}
             foreach($id in 11,12){
                 $answer=[Console]::ReadLine()|ConvertFrom-Json
                 if($answer.result.decision -ne 'decline'){exit 5}
@@ -195,11 +306,14 @@ async fn supervised_run_approval_and_uncertain_dispatch() {
         writer,
         open_error: OnceLock::new(),
         client: Client::with_fixture(tx, FIXTURE),
+        suggestions: Default::default(),
+        bindings: Default::default(),
         identity: Mutex::new(json!({})),
         connection: Mutex::new(()),
         generation: AtomicU64::new(0),
         live: Mutex::new(HashMap::new()),
         count: AtomicUsize::new(0),
+        reserved: AtomicUsize::new(0),
         seq: AtomicU64::new(0),
         advance,
     }));
@@ -227,6 +341,14 @@ async fn supervised_run_approval_and_uncertain_dispatch() {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
+        let child = requests
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["agent"]["id"] == "child")
+            .unwrap();
+        assert_eq!(child["agent"]["name"], "Scout");
+        assert_eq!(child["threadId"], t);
         for r in requests.as_array().unwrap() {
             let mut p = json!({"threadId":t,"requestId":r["requestId"],"decision":"accept"});
             assert!(e.answer(p.clone()).await.is_err());
@@ -311,4 +433,55 @@ async fn supervised_run_approval_and_uncertain_dispatch() {
     writer.abort();
     pump.abort();
     let _ = writer.await;
+}
+
+#[test]
+fn archive_pauses_followups_and_requires_explicit_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, t) = local(dir.path());
+    let archive = json!({"threadId":t,"archived":true});
+    journal::reserve(&mut s, &json!({"threadId":t,"text":"run"}), "r", false).unwrap();
+    assert!(s.action("update", &archive).is_err());
+    journal::enqueue(&mut s, &json!({"threadId":t,"text":"pending"}), false).unwrap();
+    journal::state(&mut s, &t, "r", Some("turn1"), "completed", None).unwrap();
+    s.action("update", &archive).unwrap();
+    let resume = json!({"threadId":t,"op":"resume"});
+    assert!(journal::edit(&mut s, &resume).is_err());
+    s.action("update", &json!({"threadId":t,"archived":false}))
+        .unwrap();
+    assert_eq!(journal::list(&s.db, Some(&t)).unwrap()[0]["paused"], true);
+    journal::edit(&mut s, &resume).unwrap();
+    assert_eq!(journal::list(&s.db, Some(&t)).unwrap()[0]["paused"], false);
+}
+
+#[test]
+fn steering_consumes_the_saved_queue_item_exactly_once_and_keeps_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, t) = local(dir.path());
+    let cwd = s.thread(&t).unwrap()["cwd"].clone();
+    journal::enqueue(
+        &mut s,
+        &json!({"threadId":t,"text":"first","cwd":cwd,"attachments":[],"readOnly":true}),
+        true,
+    )
+    .unwrap();
+    let id = journal::list(&s.db, None).unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let replace = json!({"threadId":t,"id":id,"op":"replace","originalText":"first","originalAttachments":[],
+        "attachments":[],"text":"revised","model":"m","effort":"high"});
+    journal::edit(&mut s, &replace).unwrap();
+    assert!(journal::edit(&mut s, &replace).is_err());
+    let (input, body) = journal::take_for_steer(&mut s, &t, &id, "token", "r").unwrap();
+    assert_eq!(input[0]["text"], "revised");
+    assert_eq!(body["effort"], "high");
+    assert!(journal::take_for_steer(&mut s, &t, &id, "duplicate", "r").is_err());
+    assert!(journal::list(&s.db, None)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let msg = s.action("history", &json!({"threadId":t})).unwrap();
+    assert_eq!(msg["messages"][0]["status"], "unconfirmed");
 }

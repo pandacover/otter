@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Picker from './Picker.svelte'
   import { onMount, untrack } from 'svelte'
   import { ArrowUpRight, ChevronRight, Play, Plus, RefreshCw, X } from 'lucide-svelte'
   import { call, on } from './bridge'
@@ -233,10 +234,10 @@
           {#if creating}
             <form onsubmit={e => { e.preventDefault(); addAction() }}>
               <label>Name<input class="z-field" required bind:value={name} placeholder="Check types" /></label>
-              <label>Windows program<input class="z-field mono" required bind:value={exe} placeholder="bun.exe" /></label>
-              <label>Arguments, one per line<textarea class="z-field mono" rows="3" bind:value={args} placeholder={'run\ncheck'}></textarea></label>
-              <label>Working folder<input class="z-field mono" bind:value={folder} placeholder="Project root" /></label>
-              <label>Files to verify, one per line<textarea class="z-field mono" rows="2" bind:value={inputs} placeholder="scripts/check.ts"></textarea></label>
+              <label>Windows program<input class="z-field" required bind:value={exe} placeholder="bun.exe" /></label>
+              <label>Arguments, one per line<textarea class="z-field" rows="3" bind:value={args} placeholder={'run\ncheck'}></textarea></label>
+              <label>Working folder<input class="z-field" bind:value={folder} placeholder="Project root" /></label>
+              <label>Files to verify, one per line<textarea class="z-field" rows="2" bind:value={inputs} placeholder="scripts/check.ts"></textarea></label>
               <p>Use paths relative to the working folder. Saving creates a preview for review.</p>
               <button disabled={pending} class="z-primary">Save and review</button>
             </form>
@@ -311,21 +312,17 @@
                   <button class="z-icon" type="button" aria-label={'Remove step ' + (i + 1)} onclick={() => steps.splice(i, 1)}><X size={14}/></button>
                 </div>
               {/each}
-              <select class="z-field" aria-label="Add action to workflow" disabled={steps.length >= 8}
-                onchange={e => { const a = trusted.find(a => a.key === e.currentTarget.value); if (a) steps.push(stepFor(a)); e.currentTarget.value = '' }}>
-                <option value="">Add step…</option>
-                {#each trusted as a}<option value={a.key}>{a.key}</option>{/each}
-              </select>
+              <Picker label="Add action to workflow" placeholder="Add step…" disabled={steps.length >= 8}
+                options={trusted.map(a => ({value:a.key,label:a.key}))}
+                onchange={key => { const a = trusted.find(a => a.key === key); if (a) steps.push(stepFor(a)) }}/>
               <label class="check"><input type="checkbox" bind:checked={stopOnError}/> Stop on first error</label>
-              <label>Schedule
-                <select class="z-field" bind:value={minutes} onchange={() => allowSchedule = false}>
-                  <option value={0}>Run manually</option>
-                  <option value={15}>Every 15 minutes</option>
-                  <option value={60}>Hourly</option>
-                  <option value={1440}>Daily</option>
-                  <option value={10080}>Weekly</option>
-                </select>
-              </label>
+              <div class="schedule">Schedule
+                <Picker label="Schedule" value={minutes} onchange={v=>{minutes=v;allowSchedule=false}}
+                  options={[
+                    {value:0,label:'Run manually'}, {value:15,label:'Every 15 minutes'},
+                    {value:60,label:'Hourly'}, {value:1440,label:'Daily'}, {value:10080,label:'Weekly'},
+                  ]}/>
+              </div>
               {#if minutes}
                 <label>First run in UTC<input class="z-field" required type="datetime-local" bind:value={first}/></label>
                 <p>Keep Windows awake and Zero open or in the tray. Missed and overlapping runs are skipped.</p>
@@ -446,13 +443,13 @@
   .command span { display:block; color:var(--muted); font-size:12px; margin-bottom:4px }
   .command code { display:block; margin-bottom:10px; white-space:pre-wrap; unicode-bidi:plaintext }
   .command span:last-child { margin:0 }
-  .mono,pre,code,time { font:12px/1.55 var(--mono) }
+  input.z-field,textarea.z-field,pre,code,time { font:12px/1.55 var(--display) }
   pre { white-space:pre-wrap; max-height:42vh; overflow:auto; user-select:text }
   time,.sequence code { color:var(--muted); align-self:flex-start; font-variant-numeric:tabular-nums }
   time { min-width:44px }
   form { margin:14px 0 20px; display:flex; flex-direction:column; gap:12px; min-width:0 }
   form h4,form p,form label,.sequence .check { margin:0 }
-  label { display:grid; gap:5px; margin:12px 0; font-size:12px; font-weight:500 }
+  label,.schedule { display:grid; gap:5px; margin:12px 0; font-size:12px; font-weight:500 }
   .z-field { width:100%; font-weight:400 }
   .check { display:flex; align-items:flex-start; gap:7px; line-height:1.5 }
   .check input { margin:2px 0; accent-color:var(--accent) }

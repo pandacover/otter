@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import type { Message, PendingRequest } from '../session'
-import { merge, toolStatus } from './history'
+import type { Message, PendingRequest, Thread } from '../session'
+import { groupMessages, groupSteps, merge, toolStatus, toolSummary } from './history'
 import { describe as describeRequest, response } from './request'
 
 const message = (seq: number, text = ''): Message => ({ id: String(seq), seq, threadId: 'a', role: 'assistant', text })
@@ -8,6 +8,44 @@ const request = (method: string, params: unknown, decisions = ['decline', 'accep
   ({ threadId: 'a', requestId: 'process:11', method, params, decisions })
 
 describe('visible history', () => {
+  it('preserves gaps and counts legacy file labels without reading deferred output', () => {
+    const command: Message = {...message(1), role:'tool', toolLabel:'PowerShell', deferred:true}
+    const edit = {...command,seq:2,itemType:'fileChange',toolLabel:'Edit a.ts +1 more'}
+    const calls = [command,edit,{...edit,seq:4,toolLabel:'Change 3 files'},{...command,seq:5,toolLabel:'Search workspace files'}]
+    const steps = groupSteps(calls)
+    expect(steps.map(s=>toolSummary(s.calls!))).toEqual([
+      'Ran 1 command and changed 2 files', 'Changed 3 files and made 1 tool call'
+    ])
+    expect(toolSummary([command,{...edit,status:'failed'}])).toBe('Ran 1 command and made 1 tool call')
+  })
+  it('keeps prior questions in the window through long folded tool sequences', () => {
+    const tools = Array.from({length:400},(_,i):Message=>({
+      ...message(i+2), role:'tool', runStatus:'completed', runId:'done'
+    }))
+    const items = merge('a',[],[{...message(1),role:'user',runId:'done',runStatus:'completed'}, ...tools], 'last')
+    expect(items[0].seq).toBe(1)
+    const rows = groupMessages(items,{status:'running',runId:'other'} as Thread,true)
+    expect(rows).toHaveLength(2)
+    expect(rows[1].work?.length).toBe(400)
+  })
+  it('keeps actions stable through a steer and folds routine notices only when the complete turn is known', () => {
+    const thread = {runId:'r',status:'completed'} as Thread
+    const messages: Message[] = ([
+      {...message(1,'Ask'),role:'user'},
+      {...message(2,'Ignored files and detected secrets are excluded. Some paths skipped.'),role:'system'},
+      message(3,'Progress'),
+      {...message(4,'Steer'),role:'user'},
+      {...message(5,'No approval was granted.'),role:'system'},
+      {...message(6,'Inspect'),role:'plan'},
+      message(7,'Answer')
+    ] as Message[]).map(m=>({...m,runId:'r'}))
+    const partial = groupMessages(messages.slice(0,3),thread,true)
+    expect(partial.some(row=>row.work || row.final)).toBe(false)
+    const rows = groupMessages(messages,thread)
+    expect(rows.map(row=>row.first.seq)).toEqual([1,2,4,5,7])
+    expect(rows[1].work?.map(m=>m.seq)).toEqual([2,3,6])
+    expect(rows.filter(row=>row.final).map(row=>row.first.seq)).toEqual([7])
+  })
   it('reconciles whole items chronologically and excludes unrelated threads', () => {
     const batch = [message(3), { ...message(1), threadId: 'b' }, message(2, 'partial'), message(2, 'final')]
     expect(merge('a', [message(1, 'original'), message(2)], batch, 'last')).toEqual([
@@ -41,6 +79,19 @@ describe('visible history', () => {
 })
 
 describe('request scope', () => {
+  it('shows the exact workspace operation before answering an MCP approval', () => {
+    const approval = (tool_name: string, tool_params: unknown) => request('mcpServer/elicitation/request', {
+      serverName: 'zero_workspace', mode: 'form', questions: [],
+      _meta: { codex_approval_kind: 'mcp_tool_call', tool_name, tool_params }
+    }, ['submit', 'decline'])
+    const edit = { path: 'settings.txt', edits: [{ old: '30', new: '45' }] }
+    expect(JSON.parse(describeRequest(approval('zero_edit', edit)).changes)).toEqual(edit)
+    const shell = approval('zero_shell', { command: 'git status' })
+    expect(describeRequest(shell).command).toBe('git status')
+    expect(response(shell, 'submit', [])?.answers).toEqual({})
+    expect(response(approval('zero_edit', {}), 'submit', [])).toBeUndefined()
+    expect(response(approval('zero_shell', {}), 'submit', [])).toBeUndefined()
+  })
   it('rechecks offered decisions at dispatch time and returns only the opaque request binding', () => {
     const req = request('item/commandExecution/requestApproval', { command: 'cargo check', reason: 'build' })
     expect(response(req, 'accept', [])).toEqual({ threadId: 'a', requestId: 'process:11', decision: 'accept' })

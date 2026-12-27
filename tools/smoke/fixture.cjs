@@ -18,6 +18,7 @@ const model = {
 }
 const threadId = 'smoke-native-thread'
 let turnId, cwd, itemId, requestId, readOnly
+const turns = []
 const item = (method, props) => event(method, { threadId, turnId, ...props })
 const turn = status => ({ threadId, turn: { id: turnId, items: [], status, error: null } })
 const agent = text => ({ id: itemId, type: 'agentMessage', text })
@@ -42,7 +43,15 @@ createInterface({ input: process.stdin }).on('line', line => {
     case 'initialized': return
     case 'account/read': return reply(id, { account: { type: 'chatgpt', email: 'fixture@example.invalid', planType: 'plus' }, requiresOpenaiAuth: true })
     case 'model/list': return reply(id, { data: [model], nextCursor: null })
+    case 'configRequirements/read': return reply(id, { requirements: null })
+    case 'collaborationMode/list': return reply(id, { data: [{mode:'plan'}, {mode:'default'}] })
     case 'account/rateLimits/read': return reply(id, { rateLimits: { primary: null, secondary: null } })
+    case 'thread/turns/list':
+      return reply(id,{data:turns.map(id=>({id, status:'completed', items:[]})),nextCursor:null})
+    case 'thread/fork':
+      assert.equal(params.lastTurnId, turns[1])
+      return reply(id, {thread:{id:randomUUID(),cwd,turns:[]}, model:model.model,cwd,
+        sandbox:{type:'workspaceWrite'},approvalPolicy:'on-request',approvalsReviewer:'user'})
     case 'thread/start':
     case 'thread/resume':
       if (method === 'thread/resume') assert.equal(params.threadId, threadId)
@@ -50,16 +59,34 @@ createInterface({ input: process.stdin }).on('line', line => {
       readOnly = params.sandbox === 'read-only'
       return reply(id, {
         thread: { id: threadId, cwd, turns: [] }, model: model.model, cwd,
-        sandbox: { type: params.sandbox === 'read-only' ? 'readOnly' : 'workspaceWrite' },
-        approvalPolicy: 'on-request', approvalsReviewer: 'user'
+        sandbox: { type: ({'read-only':'readOnly','workspace-write':'workspaceWrite','danger-full-access':'dangerFullAccess'})[params.sandbox] ?? 'workspaceWrite' },
+        approvalPolicy: params.approvalPolicy || 'on-request', approvalsReviewer: params.approvalsReviewer || 'user'
       })
     case 'turn/start': {
       assert.equal(params.threadId, threadId)
       const text = params.input.map(x => x.text).join(' ')
       turnId = randomUUID()
+      turns.unshift(turnId)
+      if (params.input[0].text==='Review fixtures') {
+        assert.equal(params.collaborationMode?.mode,'plan')
+        assert.equal(params.input[1]?.type,'text')
+        assert.match(params.input[1].text,/^Attached video \(local file\): .*\\attachments\\[^\\]+\\clip\.webm$/)
+      }
+      if (text==='Hold until stopped') assert.equal(params.collaborationMode?.mode,'default')
       itemId = randomUUID()
       reply(id, turn('inProgress'))
       event('turn/started', turn('inProgress'))
+      if (params.input[0].text === 'Review fixtures') {
+        event('thread/started', { thread: { id:'smoke-child', parentThreadId:threadId, agentNickname:'Scout' } })
+        item('item/completed', { item: { id:randomUUID(), type:'agentMessage', text:'Inspecting the local fixtures.' } })
+        for (const command of ['git status', 'git diff']) {
+          // Synthetic records only. The fixture never invokes these commands.
+          item('item/completed', { item: {
+            id:randomUUID(), type:'commandExecution', command, status:'completed',
+            exitCode:0, aggregatedOutput:'fixture output'
+          } })
+        }
+      }
       item('item/started', { item: agent('') })
       if (text.includes('Hold until stopped')) {
         return item('item/agentMessage/delta', { itemId, delta: 'Ready for interruption.' })

@@ -1,21 +1,40 @@
 <script lang="ts">
-  import { tick, untrack } from 'svelte'
+  import Picker from './Picker.svelte'
+  import Flyout from './Flyout.svelte'
+  import ModelPicker from './composer/ModelPicker.svelte'
+  import { convertFileSrc, isTauri } from '@tauri-apps/api/core'
+  import Video from 'lucide-svelte/icons/video'
+  import { isVideo } from './session'
+  import { permissionMode } from './permissions'
+  import type { Identity, Message, Permission } from './session'
+  import { onMount, tick, untrack } from 'svelte'
   import {
-    ArrowUp, Bookmark, ChevronDown, FileText, Folder, Image, ListOrdered,
-    LoaderCircle, Paperclip, ShieldCheck, Square, X,
+    ArrowUp, Bookmark, FileText, Folder, GitBranch, Image, ListOrdered,
+    LoaderCircle, Plus, Monitor, Square, X,
   } from 'lucide-svelte'
   import { call } from './bridge'
-  import { isBusy, matchKey, reason, type Model, type Queued, type Thread } from './session'
+  import { draftPreview, isBusy, matchKey, reason, type Model, type Project, type Queued, type Thread } from './session'
   import Library from './composer/Library.svelte'
   import Modal from './Modal.svelte'
-  import { Drafts, type Draft } from './composer/drafts.svelte'
+  import { SvelteMap } from 'svelte/reactivity'
+  import { Drafts, Draft } from './composer/drafts.svelte'
 
   interface Props {
+    suggest?: boolean
+    showPending?: (id:string, message?:Message)=>void
+    identity?: Pick<Identity, 'permissionBlocks' | 'policyKnown' | 'planAvailable'>
+    parentTitle?: string
+    home?: boolean
+    draftState?: (id:string, label:string)=>void
+    projects?: Project[]
+    selectProject?: (project:Project)=>void
+    branch?: string
     thread?: Thread
     models: Model[]
+    favoriteModels?: string[]
     queue: Queued[]
     notify: (s: string) => void
-    refresh: () => void
+    refresh: () => void | Promise<void>
     revision: number
     choose: () => void
     ensure: () => Promise<Thread>
@@ -24,42 +43,149 @@
     sendKey: string
     stopKey: string
   }
-  let { thread, models, queue, notify, refresh, choose, ensure, accountReady, connect, sendKey, stopKey }: Props = $props()
+  let { thread, suggest, identity, parentTitle, home, draftState, showPending, projects = [], selectProject, branch, models, favoriteModels = $bindable([]), queue, notify, refresh, choose, ensure, accountReady, connect, sendKey, stopKey }: Props = $props()
   const drafts = new Drafts((s) => notify(s))
-  const draft = $derived(drafts.get(thread))
+  const edits = new SvelteMap<string, {item:Queued, draft:Draft}>()
+  const editing = $derived(thread && edits.get(thread.id))
+  const draft = $derived(editing?.draft ?? drafts.get(thread))
+  function editQueued(item: Queued) {
+    if (!thread || thread.id!==item.threadId) return
+    const editor = new Draft({...thread, id:'', draft:item.text, attachments:item.attachments,
+      model:item.model, effort:item.effort}, notify)
+    edits.set(thread.id,{item, draft:editor})
+    library = undefined
+    void tick().then(focus)
+  }
   const busy = $derived(!!thread && isBusy(thread.status))
   const stopping = $derived(draft.stopping || thread?.status === 'stopping')
   const mode = $derived(draft.steering ? 'steer' : busy ? 'queue' : 'send')
   const staleTurn = $derived(mode === 'steer' && (!busy || thread?.turnId !== draft.steering))
   const locked = $derived(draft.sending || draft.updating)
+  const permissionLock = $derived(thread?.permissionLocked ? 'Read only inherited from ' + (parentTitle || 'the parent task') + '.' : undefined)
+  const peers = $derived(thread?.writers ?? [])
+  let peerList = $state<{anchor:HTMLElement;threadId:string}>()
+  $effect(() => {
+    if (peerList && (!peers.length || peerList.threadId !== thread?.id)) peerList = undefined
+  })
+  const permissionProblem = $derived(thread && !editing && (
+    (permissionLock && !thread.readOnly ? permissionLock + ' Select Read only.' : '') ||
+    identity?.permissionBlocks?.[permissionMode(thread)] ||
+    (thread.plan && identity?.planAvailable === false ? 'Plan mode is unavailable. Refresh Codex or choose Build.' : '')
+  ))
   const model = $derived(draft.model ? models.find(m => m.model === draft.model) : models.find(m => m.isDefault) ?? models[0])
   const efforts = $derived(model?.supportedReasoningEfforts ?? [])
   const effort = $derived(draft.effort || model?.defaultReasoningEffort || '')
   const selectedEffort = $derived(efforts.find(e => e.reasoningEffort === effort))
   const problem = $derived(!accountReady || !thread || mode === 'steer' ? '' :
+    permissionProblem ? permissionProblem :
     !models.length ? 'No Codex models available.' :
     !model ? 'The saved model is unavailable. Choose another model.' :
     effort && efforts.length && !selectedEffort ? 'Choose a supported reasoning effort.' : '')
   const blocked = $derived(locked || !!draft.attaching || (!draft.text.trim() && !draft.attachments.length) || !!problem || staleTurn || stopping ||
     thread?.status === 'needsReview' || !!thread?.archived)
-  const label = $derived(mode === 'steer' ? 'Steer current turn' : mode === 'queue' ? 'Queue message' : thread ? 'Send message' : 'Choose a workspace')
+  const label = $derived(editing ? 'Save queued message' : mode === 'steer' ? 'Steer current turn' : mode === 'queue' ? 'Queue message' : thread ? 'Send message' : 'Choose a workspace')
   let input: HTMLTextAreaElement
+  const suggestionId = $props.id()
+  let projectPicker = $state<{expand:()=>void}>()
+  export function chooseProject() { projectPicker?.expand() }
+  $effect(() => {
+    if (thread?.status==='idle' && !editing) {
+      const label = draftPreview(draft.text,draft.attachments)
+      draftState?.(thread.id, label || (draft.attaching ? 'Attaching files…' : draft.sending ? 'Sending…' : ''))
+    }
+  })
   let library = $state<'stashes' | 'queue'>()
   let libraryDraft = $state<Draft>()
-  let preview = $state<{ path: string; content: Promise<{ data?: string; text?: string }> }>()
+  let preview = $state<{ path: string; content: Promise<{ data?: string; text?: string; video?: string }> }>()
 
+  let playbackError = $state(false)
   function previewFile(path: string) {
+    playbackError = false
     preview = { path, content: call('session', 'previewAttachment', { path }) }
   }
 
-  function openLibrary(view: 'stashes' | 'queue') {
+  let libraryAnchor = $state<HTMLElement>()
+  let foreground = $state(false)
+  let composing = $state(false)
+  onMount(() => {
+    const update = () => foreground = document.hasFocus() && !document.hidden
+    update()
+    window.addEventListener('focus', update)
+    window.addEventListener('blur', update)
+    document.addEventListener('visibilitychange', update)
+    return () => {
+      window.removeEventListener('focus', update)
+      window.removeEventListener('blur', update)
+      document.removeEventListener('visibilitychange', update)
+    }
+  })
+  const suggestionRun = $derived(suggest && foreground && accountReady && !problem && !locked &&
+    !draft.pending && !draft.attaching && !draft.attachments.length && !queue.length &&
+    !editing && !library && !preview && !composing && !thread?.archived &&
+    thread?.status==='completed' && thread.turnId && thread.goal?.status!=='active'
+      ? thread.runId : undefined)
+  // Dependencies here are stable across unrelated snapshots and checkpoint saves.
+  const requestedRun = $derived(!draft.text ? suggestionRun : undefined)
+  $effect(() => {
+    const runId = requestedRun
+    const target = draft
+    if (!runId || !target.id || untrack(()=>target.suggestionRun) === runId) return
+    let pending = false
+    const payload = {threadId:target.id,runId}
+    const timer = setTimeout(() => {
+      target.saveSuggestion('')
+      target.suggestionRun = runId
+      pending = true
+      void call<string|null>('session','suggest',payload).then(text => {
+        if (pending && requestedRun===runId && draft===target && typeof text==='string') target.saveSuggestion(text)
+      }).catch(() => {}).finally(() => pending = false)
+    }, 320)
+    return () => {
+      clearTimeout(timer)
+      if (pending) {
+        pending = false
+        target.suggestionRun = ''
+        void call('session','cancelSuggestion',payload).catch(() => {})
+      }
+    }
+  })
+  const ghost = $derived(suggestionRun && draft.suggestionRun===suggestionRun &&
+    draft.suggestion.startsWith(draft.text) && draft.suggestion.length>draft.text.length ? draft.suggestion : '')
+  function acceptSuggestion() {
+    if (!ghost) return
+    const text = ghost
+    draft.saveSuggestion('')
+    draft.change(text)
+    focus()
+    void tick().then(() => input?.setSelectionRange(text.length,text.length))
+  }
+  function openLibrary(view: 'stashes' | 'queue', anchor: HTMLElement) {
+    if (library === view) { library = undefined; return }
+    libraryAnchor = anchor
     libraryDraft = draft
     library = view
   }
 
   export function focus() { input?.focus({ preventScroll: true }) }
   export function flush() { return drafts.flush() }
-  export function forget(id: string) { drafts.forget(id) }
+  export async function prepareRewind(id:string, editingPrompt:boolean) {
+    const target = draft
+    if (target.id !== id || editing || target.sending || target.updating || target.attaching)
+      throw new Error('Finish the pending composer action first.')
+    if (editingPrompt && (target.text || target.attachments.length))
+      throw new Error('Stash or clear your current draft before editing a previous message.')
+    await target.writes.flush()
+    return target.revision
+  }
+  export function restoreDraft(saved:Thread) {
+    const target = drafts.get(saved)
+    target.revision = saved.revision
+    target.saveSuggestion('')
+    target.steering = target.suggestionRun = target.error = ''
+    target.text = saved.draft
+    target.attachments = [...saved.attachments]
+  }
+  export function forget(id: string) { edits.delete(id); drafts.forget(id) }
   export function adopt(created: Thread) { drafts.adopt(created) }
   export function hasUnboundDraft() {
     const pending = drafts.get()
@@ -97,48 +223,90 @@
     finally { target.attaching-- }
     await files(target, paths)
   }
-  function paste(event: ClipboardEvent) {
-    if (draft.sending) return
-    const image = event.clipboardData?.files[0]
-    if (!image) return
-    event.preventDefault()
-    if (image.type !== 'image/png' || image.size > 8 * 1024 * 1024) {
-      notify('Paste a PNG up to 8 MiB or use Attach files.')
-      return
-    }
-    const target = draft
-    const reader = new FileReader()
-    target.attaching++
-    reader.onloadend = () => {
-      target.attaching--
-      if (typeof reader.result !== 'string') { notify('Could not read the pasted image.'); return }
-      void target.add({ data: reader.result }).catch(e => notify(reason(e)))
-    }
-    reader.readAsDataURL(image)
+  export function dropFiles(paths: string[]) {
+    if (draft.sending) return notify('Wait for this message to be accepted first.')
+    focus()
+    return files(draft, paths)
   }
 
-  async function configure(options: {model?: string; effort?: string | null; readOnly?: boolean}) {
+  async function paste(event: ClipboardEvent) {
+    const data = event.clipboardData
+    if (draft.sending || !data) return
+    const items = Array.from(data.files)
+    if (!items.length && !data.types?.includes('Files')) return
+    event.preventDefault()
     const target = draft
-    if (!thread || busy || locked) return
+    if (items.length + target.attachments.length + target.attaching > 8) return notify('Attach up to eight files per message.')
+
+    if (event.isTrusted && isTauri() && (!items.length || items.some(f=>f.type!=='image/png'))) {
+      target.attaching++
+      let paths: string[]
+      try { paths = await call<string[]>('shell','clipboardFiles') }
+      catch (e) { notify(reason(e)); return }
+      finally { target.attaching-- }
+      if (paths.length) {
+        if (items.length && (paths.length!==items.length || paths.some((path,i)=>filename(path)!==items[i].name))) {
+          return notify('Clipboard changed. Copy the files and paste again.')
+        }
+        return files(target, paths)
+      }
+    }
+
+    if (!items.length) return notify('Could not read the clipboard. Use Attach files.')
+    for (const item of items) {
+      const video = isVideo(item.name)
+      if (!video && item.type!=='image/png') { notify('Paste a PNG or a video, or use Attach files.'); continue }
+      if (item.size > (video ? 16 : 8) * 1024 * 1024) {
+        notify(video ? 'Use Attach files for video clips over 16 MiB.' : 'Paste a PNG up to 8 MiB.')
+        continue
+      }
+      try {
+        target.attaching++
+        const data = await new Promise<string>((resolve,reject)=>{
+          const reader = new FileReader()
+          reader.onloadend = () => typeof reader.result==='string' ? resolve(reader.result) : reject(Error('Could not read the pasted file.'))
+          reader.readAsDataURL(item)
+        }).finally(()=>target.attaching--)
+        await target.add(video ? {data,videoName:item.name} : {data})
+      } catch (e) { notify(reason(e)) }
+    }
+  }
+
+  async function configure(options: {model?: string; effort?: string | null; permission?: Permission; plan?: boolean}) {
+    const target = draft
+    if (!thread || locked) return
+    if (busy || thread.checkpointPending || !target.id) {
+      if (options.model) target.model = options.model
+      if ('effort' in options) target.effort = options.effort || ''
+      return
+    }
     target.updating = true
     try {
       const saved = await call<Thread>('session', 'update', { threadId: target.id, ...options })
-      target.model = saved.model || ''
-      target.effort = saved.effort || ''
-      target.readOnly = saved.readOnly
-      refresh()
+      if (options.model) target.model = saved.model || ''
+      if ('effort' in options) target.effort = saved.effort || ''
+      await refresh()
     } catch (e) { notify(reason(e)) }
     finally { target.updating = false }
-  }
-
-  function selectModel(id: string) {
-    const choice = models.find(m => m.model === id)
-    if (choice) void configure({ model: id, effort: choice.defaultReasoningEffort || null })
   }
 
   export async function submit() {
     const target = draft
     if (blocked) return
+    if (editing && thread) {
+      const {item} = editing
+      target.sending = true
+      try {
+        await call('session','queue',{threadId:item.threadId, id:item.id, op:'replace',
+          originalText:item.text, originalAttachments:[...item.attachments],
+          text:target.text, attachments:[...target.attachments], model:model?.model, effort:effort||undefined})
+        edits.delete(item.threadId)
+        notify('Message updated. Resume the queue when ready.')
+        refresh()
+      } catch (e) { notify(reason(e)) }
+      finally { target.sending = false }
+      return
+    }
     if (!accountReady) { connect(); return }
     if (!thread) {
       // Never dispatch to an implicit folder. Show the resolved path first.
@@ -153,22 +321,45 @@
     }
     const request = {
       operationId: crypto.randomUUID(), threadId: thread.id, mode,
+      permission: permissionMode(thread), plan: !!thread.plan,
       turnId: target.steering || undefined, text: target.text, attachments: [...target.attachments],
       model: mode === 'steer' ? undefined : model?.model, effort: mode === 'steer' ? undefined : effort || undefined,
     }
     target.sending = true
-    try {
-      await target.writes.flush()
-      await call('session', 'send', { ...request, revision: target.revision })
-      target.steering = ''
-      target.change('', [])
+    target.pending = mode
+    if (mode === 'send') showPending?.(target.id, {
+      id:request.operationId, operationId:request.operationId, threadId:target.id, seq:0,
+      role:'user', text:request.text, attachments:request.attachments,
+    })
+    // Keep the original draft durable until acceptance. Typing during setup
+    // belongs to the next draft and must survive either outcome.
+    target.delivery = (async () => {
+      try {
+        await target.writes.flush()
+        await call('session', 'send', { ...request, revision: target.revision })
+        target.steering = ''
+        target.change(target.followup, [])
+      } catch (e) {
+        if (target.followup) target.change([target.text,target.followup].filter(Boolean).join('\n\n'))
+        notify(reason(e))
+        return
+      } finally {
+        target.followup = ''
+        target.pending = undefined
+        // Keep the optimistic bubble in the conversation until the thread
+        // snapshot catches up. Otherwise an idle draft can flash the home view.
+        try {
+          if (request.mode === 'send') await refresh()
+          else void refresh()
+        } finally {
+          if (request.mode === 'send') showPending?.(target.id)
+          target.sending = false
+        }
+      }
       try { await target.writes.flush() }
-      catch { notify('Message accepted. The saved draft could not be cleared. Retry saving before closing.') }
-    } catch (e) { notify(reason(e)) }
-    finally {
-      target.sending = false
-      refresh()
-    }
+      catch { notify('Message accepted. The saved draft could not be updated. Retry saving before closing.') }
+    })()
+    await target.delivery
   }
   export async function stop() {
     if (!thread || !busy || stopping) return
@@ -181,6 +372,20 @@
     finally { target.stopping = false }
   }
   function keydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing || composing) return
+    if (ghost && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) {
+      if (event.key==='Escape') {
+        event.preventDefault()
+        draft.saveSuggestion('')
+        return
+      }
+      if ((event.key==='Tab' || event.key==='ArrowRight') &&
+          input.selectionStart===input.value.length && input.selectionEnd===input.value.length) {
+        event.preventDefault()
+        if (!event.repeat) acceptSuggestion()
+        return
+      }
+    }
     if (!matchKey(event, sendKey)) return
     event.preventDefault()
     if (!event.repeat) void submit()
@@ -208,16 +413,22 @@
   })
 </script>
 
-<div class="composer">
-  {#if queue.length}
-    <button class="queue" onclick={() => openLibrary('queue')}>
+<div class={["composer",{home}]}>
+  {#if editing}
+    <div class="queue z-flex">
+      <strong class="z-fill">Editing queued message · Paused</strong>
+      <button class="z-btn" disabled={locked} onclick={()=>thread && edits.delete(thread.id)}>Cancel edit</button>
+      <button class="z-primary" disabled={blocked} onclick={submit}>Save</button>
+    </div>
+  {:else if queue.length}
+    <button class="queue" onclick={e => openLibrary('queue',e.currentTarget)}>
       <ListOrdered size={15}/>
       <strong>{queue.length} queued{queue.some(q => q.paused) ? ' · Paused' : ''}</strong>
       <span class="z-fill z-clip">{queue[0].text}</span>
       <span>Manage</span>
     </button>
   {/if}
-  {#if draft.error}
+  {#if draft.error && !draft.pending}
     <div class="warning" role="alert">
       <span class="z-fill">Unsaved draft · {draft.error}</span>
       <button class="z-btn" onclick={() => draft.writes.flush().catch(e => notify(reason(e)))}>Retry saving</button>
@@ -233,13 +444,61 @@
       {#if !models.length}<button class="z-btn" onclick={connect}>Reconnect</button>{/if}
     </div>
   {/if}
+  <div class="context">
+    {#if home && selectProject}
+      <div class="project">
+        <Picker bind:this={projectPicker} label="Project" searchable={projects.length>5} variant="inline" value={thread?.projectId} title={thread?.cwd||'Choose a project'}
+          options={[...projects.map(p=>({value:p.id,label:p.name,detail:p.cwd})),{value:'',label:'Open another folder…'}]}
+          onchange={id=>{const p=projects.find(item=>item.id===id); if(p)selectProject?.(p);else choose()}}>
+          <Folder size={14}/><span class="z-clip">{projects.find(p=>p.id===thread?.projectId)?.name || 'Choose project'}</span>
+        </Picker>
+      </div>
+    {:else}
+      <button class="folder" onclick={()=>thread?call('shell','reveal',{path:thread.cwd}).catch(e=>notify(reason(e))):choose()} title={thread?.cwd || 'Choose a workspace'} aria-label={thread?.cwd || 'Open folder'}>
+        <Folder size={14}/><span class="z-clip">{thread ? filename(thread.cwd) : 'Open folder'}</span>
+      </button>
+    {/if}
+    {#if peers.length}
+      <button class="shared z-clip" aria-expanded={peerList?.threadId===thread?.id}
+        title="Show tasks and reserved files" onclick={e=>{if (thread) peerList=peerList?.threadId===thread.id ? undefined : {anchor:e.currentTarget,threadId:thread.id}}}>
+        <span class="z-clip">Sharing with {peers[0].title}</span>
+        {#if peers.length>1}<span>+{peers.length-1}</span>{/if}
+        {#if peers[0].paths.length}<span class="z-clip shared-path">{filename(peers[0].paths[0])}</span>{/if}
+      </button>
+      {#if peerList && peerList.threadId===thread?.id && peerList.anchor.isConnected}
+        <Flyout anchor={peerList.anchor} form label="Shared checkout" close={()=>peerList=undefined} width={310}>
+          <div class="peers">
+            <strong>Sharing this checkout</strong>
+            {#each peers as peer (peer.id)}
+              <section>
+                <span>{peer.title}</span>
+                <div class="z-mute">{peer.commandActive ? 'Command running' : 'Task active'}</div>
+                {#each peer.paths as path}
+                  <code>{path}</code>
+                {:else}
+                  <div class="z-mute">No reserved files yet</div>
+                {/each}
+              </section>
+            {/each}
+            <div class="z-mute">You can send now. Native edits reserve files until the turn ends. Shell commands can still change shared files.</div>
+          </div>
+        </Flyout>
+      {/if}
+    {/if}
+    {#if home}<span class="machine z-flex" title={thread?.cwd || 'This computer'}><Monitor size={14}/>Local</span>{/if}
+    {#if thread}
+      {#if branch}<span class="branch z-flex" title={branch}><GitBranch size={13}/><span class="z-clip">{branch}</span></span>{/if}
+    {:else}
+      <span class="shortcut">New line <kbd>Shift + Enter</kbd></span>
+    {/if}
+  </div>
   <div class="box">
-    {#if draft.attachments.length || draft.attaching}
+    {#if !draft.pending && (draft.attachments.length || draft.attaching)}
       <div class="files">
         {#each draft.attachments as path (path)}
           <span class="file" title={path}>
             <button class="preview" aria-label={'Preview ' + filename(path)} onclick={() => previewFile(path)}>
-              {#if /\.(jpe?g|png|webp)$/i.test(path)}<Image size={15}/>{:else}<FileText size={15}/>{/if}
+              {#if isVideo(path)}<Video size={15}/>{:else if /\.(jpe?g|png|webp)$/i.test(path)}<Image size={15}/>{:else}<FileText size={15}/>{/if}
               <span class="z-clip">{filename(path)}</span>
             </button>
             <button aria-label={'Remove ' + filename(path)} disabled={draft.sending} onclick={() => remove(path)}><X size={13}/></button>
@@ -248,102 +507,95 @@
         {#if draft.attaching}<span class="file" role="status">Checking files…</span>{/if}
       </div>
     {/if}
+    <div class={['entry',{suggesting:!!ghost}]}>
+    {#if ghost}
+      <span hidden id={suggestionId}>Suggested follow-up. {ghost}. Press Tab to accept or Escape to dismiss.</span>
+      <div class="ghost" aria-hidden="true"><span>{draft.text}</span>{ghost.slice(draft.text.length)}</div>
+      <button class="accept" type="button" title={'Accept suggestion · ' + ghost}
+        aria-label={'Accept suggestion: ' + ghost} onclick={acceptSuggestion}>Tab</button>
+    {/if}
     <textarea
       bind:this={input}
       rows="2"
       aria-label="Message Codex"
-      placeholder={busy ? 'Add a follow-up or steer this turn…' : 'Ask Codex to build, fix or explain…'}
-      value={draft.text}
-      readonly={draft.sending}
-      oninput={e => draft.change(e.currentTarget.value)}
+      aria-describedby={ghost ? suggestionId : undefined}
+      placeholder={ghost ? '' : draft.pending ? 'Write a follow-up…' : busy ? 'Add a follow-up or steer this turn…' : thread && thread.status !== 'idle' ? 'Ask a follow-up…' : 'Describe a task, paste an error, or ask a question…'}
+      value={draft.pending ? draft.followup : draft.text}
+      readonly={draft.sending && !draft.pending}
+      oncompositionstart={()=>composing=true}
+      oncompositionend={()=>composing=false}
+      oninput={e => {
+        const value=e.currentTarget.value
+        if(draft.pending) draft.followup=value
+        else draft.change(value)
+      }}
       onkeydown={keydown}
       onpaste={paste}
     ></textarea>
+    </div>
     <div class="toolbar">
-      <button class="z-icon" aria-label="Attach files" title="Attach up to 8 files · PNG, JPEG, WebP up to 8 MiB or plain text up to 256 KiB" disabled={draft.sending || draft.attachments.length >= 8} onclick={pick}>
-        <Paperclip size={17}/>
+      <button class="z-icon" aria-label="Attach files" title="Attach up to 8 files · MP4, MOV, M4V, WebM, MKV or AVI up to 256 MiB, PNG, JPEG, WebP up to 8 MiB or plain text up to 256 KiB" disabled={draft.sending || draft.attachments.length >= 8} onclick={pick}>
+        <Plus size={18}/>
       </button>
       {#if thread}
-        <button class="z-icon" disabled={draft.sending || !!draft.attaching} aria-label="Draft stashes" title="Draft stashes" onclick={() => openLibrary('stashes')}>
+        <button class="z-icon" disabled={draft.sending || !!draft.attaching} aria-label="Draft stashes" title="Draft stashes" onclick={e => openLibrary('stashes',e.currentTarget)}>
           <Bookmark size={16}/>
         </button>
       {/if}
-      {#if models.length && thread}
-        <label class="control model" title={model?.model || draft.model}>
-          <span class="z-clip">{model?.displayName || draft.model || 'Model'}</span>
-          <ChevronDown size={13}/>
-          <select aria-label="Model" value={model?.model || ''} disabled={busy || locked} onchange={e => selectModel(e.currentTarget.value)}>
-            {#if !model}<option value="" disabled>Choose model</option>{/if}
-            {#each models as option (option.model)}
-              <option value={option.model}>{option.displayName || option.model}</option>
-            {/each}
-          </select>
-        </label>
-        {#if efforts.length}
-          <label class="control effort" title={selectedEffort?.description || 'Reasoning effort'}>
-            <span class="z-clip">{effort || 'Effort'}</span>
-            <ChevronDown size={13}/>
-            <select aria-label="Reasoning effort" value={selectedEffort?.reasoningEffort || ''} disabled={busy || locked} onchange={e => configure({ effort: e.currentTarget.value })}>
-              {#if !selectedEffort}<option value="" disabled>Choose effort</option>{/if}
-              {#each efforts as option (option.reasoningEffort)}
-                <option value={option.reasoningEffort}>{option.reasoningEffort} · {option.description}</option>
-              {/each}
-            </select>
-          </label>
-        {/if}
+      {#if thread}
+        <div class="control model">
+          {#key draft}
+            <ModelPicker {thread} {models} {model} {effort} {identity} {permissionLock} {configure} {locked} bind:favoriteModels
+              saved={draft.model} disabled={mode==='steer' || draft.sending} taskLocked={busy || !!thread.checkpointPending || !!editing || thread.archived}/>
+          {/key}
+        </div>
       {:else if accountReady}
         <span class="z-mute">Codex</span>
       {/if}
       <span class="spacer"></span>
+      {#if draft.pending}
+        <span class="z-mute" role="status">{draft.pending==='queue'?'Queueing…':draft.pending==='steer'?'Steering…':'Sending…'}</span>
+      {/if}
       {#if busy}
-        <label class="control mode" title={mode === 'queue' ? 'Run after this turn succeeds' : 'Send to this turn now'}>
-          {mode === 'queue' ? 'Queue' : 'Steer'}<ChevronDown size={13}/>
-          <select aria-label="Delivery" value={mode} disabled={locked || stopping} onchange={e => draft.steering = e.currentTarget.value === 'steer' ? thread?.turnId ?? '' : ''}>
-            <option value="queue">Queue after success</option>
-            <option value="steer" disabled={!thread?.turnId}>Steer current turn</option>
-          </select>
-        </label>
+        {#if !editing}<div class="control mode">
+          <Picker label="Delivery" variant="inline" value={mode} disabled={locked || stopping}
+            onchange={v => draft.steering = v === 'steer' ? thread?.turnId ?? '' : ''}
+            options={[{value:'queue',label:'Queue after success'}, {value:'steer',label:'Steer current turn',disabled:!thread?.turnId}]}>
+            {mode === 'queue' ? 'Queue' : 'Steer'}
+          </Picker>
+        </div>{/if}
         <button class="stop" aria-label={stopping ? 'Stopping' : 'Stop run'} title={'Stop run · ' + stopKey} disabled={stopping} onclick={stop}>
           {#if stopping}<LoaderCircle size={16} class="spin"/>{:else}<Square size={13} fill="currentColor"/>{/if}
         </button>
       {/if}
-      {#if !accountReady && !busy}
+      {#if !editing && !accountReady && !busy}
         <button class="connect" onclick={connect}>Connect Codex</button>
-      {:else}
+      {:else if !editing}
         <button class="send" disabled={blocked} aria-label={label} title={label + ' · ' + sendKey} onclick={submit}>
           {#if draft.sending}<LoaderCircle size={18} class="spin"/>{:else}<ArrowUp size={19} strokeWidth={2.2}/>{/if}
         </button>
       {/if}
     </div>
   </div>
-  <div class="context">
-    <button class="folder" onclick={choose} title={thread?.cwd || 'Choose a workspace'} aria-label={thread?.cwd || 'Open folder'}>
-      <Folder size={14}/><span class="z-clip">{thread ? filename(thread.cwd) : 'Open folder'}</span>
-      <ChevronDown size={12}/>
-    </button>
-    {#if thread}
-      <label class="control scope" title={busy ? 'Permissions cannot change during a run' : 'Codex sandbox · additional access needs approval'}>
-        <ShieldCheck size={14}/>{draft.readOnly ? 'Read only' : 'Workspace write'}
-        <ChevronDown size={12}/>
-        <select aria-label="Permission scope" value={draft.readOnly ? 'read' : 'write'} disabled={busy || locked} onchange={e => configure({ readOnly: e.currentTarget.value === 'read' })}>
-          <option value="read">Read only</option>
-          <option value="write">Workspace write</option>
-        </select>
-      </label>
-    {:else}
-      <span class="shortcut">New line <kbd>Shift + Enter</kbd></span>
-    {/if}
-  </div>
+
 </div>
-{#if library && thread && libraryDraft === draft}
-  <Library view={library} threadId={thread.id} text={draft.text} attachments={draft.attachments} {queue} {apply} {refresh} close={() => library = undefined}/>
+{#if library && libraryAnchor && thread && libraryDraft === draft}
+  <Library anchor={libraryAnchor} view={library} threadId={thread.id} text={draft.text} attachments={draft.attachments} {queue}
+    {editQueued} turnId={thread.status==='running'?thread.turnId??undefined:undefined} archived={thread.archived} {apply} {refresh} close={() => library = undefined}/>
 {/if}
 {#if preview}
   <Modal title={filename(preview.path) || 'Attachment'} width={720} close={() => preview = undefined}>
     {#await preview.content}
       <span role="status">Opening attachment…</span>
     {:then content}
-      {#if content.data && /^data:image\/(png|jpeg|webp);base64,/.test(content.data)}
+      {#if content.video && content.video===preview.path && isVideo(content.video)}
+        {#if playbackError}
+          <p role="status">This video format can’t play in Zero. The file is still attached.</p>
+        {:else}
+          <!-- svelte-ignore a11y_media_has_caption (Local user file without a supplied caption track.) -->
+          <video controls preload="metadata" src={convertFileSrc(content.video)} onerror={()=>playbackError=true}></video>
+        {/if}
+      {:else if content.data && /^data:image\/(png|jpeg|webp);base64,/.test(content.data)}
         <img src={content.data} alt={filename(preview.path) || 'Attachment'} />
       {:else if content.text !== undefined}
         <pre>{content.text}</pre>
@@ -357,7 +609,7 @@
 {/if}
 
 <style>
-  .composer { width:100%; max-width:var(--column); margin-inline:auto; container-type:inline-size; }
+  .composer {width:100%; max-width:var(--column); margin-inline:auto; container-type:inline-size; }
   .queue,.warning,.file,.control,.toolbar,.folder,.send,.connect,.stop,.context,.file button {
     display:flex; align-items:center; gap:6px; min-width:0;
   }
@@ -367,58 +619,81 @@
   .queue:is(:hover,:focus-visible) span:last-child { color:var(--accent); }
   .warning { color:var(--danger); overflow-wrap:anywhere; max-height:14vh; overflow:auto; }
   .box {
-    border-radius:19px; background:var(--raised);
+    border-radius:10px; background:var(--raised);
     border:1px solid color-mix(in srgb,var(--line) 94%,var(--text));
-    box-shadow:0 2px 3px #15251e05,0 5px 22px -6px #16221e13;
+    box-shadow:var(--lift),0 4px 14px #16172006;
     transition:border-color .17s,box-shadow .17s;
   }
   .box:focus-within {
-    border-color:color-mix(in srgb,var(--accent) 51%,var(--line));
-    box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 6%,transparent),0 5px 22px -6px #16221e13;
+    border-color:color-mix(in srgb,var(--accent) 30%,var(--edge));
+    box-shadow:var(--lift),0 4px 16px #1617200a;
+  }
+  .entry { position:relative; margin:15px 0 10px }
+  textarea,.ghost {
+    display:block; resize:none; border:0; padding:0 17px; margin:0;
+    width:100%; background:none; font:inherit; font-size:var(--reading); line-height:1.53;
+    white-space:pre-wrap; overflow-wrap:break-word;
   }
   textarea {
-    display:block; resize:none; border:0; padding:0 17px; margin:15px 0 10px;
-    width:100%; background:none; font-size:var(--reading); line-height:1.53;
+    position:relative;
     outline:none; min-height:3.06em; max-height:24vh; field-sizing:content;
   }
+  .suggesting textarea,.ghost {padding-right:60px}
+  .ghost {position:absolute; inset:0; overflow:hidden; color:var(--muted); pointer-events:none; user-select:none;
+    display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; line-clamp:2}
+  .ghost span {color:transparent}
+  .accept {position:absolute; z-index:1; right:14px; top:1px; padding:1px 5px; border:1px solid var(--line);
+    color:var(--muted); font:500 11px/16px var(--display); background:var(--raised); border-radius:5px; cursor:pointer}
+  .accept:hover,.accept:focus-visible { color:var(--text); border-color:var(--accent) }
   textarea::placeholder { color:var(--muted); opacity:.9; }
   .files { display:flex; flex-wrap:wrap; gap:6px; margin:13px 13px 0; max-height:12vh; overflow:auto; }
   .file { max-width: min(260px,100%); padding:4px; border:1px solid var(--line); font-size:12px; background:var(--panel); border-radius:9px; gap:2px; }
   .file button { width:22px; height:22px; justify-content:center; border-radius:5px; }
-  .file :global(svg),.scope :global(svg),.control :global(svg),.file button { flex:none }
+  .file :global(svg),.control :global(svg),.file button { flex:none }
   .file .preview { width:auto; flex:1; padding-inline:5px }
-  img { display:block; max-width:100%; max-height:70vh; margin:auto; object-fit:contain; }
-  pre { white-space:pre-wrap; overflow-wrap:anywhere; font:13px/1.55 var(--mono); max-height:64vh; overflow:auto; padding:12px; background:var(--panel); border-radius:9px; }
-  .toolbar { padding:0 10px 10px; gap:2px; flex-wrap:wrap; }
+  img,video { display:block; max-width:100%; max-height:70vh; margin:auto; object-fit:contain; }
+  pre { white-space:pre-wrap; overflow-wrap:anywhere; font:13px/1.55 var(--display); max-height:64vh; overflow:auto; padding:12px; background:var(--panel); border-radius:9px; }
+  .toolbar { padding:0 8px 8px; gap:2px; flex-wrap:wrap; }
   .spacer { flex:1 }
   .control,.folder { position:relative; border-radius:7px; padding:5px 7px; font-size:13px; font-weight:500; color:var(--muted); white-space:nowrap; }
-  .control:has(:focus-visible) { outline:2px solid var(--accent); outline-offset:1px; }
-  .control:hover:not(:has(:disabled)),.file button:hover,.folder:hover { color:var(--text); background:var(--hover); }
-  .control:has(:disabled) :global(.lucide-chevron-down) { display:none }
-  .model { color:var(--text); max-width:40%; margin-left:3px; }
-  .effort { text-transform:capitalize; max-width:22%; }
-  select { position:absolute; inset:0; width:100%; height:100%; opacity:0; cursor:pointer; }
-  select:disabled { cursor:default; }
-  option { color:var(--text); background:var(--raised); }
+  .control { padding:0 }
+  .file button:hover,.folder:hover { color:var(--text); background:var(--hover); }
+  .mode:has(:disabled) :global(.lucide-chevron-down) { display:none }
+  .model { color:var(--text); max-width:58%; margin-left:3px; }
   .mode { color:var(--accent); }
-  .send,.stop,.connect { background:var(--accent); color:var(--bg); border-radius:11px; margin-left:4px; width:34px; height:34px; justify-content:center; }
-  .send:disabled { opacity:1; background:var(--panel); color:var(--muted); }
-  .send:enabled:hover,.connect:hover { background:color-mix(in srgb,var(--accent) 85%,var(--text)); }
+  .send,.stop,.connect { background:var(--action); color:white; border-radius:6px; margin-left:4px; width:29px; height:29px; justify-content:center; }
+  .send {box-shadow:inset 0 0 0 1px #0002,0 1px 2px #0001}
+  .send:disabled {opacity:.62}
+  .send:enabled:hover,.connect:hover { background:color-mix(in srgb,var(--action) 90%,black); }
   .stop { color:var(--text); background:var(--panel); }
   .stop:enabled:hover { background:var(--hover); color:var(--danger); }
   .connect { width:auto; padding:0 13px; font-size:13px; font-weight:550; }
-  .context { justify-content:space-between; gap:10px; margin:6px 2px 0; color:var(--muted); }
-  .folder,.scope,.shortcut { font-size:12px; }
-  .scope { flex:none; }
+  .shared {display:flex;gap:5px;align-items:center;font-size:12px; min-width:0; flex:1 1 90px; text-align:left; padding:4px 6px; border-radius:5px;}
+  .shared-path {flex:none;max-width:44%;padding-left:6px;border-left:1px solid var(--edge);color:var(--text)}
+  .shared:hover,.shared[aria-expanded=true] {background:var(--hover);color:var(--text)}
+  .peers {display:grid;gap:12px;font-size:13px;overflow-wrap:anywhere;line-height:1.45;color:var(--text)}
+  .peers section {display:grid;gap:4px;border-top:1px solid var(--line);padding-top:10px}
+  .peers code {font-size:12px;color:var(--muted);min-width:0}
+  .context {gap:6px; margin:0 3px 5px; color:var(--muted); flex-wrap:wrap}
+  .project {min-width:0; max-width:43%}
+  .machine {font-weight:500; white-space:nowrap; flex:none; gap:6px}
+  .home .context {font-size:13px}
+  .home .branch {max-width:22%}
+  .shortcut {margin-left:auto}
+  .context :global(.inline) {color:inherit}
+  .toolbar :global(.z-icon) {width:28px}
+  .folder,.shortcut { font-size:12px; }
+  .branch {font-size:12px; max-width:32%; gap:5px}
+  @container (max-width:530px) { .machine {display:none} }
+  @container (max-width:420px) { .branch {display:none} }
   .shortcut { white-space:nowrap; padding-right:7px; }
   kbd { padding-left:4px; }
   .composer :global(.spin) { animation:rotate .8s linear infinite; }
   @keyframes rotate { to { transform:rotate(360deg) } }
   @container (max-width:470px) {
     .toolbar { gap:1px; padding-inline:7px; }
-    .control,.folder { padding-inline:5px; gap:4px; }
-    .toolbar:has(.mode) .model { max-width:24%; }
-    .toolbar:has(.mode) .effort { max-width:17%; }
+    .control :global(.inline),.folder { padding-inline:5px; gap:4px; }
+    .toolbar:has(.mode) .model { max-width:36%; }
     .context { gap:2px; }
     .model { margin-left:0; }
   }

@@ -2,7 +2,15 @@ import { call } from '../bridge'
 import { reason, type Thread } from '../session'
 import { DraftWrites } from './writes'
 
+const suggestionKey = (id: string) => 'zero.suggestion.' + id
+
+function forgetSuggestion(id: string) {
+  try { localStorage.removeItem(suggestionKey(id)) } catch { /* Storage may be disabled. */ }
+}
+
 export class Draft {
+  suggestionRun = $state('')
+  suggestion = $state('')
   id: string
   revision: number
   text = $state('')
@@ -11,21 +19,31 @@ export class Draft {
   steering = $state('')
   attaching = $state(0)
   sending = $state(false)
+  pending = $state<'send'|'queue'|'steer'>()
+  followup = $state('')
+  delivery?: Promise<void>
   stopping = $state(false)
   updating = $state(false)
   model = $state('')
   effort = $state('')
-  readOnly = $state(false)
   writes: DraftWrites
 
   constructor(thread: Thread | undefined, notify: (text: string) => void) {
     this.id = thread?.id ?? ''
+    if (this.id && thread?.runId) {
+      try {
+        const saved = JSON.parse(localStorage.getItem(suggestionKey(this.id)) ?? 'null')
+        if (saved?.runId === thread.runId && typeof saved.text === 'string') {
+          this.suggestionRun = thread.runId
+          this.suggestion = saved.text
+        }
+      } catch { /* Ignore unavailable or malformed storage. */ }
+    }
     this.revision = thread?.revision ?? 0
     this.text = thread?.draft ?? ''
     this.attachments = [...(thread?.attachments ?? [])]
     this.model = thread?.model ?? ''
     this.effort = thread?.effort ?? ''
-    this.readOnly = !!thread?.readOnly
     this.writes = new DraftWrites(async () => {
       try {
         const saved = await call<Thread>('session', 'draft', {
@@ -40,13 +58,21 @@ export class Draft {
     }, () => notify('Draft not saved. ' + this.error))
   }
 
+  saveSuggestion(text: string) {
+    this.suggestion = text
+    if (!text) return forgetSuggestion(this.id)
+    try {
+      localStorage.setItem(suggestionKey(this.id), JSON.stringify({runId:this.suggestionRun, text}))
+    } catch { /* Keep the in-memory suggestion if storage is full or disabled. */ }
+  }
+
   change(text: string, attachments = this.attachments) {
     this.text = text
     this.attachments = attachments
     if (this.id) this.writes.change()
   }
 
-  async add(source: {path: string} | {data: string}) {
+  async add(source: {path: string} | {data: string; videoName?: string}) {
     if (this.attachments.length + this.attaching >= 8) throw new Error('Attach up to eight files per message.')
     this.attaching++
     try {
@@ -81,7 +107,6 @@ export class Drafts {
     this.entries.delete('')
     draft.id = thread.id
     draft.revision = thread.revision
-    draft.readOnly = thread.readOnly
     draft.model = thread.model || ''
     draft.effort = thread.effort || ''
     this.entries.set(thread.id, draft)
@@ -89,10 +114,14 @@ export class Drafts {
   }
 
   forget(id: string) {
+    forgetSuggestion(id)
     this.entries.delete(id)
   }
 
   async flush() {
-    await Promise.all(Array.from(this.entries.values(), draft => draft.writes.flush()))
+    await Promise.all(Array.from(this.entries.values(), async draft => {
+      if (draft.followup) await draft.delivery
+      await draft.writes.flush()
+    }))
   }
 }
