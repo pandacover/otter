@@ -229,7 +229,7 @@ pub(crate) async fn agent(thread: &str, payload: Value) -> Result<Value, String>
             ensure!(
                 matches!(
                     payload["op"].as_str(),
-                    Some("edit" | "view" | "details" | "diagnose")
+                    Some("edit" | "view" | "details" | "diagnose" | "study")
                 ),
                 "Unsupported agent operation."
             );

@@ -375,6 +375,24 @@ async fn roundtrip() {
     let merged = call(owner, merge).await.unwrap();
     assert_eq!(cube(&merged)["location"], cube(&newer)["location"]);
     assert_eq!(cube(&merged)["scale"], cube(&a)["scale"]);
+
+    // Vertex moves do not necessarily alter the transform stamp. Reusing an
+    // index after a mesh edit must still fail, even with a fresh outer stamp.
+    let mut sculpt = context.clone();
+    sculpt["name"] = json!("Cube");
+    sculpt["uid"] = cube(&merged)["uid"].clone();
+    sculpt["op"] = json!("study");
+    sculpt["tool"] = json!("modeling");
+    sculpt["params"] = json!({"element":"vertex","index":0});
+    let vertex = agent(owner, sculpt.clone()).await.unwrap();
+    sculpt["op"] = json!("create");
+    sculpt["stamp"] = vertex["stamp"].clone();
+    sculpt["params"] = json!({"token":vertex["token"],"action":"move","element":"vertex","index":0,"delta":[0.2,0,0]});
+    assert!(agent(owner, sculpt.clone()).await.is_err());
+    let moved = call(owner, sculpt.clone()).await.unwrap();
+    assert_ne!(moved["snapshot"], merged["snapshot"]);
+    sculpt["stamp"] = cube(&moved)["stamp"].clone();
+    assert!(call(owner, sculpt).await.unwrap_err().contains("changed"));
     call(owner, json!({"op":"disconnect"})).await.unwrap();
     let imported = import(owner, model).await.unwrap();
     assert_eq!(imported["phase"], "starting");

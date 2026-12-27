@@ -5,13 +5,14 @@
     Download,Eye,EyeOff,Focus,FolderOpen,Grid3X3,Headphones,Layers,Link2,Minus,Mouse,
     PanelLeft,Play,Pause,PersonStanding,Plus,RefreshCw,RotateCcw,Scan,Search,Shirt,SlidersHorizontal,SkipBack,
     Smile,Triangle,Unplug,X,Copy,Maximize,Minimize,MessageSquarePlus,Users,ShieldCheck,Pencil,Bone,ChevronLeft,
-    Move3d, Rotate3d, Scale3d, ChartSpline, BookOpen } from 'lucide-svelte'
+    Move3d, Rotate3d, Scale3d, ChartSpline, BookOpen, Wrench } from 'lucide-svelte'
   import Modal from '../Modal.svelte'
   import { call } from '../bridge'
   import { reason } from '../session'
   import { matches,sceneContext,type Mesh,type Proposal,type Reply,type Result,type Task,type Collab,type Details,type Channel,type Edit } from './scene'
   import Presence from './Presence.svelte'
   import type { Notes, Pin } from './scene'
+  import Workbench from './Workbench.svelte'
   import Checkpoints from './Checkpoints.svelte'
   import Inspection from './Inspection.svelte'
   import CurveEditor from './CurveEditor.svelte'
@@ -33,6 +34,8 @@
   const live=$derived(connection.phase==='online'?connection:null)
   const linked=$derived('session' in connection)
   const canEdit=$derived(!!threadId&&!archived)
+  let creating=$state(false)
+  let hit=$state.raw<{name:string;point:number[]}>()
   let selected=$state(-1),hidden=$state<number[]>([]),materialCount=$state(0)
   let meshes=$state.raw<Mesh[]>([])
   const part=$derived(meshes[selected])
@@ -206,8 +209,9 @@
     selected=meshes.findIndex(m=>m.name===name)
     if(!filter)page=Math.max(0,Math.floor(selected/pageSize))
   }
-  function pick(i:number){
+  function pick(i:number, surface?:{name:string;point:number[]}){
     if(pending)return
+    hit=creating?surface:undefined
     if(!live||live.guest){selected=i;return}
     if(!current)return
     const o=live.objects.find(x=>x.name===meshes[i].name)
@@ -313,6 +317,7 @@
     const newScene=old?.session!==result.session||old.ticket!==result.ticket
     if(newScene){
       for(const p of proposals)if(p.operation.session!==result.session||p.operation.ticket!==result.ticket)remove(p)
+      creating=false;hit=undefined
       markup=chosen=undefined
       curves=preview=team=false
     }
@@ -343,6 +348,11 @@
       snapshot=result.snapshot;ticket=result.ticket;previous=renderer.canCompare();compare=false
     }
     if(result.deltas?.length)renderer?.deltas(result.deltas)
+    if(changed||result.objects!==old?.objects){
+      for(const o of result.objects)if(o.shader){
+        for(const slot of o.shader)renderer?.shader(o.name,slot.material,slot.graph,true)
+      }
+    }
     if(changed||result.active!==old?.active||old?.uid!==result.uid)highlight(result.active)
     if(changed||result.frame!==lastFrame||!old){
       pause()
@@ -373,7 +383,10 @@
     finally{polling=false;if(id===epoch){pending='';schedule()}}
   }
   async function run(op:string,extra:Record<string,unknown>={},suggestion?:Proposal){
-    if(pending||!threadId||live?.guest)return
+    if(pending||!threadId||live?.guest){
+      if(op==='create'&&!suggestion)throw Error('Wait for the scene owner to finish.')
+      return
+    }
     pause()
     if(suggestion&&!matches(suggestion.operation,live)){error='The scene changed. Ask for a fresh proposal.';return}
     pending=op;error='';epoch++
@@ -392,6 +405,7 @@
       if(op==='disconnect')for(const p of proposals)remove(p)
       await accept(result)
     }catch(e){
+      if(op==='create'&&!suggestion)throw e
       if(!disposed){
         error=reason(e)
         modal=undefined
@@ -575,11 +589,18 @@
           <button title="Pause live agent edits" disabled={revoking||pending==='collab'} onclick={()=>configure({live:false})}><Pause/></button>
         {/if}
       {/if}
+      {#if live&&!live.guest}
+        <button title="Creation tools" aria-expanded={creating} disabled={!object?.stamp||!current||!canEdit||!!pending}
+          onclick={()=>{creating=!creating;tool=undefined;hit=undefined;team=compare=preview=false;pause()}}>
+          <Wrench/><span>Create</span>
+        </button>
+      {/if}
       <button title="Grid" aria-pressed={grid} onclick={()=>grid=!grid}><Grid3X3/></button>
       <button title="Annotate viewport" disabled={!!markup||!canEdit||!meshes.length||!!pending} onclick={annotate}><Pencil/></button>
       <button title="Add viewport and selection to draft" disabled={!canEdit||!meshes.length} onclick={capture}><Camera/></button>
       <button title={wide?'Exit focus':'Focus viewport'} onclick={()=>wide=!wide}>{#if wide}<Minimize/>{:else}<Maximize/>{/if}</button>
     </div>
+    <div class="sw-stage">
     <div class={['sw-viewport',{grid}]}>
       <canvas bind:this={canvas} tabindex={timeline?0:undefined} onkeydown={viewportKey}
         aria-label={timeline?'Animation viewport. Space to play or pause, arrow keys to step.':'Drag to orbit, Shift-drag to pan and scroll to zoom'}></canvas>
@@ -631,6 +652,14 @@
       {/if}
       {#if markup}<Markup image={markup.image} save={saveMarkup} close={()=>markup=undefined}/>{/if}
     </div>
+    {#if creating&&live&&!live.guest&&object?.stamp&&renderer}
+      {#key live.ticket+':'+object.uid}
+        <Workbench scene={live} {object} {threadId} viewport={renderer} frame={timeline?previewFrame:live.frame} {hit}
+          busy={!!pending||!current||!canEdit||live.mode!=='OBJECT'} close={()=>creating=false}
+          commit={(tool,params)=>run('create',{tool,params,uid:object!.uid,name:object!.name,stamp:object!.stamp})}/>
+      {/key}
+    {/if}
+    </div>
     {#if proposal&&!live?.guest}
       <div class="sw-line sw-proposal">
         {#if proposals.length>1}
@@ -639,6 +668,12 @@
         {#if proposal.operation.op==='color'}<i style:background={proposal.operation.color}></i>{/if}
         <div class="z-fill"><b>{proposal.actor?actor(proposal.actor):'Agent proposal'} {proposals.length>1?'· '+(index+1)+' of '+proposals.length:''}</b>
           <div>{proposal.description}</div>
+          {#if proposal.operation.op==='create'}
+            <details>
+              <summary>Review structural edit · saves a recovery copy</summary>
+              <code style="overflow-wrap:anywhere">{JSON.stringify(proposal.operation.params,(key,value)=>['token','fingerprint'].includes(key)?undefined:value)}</code>
+            </details>
+          {/if}
           {#if proposal.operation.op==='edit'&&proposal.operation.edit.kind==='keys'}
             <details>
               <summary>Review {proposal.operation.edit.points.length} keys</summary>

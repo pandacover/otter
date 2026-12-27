@@ -26,6 +26,8 @@ view = helper("view")
 merge = helper("merge")
 merge.edits = edits
 incremental = helper("incremental")
+workbench = {name: helper(name) for name in ("modeling", "rigging", "layers", "shader")}
+workbench["layers"].edits = edits
 source_path = os.environ.pop("ZERO_SOURCE_PATH", "") if bpy.app.background else ""
 folder = Path(globals().get("ZERO_LINK") or os.environ.pop("ZERO_BLENDER_LINK"))
 # Only one Blender process can accept this session.
@@ -93,7 +95,7 @@ def record(o, counts=None):
             deltas[uid] = delta
     else:
         deltas.pop(uid, None)
-    return dict(name=o.name, uid=uid, type=o.type, stamp=edits.stamp(o, surface), **pose,
+    return dict(name=o.name, uid=uid, type=o.type, shader=workbench["shader"].preview(o), stamp=edits.stamp(o, surface), **pose,
                 plain=plain and o.is_editable, **surface,
                 vertices=len(o.data.vertices) if o.type == "MESH" else 0,
                 bones=len(o.data.bones) if o.type == "ARMATURE" else 0,
@@ -313,7 +315,27 @@ def execute(cmd):
         obj.select_set(True)
         c.view_layer.objects.active = obj
         return
-    if op in ("edit", "undoEdit"):
+    if op in ("study", "create"):
+        require_idle(c)
+        obj = edits.resolve(cmd)
+        module = workbench.get(cmd.get("tool"))
+        params = cmd.get("params", {})
+        if not module or not isinstance(params, dict):
+            raise ValueError("Unknown creation tool or invalid settings.")
+        dirty.add(obj.session_uid)
+        if op == "study":
+            data = module.inspect(obj, params)
+            data["stamp"] = edits.stamp(obj)
+            return data
+        if cmd.get("actor") != "You" or not obj.is_editable:
+            raise ValueError("Only the scene owner can apply structural edits to local objects.")
+        if cmd.get("stamp") != edits.stamp(obj):
+            raise ValueError("The object changed. Inspect it again before applying.")
+        module.apply(obj, params)
+        c.view_layer.update()
+        if not bpy.app.background and bpy.ops.ed.undo_push.poll():
+            bpy.ops.ed.undo_push(message="Zero • " + cmd["tool"].title())
+    elif op in ("edit", "undoEdit"):
         require_idle(c)
         entry = edits.apply(cmd, check_grant) if op == "edit" else edits.undo(cmd)
         c.view_layer.update()
