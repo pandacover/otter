@@ -72,6 +72,14 @@
 .sw-info .sw-add{margin-top:6px;height:34px;color:#dbe6f9}
 .sw-info .sw-add svg{color:var(--sw-blue)}
 .sw-view{grid-area:view}
+.sw-stage{flex:1;min-height:0;display:flex;position:relative;container-type:inline-size}
+.sw-stage .sw-viewport{min-width:0}
+.sw-stage:has(.sw-creation) .sw-axis{display:none}
+.sw-stage:has(.sw-creation) .sw-tools:not(.sw-gizmo){top:15px;transform:none}
+.studio-work .sw-bar{overflow-x:auto;scrollbar-width:thin}
+@container (max-width:590px){
+  .sw-stage .sw-creation{position:absolute;inset:0 0 0 auto;z-index:3;max-width:92%}
+}
 .studio-work .sw-bar{padding:0 10px;gap:3px;background:#1d2026}
 .sw-bar button{color:#b8bfcc}
 .sw-bar button[aria-pressed=true],.sw-foot button[aria-pressed=true]{background:#353a44;color:#fff}

@@ -210,6 +210,17 @@ fn start_session(
         file("incremental.py"),
         include_bytes!("../../tools/blender/incremental.py"),
     )?;
+    for (name, source) in [
+        (
+            "modeling.py",
+            include_str!("../../tools/blender/modeling.py"),
+        ),
+        ("rigging.py", include_str!("../../tools/blender/rigging.py")),
+        ("layers.py", include_str!("../../tools/blender/layers.py")),
+        ("shader.py", include_str!("../../tools/blender/shader.py")),
+    ] {
+        fs::write(file(name), source)?;
+    }
     fs::write(file("lease"), [])?;
     let id = Uuid::new_v4().to_string();
     let mut response = json!({"phase":"starting","session":id});
@@ -469,6 +480,8 @@ impl Link {
                     | "edit"
                     | "details"
                     | "undoEdit"
+                    | "study"
+                    | "create"
                     | "mergePlan"
                     | "mergeVersion"
                     | "view"
@@ -544,7 +557,10 @@ impl Link {
                     *self.recovery_due.lock().unwrap() = None;
                     return Ok(saved);
                 }
-                if matches!(op.as_str(), "details" | "view" | "diagnose" | "mergePlan") {
+                if matches!(
+                    op.as_str(),
+                    "details" | "view" | "diagnose" | "mergePlan" | "study"
+                ) {
                     let mut result = reply["result"].clone();
                     ensure!(result.is_object(), "Blender returned no inspection data.");
                     if op == "view" {
@@ -671,6 +687,16 @@ fn dispatch(thread: &str, payload: Value) -> Result<Value> {
         return Ok(json!({"phase":"offline"}));
     }
     link.check(thread, payload["session"].as_str().unwrap_or_default())?;
+    if op == "create" {
+        // Structural edits cannot be reversed by restoring a single channel.
+        // Save the whole scene first. Blender checks the exact target again
+        // after the recovery copy, including the tool's own version token.
+        ensure!(
+            serde_json::to_vec(&payload)?.len() <= 7168,
+            "Studio edit too large."
+        );
+        link.checkpoint(&payload, "Before creation edit", true, None)?;
+    }
     if matches!(op, "mergePlan" | "mergeVersion") {
         return link.merge_version(&payload);
     }

@@ -1,11 +1,14 @@
 // @ts-nocheck
 // Lazy-loaded by Studio only. A single WebGL context renders both sides of a comparison.
 import {
+  BufferGeometry, Points, PointsMaterial, Line, LineBasicMaterial, LineLoop,
   AnimationMixer, Box3, Box3Helper, DirectionalLight, GridHelper, HemisphereLight, LoadingManager, LoopOnce,
   Euler, PerspectiveCamera, Quaternion, Raycaster, Scene, TextureLoader, Vector3, WebGLRenderer,
 } from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { anchorPoint, surfaceAnchor } from './anchors.mjs'
+import { motionOverlay } from './motion.mjs'
+import { shaderPreview } from './shader.mjs'
 import { applyMaterials, applyGeometry } from './materials.mjs'
 
 const COMPARE_BYTES = 96 * 1024 * 1024
@@ -88,8 +91,10 @@ async function decode(buffer, timing, frame) {
       model.parents.set(source.name, model.parents.has(source.name) ? null : {node})
   })
   if (seek) {
+    model.frame = frame
     model.seek = n => {
       seek(n)
+      model.frame = n
       for (const group of model.groups) group.moved = true
     }
     for (const clip of animations) for (const track of clip.tracks)
@@ -202,6 +207,28 @@ export function viewport(canvas, pick, stats) {
   outline.material.depthWrite = false
   outline.renderOrder = 1
   scene.add(grid, outline)
+  const motion = motionOverlay(scene)
+  // Keep the cage marker outside the model to exclude it from picking,
+  // bounds and the GLB resource cache. The point list is bounded by Blender.
+  let cage
+  function clearCage(){
+    for (const part of cage?.parts??[]) {
+      part.removeFromParent()
+      part.geometry.dispose()
+      part.material.dispose()
+    }
+    cage=undefined
+  }
+  function updateCage(){
+    if(!cage)return
+    const group=visibleGroup(cage.name)
+    for(const part of cage.parts) {
+      part.visible=!!group&&!draft&&!compare
+      if(!part.visible)continue
+      part.matrix.copy(group.owner.matrixWorld)
+      part.matrixWorldNeedsUpdate=true
+    }
+  }
 
   let current, previous, width = 0, height = 0, requested = 0, generation = 0, disposed = false
   let selected = -1, hidden = new Set(), compare = false, wire = false
@@ -297,6 +324,8 @@ export function viewport(canvas, pick, stats) {
   function render() {
     requested = 0
     if (!current || !width || !height || disposed) return
+    updateCage()
+    motion.update(current, !!(draft||compare), targetMeshes)
     updatePresence()
     const split = draft || compare && previous, w = split ? width / 2 : width
     camera.aspect = w / height
@@ -444,11 +473,25 @@ export function viewport(canvas, pick, stats) {
     }
     if (group) {
       const index = model === current ? group.index : current.names.get(group.name)?.index
-      if (index !== undefined) pick(index)
+      if (index !== undefined) {
+        // Use the bind position for skinned and morphed vertices so the
+        // nearest-element lookup uses Blender's original editable mesh.
+        const anchor=!split&&!group.ambiguous&&surfaceAnchor(group,hit)
+        let local
+        if (anchor) {
+          const p=new Vector3(), v=new Vector3()
+          anchor.face.forEach((idx,i)=>p.addScaledVector(v.fromBufferAttribute(
+            hit.object.geometry.attributes.position,idx),anchor.weights[i]))
+          local={name:group.name,point:[p.x,-p.z,p.y]}
+        }
+        pick(index,local)
+      }
     }
   })
 
   function show(next, keepView) {
+    clearCage()
+    motion.clear()
     toolVersion++
     manipulator?.detach()
     draft = undefined
@@ -499,6 +542,32 @@ export function viewport(canvas, pick, stats) {
     },
     canCompare: () => !!previous,
     canPlay: () => !!current?.seek,
+    cage(name, coords){
+      clearCage()
+      if(!disposed&&coords.length){
+        const points=coords.map(([x,y,z])=>new Vector3(x,z,-y))
+        const style={color:0xffbd53,depthTest:false,depthWrite:false,transparent:true}
+        const geometry=()=>new BufferGeometry().setFromPoints(points)
+        const parts=[new Points(geometry(),new PointsMaterial({...style,size:8,sizeAttenuation:false}))]
+        if(points.length>1){
+          const Edge=points.length===2?Line:LineLoop
+          parts.push(new Edge(geometry(),new LineBasicMaterial(style)))
+        }
+        for(const part of parts){
+          part.matrixAutoUpdate=false
+          part.renderOrder=9
+          scene.add(part)
+        }
+        cage={name,parts}
+      }
+      schedule()
+    },
+    motion(options) { motion.configure(options); schedule() },
+    shader(name, material, graph, commit=false) {
+      const available=shaderPreview(current,name,material,graph,wire,commit)
+      schedule()
+      return available
+    },
     presence(options) {
       overlay = options
       canvas.style.cursor = options?.place ? 'crosshair' : ''
@@ -614,6 +683,8 @@ export function viewport(canvas, pick, stats) {
       generation++
       observer.disconnect()
       events.abort()
+      clearCage()
+      motion.clear()
       manipulator?.dispose()
       cancelAnimationFrame(requested)
       previous?.dispose()

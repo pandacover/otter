@@ -16,7 +16,13 @@ export type Edit =
   | {kind:'modifier';value:'bevel'|'solidify'|'mirror'|'subdivision'|'array'|'decimate'|'smooth'|'wireframe';amount?:number}
   | {kind:'key';value:Vector;channel:Channel;bone?:string;frame:number}
   | {kind:'unkey';channel:Channel;bone?:string;frame:number}
+export type ShaderGraph = {
+  source:'checker'|'gradient'|'noise';a:string;b:string;scale:number;split:number
+  roughness:number;metallic:number;bump:number;linkColor:boolean;linkRoughness:boolean;linkNormal:boolean
+}
+export type CreationTool = 'modeling'|'rigging'|'layers'|'shader'
 export type Item = Partial<Transform> & {
+  shader?:{material:string;graph:ShaderGraph}[]|null
   name:string;uid:number;type:string;vertices:number;bones:number;modifiers:string[];materials:string[]
   stamp?:string;color?:string;plain?:boolean
 }
@@ -48,12 +54,14 @@ export type Reply = Result | {phase:'unchanged'} | {phase:'patch';base:string;re
 export type Proposal = {
   threadId:string;description:string;actor?:string
   operation:Identity & ({op:'frame';frame:number}|{op:'select';uid:number;name:string}|
+    {op:'create';tool:CreationTool;params:Record<string,unknown>;uid:number;name:string;stamp:string}|
     {op:'edit';name:string;uid:number;stamp:string;edit:Edit;label?:string;group?:string;epoch?:string}|
     {op:'color';uid:number;color:string;material:Material})
 }
 export function matches(op:Proposal['operation'], s:Scene|null){
   if(!s || op.ticket!==s.ticket || op.session!==s.session || op.scene!==s.scene || op.file!==s.file)return false
   switch(op.op){
+    case 'create':
     case 'edit':return !!op.stamp && s.objects.some(o=>o.uid===op.uid&&o.name===op.name&&o.stamp===op.stamp)
     case 'select':return s.objects.some(o=>o.uid===op.uid&&o.name===op.name)
     case 'frame':return op.frame>=s.start&&op.frame<=s.end

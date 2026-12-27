@@ -112,6 +112,89 @@ Use the interpolation picker for Bézier, linear or constant interpolation.
 The display shows up to 256 key times per channel. Agents can use `keys`
 to edit up to 32 distinct frames on one channel as one undoable change.
 
+## Creation tools
+
+Connect Blender, choose a mesh or armature in Object Mode and open **Create**
+in the viewport toolbar. Use **Focus viewport** if you need more room. These
+tools work in background and interactive sessions. Each structural edit first
+saves a recovery checkpoint, so disk space and a writable checkpoint directory
+are required. Use a named checkpoint for longer-term recovery. To undo a
+structural edit, open the earlier checkpoint as a branch or use Blender undo
+in an interactive session. Session history still handles individual channel
+edits.
+
+### Mesh and weight paint
+
+Choose **Mesh** and select vertex, edge or face. Click on the surface to find
+the nearest element on the original mesh or inspect an exact index. The
+orange marker shows the original cage, which can differ from the posed or
+modified surface. The inspector shows the local center and vertex indices.
+
+- Move the selection by a local XYZ offset, split an edge at its midpoint or
+  extrude a face along its normal. Recalculate normals or repair by welding
+  nearby vertices, dissolving degenerate edges and deleting isolated vertices.
+  Review boundaries and non-manifold edges separately. Repair does not fill holes.
+- **Weight paint** sets an existing unlocked group's weight. A nonzero radius
+  spreads a dab around the chosen vertex in mesh-local units. Normalization
+  preserves locked weights and fails if no unlocked group can absorb the
+  remainder. Bound meshes use deform bone groups only.
+- Use single-user local meshes under the 150,000 vertex, 400,000 edge and
+  600,000 loop limits. Shape keys block topology changes. Inspect custom
+  normals after changing topology. Applied indices can change after a repair.
+
+### Rig and contact
+
+Choose an armature in the scene selector, then **Rig**. Pick a bone and an
+independent object to drive its tip with IK. Set the chain length and strength.
+FK mutes Studio's IK constraints. Inspect the transition before keying.
+Planting pins the tip at its current world position using an empty and a
+keyed influence range. Include the current frame. Each bone has one managed
+range of 2–3,600 frames. Plant on a single-user action without drivers or NLA
+tracks before moving it into a layer.
+
+Select an unlocked static prop to attach it to an armature bone, with a local
+offset and rotation in degrees. Release preserves its current world transform
+when representable. On a skinned mesh with one armature modifier, toggle
+volume preservation to evaluate joint deformation in Blender.
+
+Select a second mesh for a current-frame contact check. For smaller meshes,
+Studio also tests triangle intersections. Bounds can overlap without contact.
+Separation moves an independent static mesh along a chosen world axis or
+the shortest axis that clears the evaluated bounds. Inspect the result through
+the animation. This is a one-frame correction.
+
+### Motion
+
+Key at least two frames and use **Motion** to push a compatible active action
+to Blender's NLA stack. Adjust influence and blend mode, mute, duplicate or
+remove a simple layer. A duplicate starts muted. Add a location correction
+with start, peak and end frames on axes keyed by an existing Replace layer.
+More complex strips remain read-only. Up to 32 tracks are supported.
+
+With sampled playback, enable onion skins to see earlier and later poses.
+Motion trails sample the visible surface center at up to 49 frames. Inspect
+up to 64 visible mesh primitives at once. Onion skins are limited to 60,000
+vertices and 360,000 indices. Use the frame controls to scrub the result.
+
+### Shader
+
+Select a mesh and choose the material slot to replace. **Shader** builds a new
+Principled material. Choose checker, noise or linear gradient, then adjust
+the two-color ramp and mapping scale. Toggle links to base color, roughness
+and bump. The local GPU preview approximates Blender's noise and bump.
+**Apply shader** assigns a new graph to the object. It does not convert
+arbitrary existing shader networks. Verify the result in Blender before export.
+
+### Agent access
+
+The `zero_blender` tool accepts `study` with a name and a tool from
+`modeling`, `rigging`, `layers` or `shader`. Provide `params` for selections
+such as a bone and its target or a mesh element. Use the returned action
+guide, object stamp and token for a `create` proposal. Include the token and
+action in `params`. Review the parameters in Studio before applying.
+These operations require human review even when Live edits is on. Reinspect
+after a stale result. Do not retry a failed preview without checking Blender.
+
 ## Collaborate with agents
 
 1. Connect Blender and open **Review** in the viewport toolbar. New links
