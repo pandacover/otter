@@ -1,10 +1,9 @@
 <script lang="ts">
   import {
     ArrowUpRight, Check, ChevronRight, CircleAlert, CircleDashed, CircleStop,
-    GitBranch, Network, Pause, Play, Plus, RefreshCw, Send, Unlink
+    GitBranch, Network, Pause, Play, Plus, RefreshCw, Send
   } from 'lucide-svelte'
   import Modal from './Modal.svelte'
-  import Picker from './Picker.svelte'
   import { call, on } from './bridge'
   import { labels, reason, threadLabel, type Thread, type SessionEvent } from './session'
 
@@ -13,14 +12,14 @@
     status:string; runId?:string; permission:string; updated:number; issue?:string
     summary?:string; artifacts?:string[]; blockers?:string[]
   }
-  type Board = {paused:boolean; jobs:Job[]; linked:string[]; parentId?:string}
+  type Board = {paused:boolean; jobs:Job[]; parentId?:string}
   let { thread, threads, openTask }:{
     thread:Thread; threads:Thread[]; openTask:(id:string)=>void
   } = $props()
 
-  let visible=$state(false), page=$state<'tasks'|'access'|'create'>('tasks')
+  let visible=$state(false), page=$state<'tasks'|'create'>('tasks')
   let report=$state.raw<Board>(), pending=$state(false), loading=$state(false)
-  let error=$state(''), fetchError=$state(''), target=$state('')
+  let error=$state(''), fetchError=$state('')
   let title=$state(''), brief=$state(''), paths=$state(''), write=$state(false), after=$state<string[]>([])
   let steering=$state<Record<string,string>>({})
   let lastIntent='', requestId='', revision=0
@@ -29,12 +28,8 @@
   const canEdit=$derived(!thread.plan && !thread.readOnly && !thread.permissionLocked)
   const files=$derived(write && canEdit ? [...new Set(paths.split(/\r?\n/).map(p=>p.trim()).filter(Boolean))] : [])
   const jobs=$derived(report?.jobs ?? [])
-  const linked=$derived(report?.linked ?? [])
   const names=$derived(new Map(jobs.map(j=>[j.id,j.title])))
   const byId=$derived(new Map(threads.map(t=>[t.id,t])))
-  const peers=$derived(threads.filter(t=>t.projectId===thread.projectId && t.id!==current && !t.archived &&
-    t.cwd===thread.cwd && !t.placeholder && !linked.includes(t.id)))
-  const allowed=$derived(peers.find(t=>t.id===target))
   const running=$derived(jobs.filter(j=>j.status==='running').length)
   const queued=$derived(jobs.filter(j=>j.status==='pending').length)
   const blockers=$derived(jobs.filter(j=>['blocked','failed','needsReview'].includes(j.status)).length)
@@ -90,7 +85,7 @@
     if(pending)return
     visible=false
     report=undefined
-    target=error=fetchError=''
+    error=fetchError=''
     page='tasks'
   }
   function visit(id:string){
@@ -113,7 +108,6 @@
         after=[]
         page='tasks'
       }
-      if(action==='link')target=''
     } catch(e){
       error=reason(e)
       dirty=true
@@ -166,7 +160,6 @@
       {#if report}
         <nav class="z-flex" aria-label="Orchestration views">
           <button aria-pressed={page==='tasks'} disabled={pending} onclick={()=>{page='tasks';error=''}}>Tasks <span>{jobs.length}</span></button>
-          <button aria-pressed={page==='access'} disabled={pending} onclick={()=>{page='access';error=''}}>Access <span>{linked.length}</span></button>
           <div class="z-fill"></div>
           {#if page!=='create'}
             <button class="z-primary" disabled={locked} onclick={()=>{page='create';error=''}}><Plus size={15}/>New specialist</button>
@@ -243,25 +236,9 @@
               </div>
             </details>
           {:else}
-            <p class="empty">Create a specialist to delegate work. Independent tasks can run in parallel. Choose prerequisites to pass completed work to the next specialist.</p>
+            <p class="empty">Ask this agent to work with any thread by name, or create a new specialist. Delegated work appears here.</p>
           {/each}
         </div>
-      {:else if page==='access'}
-        <p>Grant access to let this agent read another conversation, send tasks and steer active turns. Only link trusted tasks in this workspace. Revoking access cancels queued delegations. Running work continues.</p>
-        <div class="z-flex">
-          <div class="z-fill">
-            <Picker label="Thread to link" searchable placeholder={peers.length?'Choose a thread…':'No other threads available'}
-              value={target} options={peers.map(t=>({value:t.id,label:threadLabel(t)}))} onchange={v=>target=v} disabled={locked}/>
-          </div>
-          <button class="z-btn" disabled={locked || !allowed} onclick={()=>void act('link',{targetId:target})}>Grant access</button>
-        </div>
-        {#each linked as id (id)}
-          {const peer=$derived(byId.get(id))}
-          <div class="z-flex">
-            <strong class="z-fill z-clip">{peer?threadLabel(peer):'Unavailable thread'}</strong>
-            <button class="z-btn" disabled={pending} onclick={()=>void act('unlink',{targetId:id})}><Unlink size={14}/>Revoke</button>
-          </div>
-        {/each}
       {:else}
         <label>Task title
           <input class="z-field" maxlength="100" placeholder="Review the animation export" bind:value={title} disabled={pending}/>
@@ -286,7 +263,7 @@
             {#each jobs as job (job.id)}
               <label class="z-flex">
                 <input type="checkbox" bind:group={after} value={job.id}
-                  disabled={pending || !after.includes(job.id) && (after.length>=16 || !linked.includes(job.threadId) || !['pending','running','completed'].includes(job.status))}/>
+                  disabled={pending || !after.includes(job.id) && (after.length>=16 || byId.get(job.threadId)?.archived || !['pending','running','completed'].includes(job.status))}/>
                 <span class="z-fill">{job.title}</span>
                 <small>{job.status}</small>
               </label>
