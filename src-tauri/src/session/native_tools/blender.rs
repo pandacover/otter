@@ -38,7 +38,7 @@ pub(super) fn spec() -> Value {
                 "description":"Front, side, top and iso preview geometry. Camera renders the whole scene from its active camera at up to 512 px. Headless only for camera, omit name."},
             "stamp":{"type":"string"},"epoch":{"type":"string"},"apply":{"type":"boolean"},
             "tool":{"type":"string","enum":["modeling","rigging","layers","shader","capture","evaluation"]},
-            "params":{"type":"object","description":"Study accepts optional index/element or bone/target. Evaluation needs target and goal (match or reveal). Capture uses the owner’s extracted motion. For create, use the settings and token from study. No host or routing fields."},
+            "params":{"type":"object","description":"Study accepts optional index/element, sculpt stroke/radius/strength or bone/target. Evaluation needs target and goal (match or reveal). Capture uses the owner’s extracted motion. For create, use the settings and token from study. No host or routing fields."},
             "edit":edit,
             "variants":{"type":"array","minItems":2,"maxItems":4,"items":{
                 "type":"object","additionalProperties":false,"required":["label","edit"],
@@ -133,7 +133,7 @@ enum Tool {
 impl Tool {
     fn actions(&self) -> &'static str {
         match self {
-            Self::Modeling => "move(element,index,delta XYZ), subdivide(index edge), extrude(index face,amount), normals(), repair(distance), weight(index vertex,group,weight,radius,normalize). Element is vertex, edge or face.",
+            Self::Modeling => "move(element,index,delta XYZ), subdivide(index edge), extrude(index face,amount), normals(), repair(distance), weight(index vertex,group,weight,radius,normalize), sculpt(stroke: 1-32 ordered vertex indices, radius: local 0.000001-10000, strength: signed local normal displacement, nonzero magnitude <= radius). Preview sculpt via study with element vertex, index and the same stroke, radius and strength. Element is vertex, edge or face.",
             Self::Rigging => "Study with bone and target. ik(bone,target,chain,strength), fk(bone), plant(bone,chain,start,end), grip(target armature,bone,offset XYZ,rotation degrees XYZ), release(), separate(target mesh,axis,gap), volume(preserved).",
             Self::Layers => "push(), duplicate(index), mix(index,influence,blend,mute), remove(index), offset(name,start,peak,end,value XYZ,optional bone).",
             Self::Capture => "Study the rig after the owner extracts a clip. retarget(start frame,mapping of roles to bones,smoothing 0..0.9,heading degrees).",
@@ -771,6 +771,10 @@ pub(super) async fn execute(app: Option<&AppHandle>, call: &Call, args: Value) -
                 let doc =
                     crate::studio::memory::call(project, &call.thread, "memory", identity).await?;
                 page["projectDirection"] = doc["memory"].clone();
+                if scene["scriptReporter"].is_string() {
+                    page["scriptReporter"] = scene["scriptReporter"].clone();
+                    page["scriptInstructions"] = json!("For external Blender Python on this same saved scene, use import runpy then trace = runpy.run_path(scriptReporter)['attach'](). Report world XYZ via trace(obj, points, kind='brush', radius=radius, detail=label) or trace(obj, bone=name). Finish with trace.close(). Telemetry only.");
+                }
                 add_surface_pins(&mut page, &doc, &filter, pin_offset);
             }
             return Ok(page);

@@ -91,7 +91,7 @@ async fn dispatch(
                 .as_str()
                 .ok_or("Missing task.")?
                 .to_owned();
-            if !matches!(action.as_str(), "status" | "disconnect") {
+            if !matches!(action.as_str(), "status" | "canvasActivity" | "disconnect") {
                 let guests = (action == "collab")
                     .then(|| payload["guests"].as_array())
                     .flatten();

@@ -258,6 +258,41 @@ async fn roundtrip() {
     change["stamp"] = cube(&live)["stamp"].clone();
     change["edit"] = json!({"kind":"location","value":[2,1,0]});
     let moved = agent("modeler", change.clone()).await.unwrap();
+    let mut watch = base.clone();
+    watch["op"] = json!("canvasActivity");
+    let feed = call("modeler", watch.clone()).await.unwrap();
+    let event = feed["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(event["actor"], "modeler");
+    assert_eq!(event["phase"], "applied");
+    assert_eq!(event["before"][0], cube(&live)["location"]);
+    assert_eq!(event["points"][0], json!([2.0, 1.0, 0.0]));
+    watch["revision"] = feed["revision"].clone();
+    assert!(call("modeler", watch.clone()).await.unwrap().is_null());
+    watch["op"] = json!("scriptTrace");
+    watch["enabled"] = json!(true);
+    assert!(call("modeler", watch.clone()).await.is_err());
+    call(owner, watch.clone()).await.unwrap();
+    let status = json!({"op":"status"});
+    let setup = agent(owner, status.clone()).await.unwrap();
+    assert!(agent("modeler", status).await.unwrap()["scriptReporter"].is_null());
+    let script = Path::new(setup["scriptReporter"].as_str().unwrap());
+    let path = script.with_file_name("activity.json");
+    // A script cannot impersonate a collaborator or report a successful Studio edit.
+    let batch = json!({"ticket":s["ticket"], "events":[event]});
+    fs::write(&path, batch.to_string()).unwrap();
+    let mut poll = base.clone();
+    poll["op"] = json!("canvasActivity");
+    let report = call("modeler", poll.clone()).await.unwrap();
+    assert!(report["code"].is_null());
+    let last = report["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["actor"], "Script");
+    assert_eq!(last["phase"], "external");
+    fs::write(&path, b"{").unwrap();
+    let clean = call("modeler", poll).await.unwrap();
+    assert_eq!(clean["events"], feed["events"]);
+    watch["enabled"] = json!(false);
+    call(owner, watch).await.unwrap();
+    assert!(!script.exists());
     assert!(agent("modeler", change.clone())
         .await
         .unwrap_err()

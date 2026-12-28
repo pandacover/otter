@@ -18,6 +18,7 @@ use tauri_plugin_dialog::DialogExt;
 use tempfile::TempDir;
 use uuid::Uuid;
 
+mod activity;
 mod assets;
 mod capture;
 mod checkpoints;
@@ -72,6 +73,7 @@ struct Link {
     pending: Mutex<Option<String>>,
     cache: Mutex<Option<Cache>>,
     collab: Mutex<collab::Collaboration>,
+    feed: Mutex<activity::Feed>,
     godot: Mutex<godot::State>,
     recovery_due: Mutex<Option<Instant>>,
     queue: Arc<tokio::sync::Mutex<()>>,
@@ -222,6 +224,14 @@ fn start_session(
         ("rigging.py", include_str!("../../tools/blender/rigging.py")),
         ("layers.py", include_str!("../../tools/blender/layers.py")),
         ("shader.py", include_str!("../../tools/blender/shader.py")),
+        (
+            "activity.py",
+            include_str!("../../tools/blender/activity.py"),
+        ),
+        (
+            "zero_trace.py",
+            include_str!("../../tools/blender/zero_trace.py"),
+        ),
         ("capture.py", include_str!("../../tools/blender/capture.py")),
         (
             "evaluation.py",
@@ -300,6 +310,7 @@ fn start_session(
         pending: Mutex::new(None),
         cache: Mutex::new(None),
         collab: Mutex::default(),
+        feed: Mutex::default(),
         godot: Mutex::default(),
         recovery_due: Mutex::default(),
         queue: Arc::default(),
@@ -514,6 +525,14 @@ impl Link {
             .map(|actor| self.authorize(actor, &command))
             .transpose()?;
         command["actor"] = json!(agent.unwrap_or("You"));
+        // Attribution is display-only. An approved proposal still executes as the owner.
+        if agent.is_some()
+            || !command["proposalActor"]
+                .as_str()
+                .is_some_and(|id| self.admits(id))
+        {
+            command.as_object_mut().unwrap().remove("proposalActor");
+        }
         if agent.is_none() {
             command.as_object_mut().unwrap().remove("epoch");
         }
@@ -664,6 +683,9 @@ fn dispatch(thread: &str, payload: Value) -> Result<Value> {
         );
         return Ok(json!({"phase":"offline"}));
     };
+    if matches!(op, "canvasActivity" | "scriptTrace") {
+        return link.canvas_activity(thread, &payload);
+    }
     if op == "status" {
         if thread == link.owner {
             return link.status(&payload["revision"], false);

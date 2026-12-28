@@ -33,6 +33,10 @@ impl Collaboration {
         self.grants.guests.iter().any(|id| id == actor)
     }
 
+    pub(super) fn epoch(&self) -> &str {
+        &self.grants.epoch
+    }
+
     pub fn scene(&mut self, ticket: &Value) {
         if self.ticket != *ticket || self.grants.epoch.is_empty() {
             self.ticket = ticket.clone();
@@ -46,9 +50,11 @@ impl Collaboration {
         }
     }
 
-    fn focus(&mut self, actor: &str, cmd: &Value) {
+    fn focus(&mut self, actor: &str, cmd: &Value, proposed: bool) {
         self.presence.retain(|p| p["actor"] != actor);
         self.presence.push(json!({
+            "proposed":proposed,
+            "detail":cmd["params"]["action"].as_str().or(cmd["edit"]["kind"].as_str()).or(cmd["tool"].as_str()),
             "actor":actor, "op":cmd["op"], "uid":cmd["uid"].as_u64().unwrap_or(0),
             "name":cmd["name"].as_str().unwrap_or("Scene"), "angle":cmd["angle"],
             "at":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()
@@ -173,7 +179,7 @@ impl Link {
             );
         }
         state.active = Some(json!({"actor":actor, "name":cmd["name"].as_str().unwrap_or("Scene")}));
-        state.focus(actor, cmd);
+        state.focus(actor, cmd, false);
         Ok(Activity(self))
     }
 }
@@ -198,7 +204,7 @@ pub(crate) fn proposed(actor: &str, cmd: &Value) {
         && cmd["ticket"] == state.ticket
         && (actor == link.owner || state.admits(actor))
     {
-        state.focus(actor, cmd);
+        state.focus(actor, cmd, true);
     }
 }
 
@@ -223,7 +229,11 @@ pub(crate) async fn agent(thread: &str, payload: Value) -> Result<Value, String>
     tokio::task::spawn_blocking(move || -> Result<Value> {
         let _permit = permit;
         let result = if read {
-            link.status(&Value::Null, false)?
+            let mut scene = link.status(&Value::Null, false)?;
+            if actor == link.owner {
+                scene["scriptReporter"] = link.feed.lock().unwrap().reporter(&scene["ticket"]);
+            }
+            scene
         } else {
             ensure!(payload["session"] == link.id, "Session changed.");
             ensure!(

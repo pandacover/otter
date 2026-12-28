@@ -123,7 +123,7 @@ structural edit, open the earlier checkpoint as a branch or use Blender undo
 in an interactive session. Session history still handles individual channel
 edits.
 
-### Mesh and weight paint
+### Mesh, sculpting and weight paint
 
 Choose **Mesh** and select vertex, edge or face. Click on the surface to find
 the nearest element on the original mesh or inspect an exact index. The
@@ -134,6 +134,14 @@ modified surface. The inspector shows the local center and vertex indices.
   extrude a face along its normal. Recalculate normals or repair by welding
   nearby vertices, dissolving degenerate edges and deleting isolated vertices.
   Review boundaries and non-manifold edges separately. Repair does not fill holes.
+- With **Vertex** selected, open **Sculpt brush**. Click points on the mesh
+  or add vertex indices in order, then choose **Preview stroke**. Check the
+  displaced path and affected vertex count before **Apply stroke**. Positive
+  strength raises the surface along the original normals. Negative strength
+  indents it. Both radius and strength use mesh-local units. A wide brush can
+  reach the opposite side of thin geometry. The brush supports up to 32 control
+  points on a mesh without shape keys. Repeated passes within one stroke use
+  the strongest contribution at each vertex.
 - **Weight paint** sets an existing unlocked group's weight. A nonzero radius
   spreads a dab around the chosen vertex in mesh-local units. Normalization
   preserves locked weights and fails if no unlocked group can absorb the
@@ -279,6 +287,53 @@ stops the relay and keeps the generated scene. A new link gets its own folder.
    reloading a file or disconnecting resets history and sharing. Save your work
    before disconnecting. Manual Blender edits and legacy selection, frame
    and material commands are outside this history.
+
+### Watch work on the canvas
+
+Open **Pins and activity** in the lower left. Select a collaborator to follow
+their target. Orbit or pan to take control again. Labels distinguish proposals,
+in-progress operations, successful edits, failures and external reports.
+The cursor glides between sampled targets and follows reported strokes. It
+represents tool activity, not a recording of someone’s mouse. Reduced motion
+skips interpolation. Mesh targets use the original cage, and bone endpoints
+use the sampled pose. Unavailable targets may show only an object box.
+
+Markers expire after 30 seconds. **Show edit trails** keeps completed edits
+and external reports visible at their recorded world positions within a rolling
+window of 64 activity events for this scene session. Positions stay fixed as
+you scrub or change the model. Open **Recent edits** for names and frame
+numbers. Hiding trails leaves the activity history intact.
+
+### Report work from Blender Python
+
+For a script in an already attached Blender window, use
+`trace = bpy.app.driver_namespace["zero_trace"]`. For an independent Blender
+process, the owner can select **Link Python script** in **Pins and activity**.
+Open the same saved file and scene, and paste the two setup lines at the
+start of the script. The owner’s agent can also retrieve the setup path with
+`zero_blender inspect` while this option is enabled. Guests only receive the
+reported activity.
+
+The external helper samples object changes when Blender evaluates the scene.
+For accurate paths or a specific bone, report world coordinates explicitly.
+For example, after the external setup, run the following with a mesh selected.
+
+```python
+import bpy
+
+try:
+    obj = bpy.context.object
+    path = [obj.matrix_world @ v.co for v in obj.data.vertices[:3]]
+    trace(obj, path, kind="brush", radius=0.02, detail="Paint weights")
+finally:
+    trace.close()
+```
+
+Use `trace(rig, bone="Hand.L", detail="Pose")` for a pose bone. Supply 1–64
+points per call. Close only the reporter you attached yourself. **Disconnect
+script** removes its temporary folder. Reconnect after changing scenes.
+A report does not modify the linked model or verify a script’s results.
+Independent processes must opt in. Zero cannot observe arbitrary Python code.
 
 ### Coordinate specialists
 

@@ -6,10 +6,12 @@
 
   const kinds=['vertex','edge','face'] as const
   type Kind=typeof kinds[number]
+  type SculptPreview={affected:number;points:Vector[]}
   type MeshInfo={
     fingerprint:string;index:number;element:Kind;center:Vector;cage:Vector[];members:number[];memberCount:number
     vertices:number;edges:number;faces:number;boundary:number;nonmanifold:number;loose:number
     topology:boolean;customNormals:boolean;groups:string[];weights:Record<string,number>
+    sculpt?:SculptPreview|null
   }
   let {scene,object,inspect,apply,busy,hit,viewport}:{
     viewport:ReturnType<typeof import('./viewport.mjs').viewport>
@@ -20,10 +22,16 @@
   let manual=$state(false), data=$state.raw<MeshInfo>(), error=$state(''), reading=$state(false)
   let delta=$state<Vector>([0,0,0]), amount=$state(0.1), distance=$state(0.0001)
   let group=$state(''), weight=$state(.5), radius=$state(0), normalize=$state(true)
+  let sculpting=$state(false), brushSize=$state(.05), strength=$state(.01), previewing=$state(false)
+  let stroke=$state<{index:number;center:Vector}[]>([])
+  let preview=$state.raw<{key:string;result:SculptPreview}>()
+  const brush=$derived({stroke:stroke.map(p=>p.index),radius:brushSize,strength})
+  const strokeKey=$derived(JSON.stringify([scene.ticket,object.uid,data?.fingerprint,brush]))
+  const proposed=$derived(preview?.key===strokeKey?preview.result:undefined)
   const source=$derived([scene.ticket,object.uid,scene.snapshot].join('/'))
   const name=$derived(object.name)
   const mesh=$derived(object.type==='MESH')
-  const inactive=$derived(busy||reading)
+  const inactive=$derived(busy||reading||previewing)
   const count=$derived(data&&({vertex:data.vertices,edge:data.edges,face:data.faces})[element])
   const current=$derived(data?.index===index&&data?.element===element)
   const valid=(n:number,min:number,max:number)=>Number.isFinite(n)&&n>=min&&n<=max
@@ -32,7 +40,9 @@
   $effect(()=>{
     const view=viewport
     if(!current||!data||reading||busy)return
-    view.cage(name,data.cage)
+    if(sculpting&&element==='vertex'&&stroke.length)
+      view.cage(name,proposed?.points??stroke.map(p=>p.center),false)
+    else view.cage(name,data.cage)
     return ()=>view.cage(name,[])
   })
 
@@ -40,12 +50,31 @@
   // inspections finish before a new selection is sent over the bridge.
   let queue=Promise.resolve()
   let lastHit:typeof hit
+  function addPoint(info:MeshInfo){
+    if(stroke.length<32&&stroke.at(-1)?.index!==info.index)
+      stroke.push({index:info.index,center:info.center})
+  }
+  function previewStroke(){
+    if(inactive||!current||!data)return
+    const key=strokeKey, fingerprint=data.fingerprint
+    const params={element:'vertex',index,...brush}
+    error=''
+    previewing=true
+    queue=queue.then(async()=>{
+      if(key!==strokeKey)return
+      const next=await inspect(params)
+      if(next.fingerprint!==fingerprint||!next.sculpt)
+        throw Error('The mesh changed. Inspect it again before sculpting.')
+      if(strokeKey===key)preview={key,result:next.sculpt}
+    }).catch(e=>{error=reason(e)}).finally(()=>{previewing=false})
+  }
   $effect(()=>{
     source
     reload
     const picked=hit
     const target=element
-    if(picked!==lastHit){manual=false;lastHit=picked}
+    const clicked=picked!==lastHit
+    if(clicked){manual=false;lastHit=picked}
     if(!mesh)return
     const point=!manual&&name===picked?.name?picked.point:undefined
     let stale=false
@@ -55,6 +84,8 @@
       if(stale)return
       const next=await inspect({element:target,index,point})
       if(stale)return
+      if(data?.fingerprint!==next.fingerprint){stroke=[];preview=undefined}
+      if(clicked&&point&&sculpting&&target==='vertex'&&next.topology)addPoint(next)
       data=next
       index=next.index
       if(!next.groups.includes(group))group=next.groups.find(g=>Object.hasOwn(next.weights,g))??next.groups[0]??''
@@ -71,6 +102,7 @@
     error=''
     try{
       await apply({action,element,index,fingerprint:data.fingerprint,...options})
+      if(action==='sculpt'){stroke=[];preview=undefined}
       if(action==='move')delta=[0,0,0]
       // Connectivity changes can invalidate an index, even on the same object.
       if(['repair','subdivide','extrude'].includes(action)){manual=true;index=0}
@@ -127,6 +159,29 @@
         <p>Use Blender for geometry edits on meshes with shape keys.</p>
       {/if}
       {#if element==='vertex'}
+        {#if data.topology}
+          <details bind:open={sculpting}>
+            <summary>Sculpt brush</summary>
+            <p>Click the mesh to extend the stroke. Use positive strength to raise the surface or negative to indent it. Both values use local units.</p>
+            <div class="row">
+              <label>Radius<input type="number" min="0.000001" max="10000" step="any" bind:value={brushSize}/></label>
+              <label>Strength<input type="number" min={-brushSize} max={brushSize} step="any" bind:value={strength}/></label>
+            </div>
+            <div class="row">
+              <button class="sw-btn" disabled={inactive||stroke.length>=32||stroke.at(-1)?.index===index}
+                onclick={()=>data&&addPoint(data)}>Add #{index}</button>
+              <button class="sw-btn" disabled={inactive||!stroke.length} onclick={()=>stroke.pop()}>Undo point</button>
+              <button class="sw-btn" disabled={inactive||!stroke.length} onclick={()=>stroke=[]}>Clear</button>
+            </div>
+            <p>{stroke.length}/32 points{proposed?' · '+proposed.affected+' vertices · Previewing displaced path':''}</p>
+            {#if proposed}
+              <button class="sw-primary" disabled={inactive} onclick={()=>change('sculpt',brush)}>Apply stroke</button>
+            {:else}
+              <button class="sw-btn" disabled={inactive||!stroke.length||!strength||!valid(brushSize,1e-6,10000)||!valid(strength,-brushSize,brushSize)}
+                onclick={previewStroke}>{previewing?'Calculating…':'Preview stroke'}</button>
+            {/if}
+          </details>
+        {/if}
         <details>
           <summary>Weight paint</summary>
           {#if data.groups.length}

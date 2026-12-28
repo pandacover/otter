@@ -28,7 +28,13 @@ export type Item = Partial<Transform> & {
 }
 export type Task = {id:string;title:string}
 export type Assignment = {task:string;role:string;objects:number[]}
-export type Presence = {actor:string;uid:number;name:string;op:string;angle?:string;at:number}
+export type Trace = {
+  id:string; actor:string; at:number; frame:number; name:string; detail:string
+  kind:'vertex'|'edge'|'face'|'brush'|'bone'|'cursor'|'object'
+  points:number[][]; before?:number[][]; radius?:number
+  phase:'inspect'|'working'|'applied'|'failed'|'external'
+}
+export type Presence = {proposed?:boolean;detail?:string;actor:string;uid:number;name:string;op:string;angle?:string;at:number}
 export type Pin = {id:string;author:string;marker?:number;worldAtCapture?:Vector;scene:string;file:string;name:string;uid:number;part:number;triangle:number;face:Vector;weights:Vector;vertices:number;frame:number;text:string}
 export type Notes = {revision:string;memory:string;pinRevision:string;pins:Pin[]}
 export type Collab = {presence?:Presence[];assignments?:Assignment[];live:boolean;guests:string[];protected:number[];epoch:string;active?:{actor:string;name:string}}

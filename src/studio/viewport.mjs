@@ -1,4 +1,5 @@
 // @ts-nocheck
+import { activity } from './activity.mjs'
 // Lazy-loaded by Studio only. A single WebGL context renders both sides of a comparison.
 import {
   BufferGeometry, Points, PointsMaterial, Line, LineBasicMaterial, LineLoop,
@@ -238,7 +239,10 @@ export function viewport(canvas, pick, stats) {
   const target = new Vector3(), fitSize = new Vector3()
   let extent = 0
   let yaw = .395, pitch = .17, zoom = 1, drag
-  let overlay, tracking
+  const trace = activity(scene)
+  const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')
+  const traceVisible = name => !hidden.has(name)
+  let overlay, tracking, transition
   const boxes = [], point = new Vector3(), meshBox = new Box3()
 
   function visibleGroup(name) {
@@ -255,10 +259,36 @@ export function viewport(canvas, pick, stats) {
     }
     return parent.meshes
   }
+  function followTarget(agent, box) {
+    if (drag || manipulator?.dragging()) { transition = undefined; return }
+    if (tracking?.actor !== agent.actor || tracking?.name !== agent.name || tracking?.angle !== agent.angle) {
+      const from = {target:target.clone(), size:fitSize.clone(), yaw, pitch, zoom}
+      // Match Blender view.py's inspection directions in glTF Y-up space.
+      const angle = {front:[0,0],side:[Math.PI/2,0],top:[0,1.565],
+        iso:[Math.atan2(1,2), Math.atan2(1,Math.sqrt(5))]}[agent.angle]
+      if (angle) [yaw,pitch] = angle
+      fit(box)
+      const turn = yaw - from.yaw
+      transition = {from, size:fitSize.clone(), pitch, turn:Math.atan2(Math.sin(turn),Math.cos(turn)), start:performance.now()}
+    }
+    box.getCenter(target)
+    if (!transition) return
+    const {from,size,turn,start} = transition
+    const t = reduced?.matches ? 1 : Math.min(1,(performance.now()-start)/340)
+    const eased = t*t*(3-2*t)
+    target.lerp(from.target,1-eased)
+    fitSize.lerpVectors(from.size,size,eased)
+    yaw = from.yaw + turn*eased
+    pitch = from.pitch + (transition.pitch-from.pitch)*eased
+    zoom = from.zoom + (1-from.zoom)*eased
+    if (t<1) schedule()
+    else transition = undefined
+  }
+
   function updatePresence() {
     // Keep a bounded pool, so polling never allocates new GL resources.
     for (const box of boxes) if (box) box.visible = false
-    if (!overlay || draft || compare) { tracking = undefined; return }
+    if (!overlay || draft || compare) { tracking = transition = undefined; return }
     let following
     for (const [index, agent] of overlay.agents.entries()) {
       const meshes = targetMeshes(agent.name)
@@ -282,17 +312,12 @@ export function viewport(canvas, pick, stats) {
       }
       if (box.box.isEmpty()) continue
       box.visible = true
-      if (agent.actor === overlay.follow) following = agent
-      if (agent === following && !drag && !manipulator?.dragging()) {
-        if (tracking?.actor !== agent.actor || tracking?.name !== agent.name || tracking?.angle !== agent.angle) {
-          // Match Blender view.py's inspection directions in glTF Y-up space.
-          const angle = {front:[0,0],side:[Math.PI/2,0],top:[0,1.565],
-            iso:[Math.atan2(1,2), Math.atan2(1,Math.sqrt(5))]}[agent.angle]
-          if (angle) [yaw,pitch] = angle
-          fit(box.box)
-        } else box.box.getCenter(target)
+      if (agent.actor === overlay.follow) {
+        following = agent
+        followTarget(agent, box.box)
       }
     }
+    if (!following) transition = undefined
     tracking = following
   }
 
@@ -305,8 +330,11 @@ export function viewport(canvas, pick, stats) {
     }
     overlay.agents.forEach((agent,i) => {
       const box = boxes[i]
-      if (box?.visible) box.box.getCenter(point)
-      project(agent.actor, box?.visible)
+      const event = agent.recorded && trace.current(agent.actor)
+      const exact = event && trace.position(agent.actor, point)
+      if (!exact && box?.visible) box.box.getCenter(point)
+      project(agent.actor, exact || box?.visible)
+      if (exact) overlay.describe(agent.actor, event)
     })
     for (const pin of overlay.pins)
       project('pin-'+pin.id, anchorPoint(visibleGroup(pin.name), pin, point))
@@ -340,6 +368,8 @@ export function viewport(canvas, pick, stats) {
     camera.position.set(Math.sin(yaw)*Math.cos(pitch), Math.sin(pitch), Math.cos(yaw)*Math.cos(pitch))
       .multiplyScalar(distance).add(target)
     camera.lookAt(target)
+    if (trace.draw(camera, Date.now(), !!overlay && !draft && !compare,
+        overlay?.trails, reduced?.matches, traceVisible)) schedule()
     const selection = current.groups[selected]
     renderer.setScissorTest(!!split)
     if (draft) {
@@ -406,6 +436,7 @@ export function viewport(canvas, pick, stats) {
     fitSize.set(fitSize.x * 1.1, fitSize.y * .74, 0)
   }
   function scale(by) {
+    transition = undefined
     zoom = Math.max(.04, Math.min(150, zoom * by))
     schedule()
   }
@@ -543,7 +574,7 @@ export function viewport(canvas, pick, stats) {
     },
     canCompare: () => !!previous,
     canPlay: () => !!current?.seek,
-    cage(name, coords){
+    cage(name, coords, closed=true){
       clearCage()
       if(!disposed&&coords.length){
         const points=coords.map(([x,y,z])=>new Vector3(x,z,-y))
@@ -551,7 +582,7 @@ export function viewport(canvas, pick, stats) {
         const geometry=()=>new BufferGeometry().setFromPoints(points)
         const parts=[new Points(geometry(),new PointsMaterial({...style,size:8,sizeAttenuation:false}))]
         if(points.length>1){
-          const Edge=points.length===2?Line:LineLoop
+          const Edge=points.length===2||!closed?Line:LineLoop
           parts.push(new Edge(geometry(),new LineBasicMaterial(style)))
         }
         for(const part of parts){
@@ -570,6 +601,7 @@ export function viewport(canvas, pick, stats) {
       return available
     },
     presence(options) {
+      if (overlay?.events !== options?.events) trace.update(options?.events ?? [])
       overlay = options
       canvas.style.cursor = options?.place ? 'crosshair' : ''
       schedule()
@@ -690,6 +722,7 @@ export function viewport(canvas, pick, stats) {
     destroy() {
       if (disposed) return
       disposed = true
+      trace.dispose()
       generation++
       observer.disconnect()
       events.abort()
