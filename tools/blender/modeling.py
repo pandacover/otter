@@ -2,12 +2,14 @@
 from array import array
 from collections import defaultdict
 import hashlib
+import math
 
 import bmesh
 import bpy
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 from mathutils.geometry import intersect_point_line
+from mathutils.kdtree import KDTree
 
 
 def number(value, low, high):
@@ -83,9 +85,74 @@ def selection(bm, kind, index, point=None):
     return elements[index]
 
 
+def sculpt_plan(mesh, params):
+    """Sample an open stroke once, always using the undeformed surface."""
+    stroke = params.get("stroke")
+    vertices = mesh.vertices
+    if mesh.shape_keys:
+        raise ValueError("Use Blender to preserve shape keys on this mesh.")
+    if (not isinstance(stroke, list) or not 1 <= len(stroke) <= 32
+            or any(type(i) is not int or not 0 <= i < len(vertices) for i in stroke)):
+        raise ValueError("Choose 1–32 vertices for the brush path.")
+    radius = number(params.get("radius"), 1e-6, 10000)
+    strength = number(params.get("strength"), -radius, radius)
+    if not strength:
+        raise ValueError("Choose a nonzero brush displacement.")
+
+    # Quarter-radius spacing keeps the falloff smooth between picked vertices.
+    # Taking the nearest dab avoids overpainting crossings and repeated clicks.
+    dabs = [vertices[stroke[0]].co.copy()]
+    for index in stroke[1:]:
+        start, end = dabs[-1], vertices[index].co
+        steps = math.ceil((end - start).length * 4 / radius)
+        if len(dabs) + steps > 2048:
+            raise ValueError("Shorten this stroke or increase its radius.")
+        dabs.extend(start.lerp(end, i / steps) for i in range(1, steps + 1))
+    tree = KDTree(len(dabs))
+    for i, point in enumerate(dabs):
+        tree.insert(point, i)
+    tree.balance()
+    plan = {}
+    for v in vertices:
+        distance = tree.find(v.co)[2]
+        if distance >= radius or v.normal.length_squared < 1e-10:
+            continue
+        t = 1 - distance / radius
+        target = v.co + v.normal * (strength * t * t * (3 - 2 * t))
+        if target != v.co:
+            plan[v.index] = target
+            if len(plan) > 32768:
+                raise ValueError("Reduce the radius to affect fewer vertices.")
+    if not plan:
+        raise ValueError("This stroke moves no vertices. Choose a surface with normals.")
+    return plan
+
+
+def sculpt(mesh, params):
+    plan = sculpt_plan(mesh, params)
+    original = array("f", [0]) * (3 * len(mesh.vertices))
+    mesh.vertices.foreach_get("co", original)
+    updated = original[:]
+    for i, (x, y, z) in plan.items():
+        updated[i*3], updated[i*3+1], updated[i*3+2] = x, y, z
+    try:
+        mesh.vertices.foreach_set("co", updated)
+        mesh.update()
+    except Exception:
+        mesh.vertices.foreach_set("co", original)
+        mesh.update()
+        raise
+
+
 def inspect(obj, params):
     token = fingerprint(obj)
     kind = params.get("element", "vertex")
+    preview = None
+    if "stroke" in params:
+        plan = sculpt_plan(obj.data, params)
+        preview = dict(affected=len(plan), points=[
+            list(plan.get(i, obj.data.vertices[i].co)) for i in params["stroke"]
+        ])
     bm = bmesh.new(use_operators=False)
     try:
         bm.from_mesh(obj.data)
@@ -97,7 +164,7 @@ def inspect(obj, params):
         if kind == "vertex":
             assigned = {entry.group: entry.weight for entry in obj.data.vertices[item.index].groups}
             weights = {g.name: assigned[g.index] for g in paint if g.index in assigned}
-        return dict(token=token, fingerprint=token, element=kind, index=item.index, center=list(center),
+        return dict(token=token, fingerprint=token, sculpt=preview, element=kind, index=item.index, center=list(center),
                     vertices=len(bm.verts), edges=len(bm.edges), faces=len(bm.faces),
                     cage=[list(v.co) for v in vertices] if len(vertices) <= 64 else [list(center)],
                     members=[v.index for v in vertices[:64]], memberCount=len(vertices),
@@ -181,6 +248,8 @@ def apply(obj, params):
     action, index = params.get("action"), params.get("index")
     if action == "weight":
         return paint(obj, params)
+    if action == "sculpt":
+        return sculpt(mesh, params)
     if mesh.shape_keys:
         raise ValueError("Use Blender to preserve shape keys on this mesh.")
     bm = bmesh.new()

@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onDestroy } from 'svelte'
   import { Crosshair, MapPin, MessageSquarePlus, MousePointer2, Trash2, X } from 'lucide-svelte'
-  import type { Pin, Scene } from './scene'
+  import { call } from '../bridge'
+  import type { Pin, Scene, Trace } from './scene'
   import type { viewport as createViewport } from './viewport.mjs'
 
   let { scene, viewport, pins, onpins, threadId, actor, frame, seek, compose, notify, writable, prepare, ready=true }:{
@@ -18,12 +19,59 @@
   // The parent publishes the saved pin before the save promise resolves.
   const markers=$derived(draft&&!scoped.some(pin=>pin.id===draft?.id)?[...scoped,draft]:scoped)
   const members=$derived([scene.owner??threadId,...(scene.collab?.guests??[])])
+  type Feed={revision:string;events:Trace[];code?:string}
+  let feed=$state.raw<Feed>(), trails=$state(true), connecting=$state(false)
   let now=$state(Date.now())
+  const identity=$derived({threadId,session:scene.session,ticket:scene.ticket,file:scene.file,scene:scene.scene})
+  const color=(id:string)=>id==='Script'?'#a3dfff':id==='Blender'?'#ffbf96':id==='You'?'#f8d883':
+    palette[Math.max(0,members.indexOf(id))%palette.length]
+  const events=$derived((feed?.events??[]).map(e=>({...e,color:color(e.actor)})))
+  const history=$derived(events.filter(e=>e.phase==='applied'||e.phase==='external').slice(-6).reverse())
+  function caption(e:Trace){
+    const phase={inspect:'Inspecting',working:'Working',applied:'Applied',failed:'Failed',external:'Reported'}[e.phase]
+    return (e.phase==='inspect'?e.detail:phase+' · '+e.detail)+' · '+e.name
+  }
+  // Keyed by the scene ticket. Keep a single request in flight and sleep
+  // while hidden. A late poll cannot undo a more recent script toggle.
+  $effect(()=>{
+    const key=scene.ticket
+    let stopped=false, timer:number
+    async function poll(){
+      if(stopped||key!==scene.ticket)return
+      if(!document.hidden&&!connecting){
+        const previous=feed
+        try{
+          const next=await call<Feed|null>('studio','canvasActivity',{...identity,revision:previous?.revision})
+          if(!stopped&&next&&previous===feed)feed=next
+        }catch{/* The Studio status monitor handles disconnects. */}
+      }
+      if(!stopped)timer=window.setTimeout(poll,document.hidden?1000:agents.length||feed?.code?180:420)
+    }
+    timer=window.setTimeout(poll,0)
+    return ()=>{stopped=true;clearTimeout(timer)}
+  })
+  async function script(enabled:boolean){
+    connecting=true
+    try {
+      feed=await call<Feed>('studio','scriptTrace',{...identity,enabled})
+    } catch(e){notify(String(e))}
+    finally{connecting=false}
+  }
   const agents=$derived.by(()=>{
     const since=Math.max(now,Date.now())-30000
-    return (scene.collab?.presence??[]).filter(a=>a.at>since).map(a=>({
-      ...a,color:palette[Math.max(0,members.indexOf(a.actor))%palette.length],
-    }))
+    const list=new Map<string,{actor:string;name:string;angle?:string;at:number;color:string;recorded:boolean;label:string}>()
+    for(const a of scene.collab?.presence??[]){
+      if(a.at<=since)continue
+      const label=[a.proposed?'Proposed':'',a.detail||a.op,a.name,a.angle].filter(Boolean).join(' · ')
+      list.set(a.actor,{...a,color:color(a.actor),recorded:false,label})
+    }
+    for(const e of events){
+      const prior=list.get(e.actor)
+      if(e.at<=since||prior&&prior.at>e.at)continue
+      const angle=prior?.name===e.name?prior.angle:undefined
+      list.set(e.actor,{...e,angle,label:caption(e),recorded:true})
+    }
+    return [...list.values()]
   })
   $effect(()=>{
     const list=agents
@@ -33,7 +81,7 @@
     return ()=>clearTimeout(timer)
   })
   $effect(()=>{
-    if (follow&&!members.includes(follow)) follow=''
+    if (follow&&!agents.some(a=>a.actor===follow)) follow=''
   })
 
   // Project into the existing DOM nodes. Camera motion and playback never
@@ -51,9 +99,16 @@
     node.style.visibility=visible?'visible':'hidden'
     if (visible) node.style.transform='translate3d('+x.toFixed(1)+'px,'+y.toFixed(1)+'px,0)'
   }
+  function describe(key:string,event:Trace){
+    const node=labels.get(key)?.querySelector('small')
+    if(node&&node.dataset.event!==event.id){
+      node.dataset.event=event.id
+      node.textContent=caption(event)
+    }
+  }
   function navigate(){follow=''}
   $effect(()=>{
-    viewport?.presence?.(ready?{agents,pins:markers,follow,position,navigate,place:placing?place:undefined}:null)
+    viewport?.presence?.(ready?{agents,events,trails,describe,pins:markers,follow,position,navigate,place:placing?place:undefined}:null)
   })
   onDestroy(()=>viewport?.presence?.(null))
 
@@ -105,10 +160,10 @@
   <div class={['markers',{placing}]}>
     {#each agents as a,i (a.actor)}
       <button class="cursor" {@attach label(a.actor)} style:--tint={a.color}
-        style:--offset={agents.slice(0,i).filter(b=>b.name===a.name).length*23+'px'}
+        style:--offset={agents.slice(0,i).filter(b=>b.name===a.name).length*42+'px'}
         title={'Follow '+actor(a.actor)+' · '+a.name} aria-pressed={follow===a.actor}
         onclick={()=>track(a.actor)} disabled={saving||!!draft}>
-        <MousePointer2/><span class="z-clip">{actor(a.actor)}</span>
+        <MousePointer2/><span class="z-clip">{actor(a.actor)}<small class="z-clip">{a.label}</small></span>
       </button>
     {/each}
     {#each markers as pin,i (pin.id)}
@@ -150,9 +205,31 @@
           <button class="row" title={'Follow '+actor(a.actor)} aria-pressed={follow===a.actor}
             onclick={()=>track(a.actor)}>
             <i style:color={a.color}><Crosshair/></i>
-            <span class="z-clip">{actor(a.actor)} · {a.op} {a.name} {a.angle??''}</span>
+            <span class="z-clip">{actor(a.actor)} · {a.label}</span>
           </button>
         {/each}
+        <label class="sw-line row"><input type="checkbox" bind:checked={trails}/> Show edit trails</label>
+        {#if history.length}
+          <details class="entry">
+            <summary>Recent edits</summary>
+            {#each history as item}
+              <div class="record"><small style:color={item.color}>{actor(item.actor)} · Frame {item.frame}</small>
+                <div>{caption(item)}</div>
+              </div>
+            {/each}
+          </details>
+        {/if}
+        {#if !scene.guest}
+          {#if feed?.code}
+            <div class="entry">
+              <small>The task agent can now find this setup via inspect. For your own script, start with this same saved scene open and call trace.close() when done.</small>
+              <textarea readonly rows="4" aria-label="Python setup" value={feed.code} onfocus={e=>e.currentTarget.select()}></textarea>
+              <button class="sw-btn" disabled={connecting} onclick={()=>script(false)}>Disconnect script</button>
+            </div>
+          {:else}
+            <button class="sw-btn row" disabled={connecting} onclick={()=>script(true)}>Link Python script</button>
+          {/if}
+        {/if}
         <button class="sw-btn row" disabled={!writable||!ready||saving} onclick={start}><MapPin/>Place surface pin</button>
       {/if}
       {#each scoped as pin,i (pin.id)}
@@ -181,10 +258,13 @@
   .markers .pin{background:#ffda9a;color:#301e09;border:2px solid #fff7ed;border-radius:50%;font-size:11px;font-weight:700;
     width:23px;min-height:23px;padding:0;margin:-11px;box-shadow:0 2px 5px #14100877}
   .markers .pin:enabled:hover,.markers .pin[aria-pressed=true]{background:#fff;color:#261d0f;border-color:#e8a332}
-  .markers .cursor{padding:0;gap:0;align-items:start;max-width:134px;min-height:0;margin-top:var(--offset);color:var(--tint)}
+  .markers .cursor{padding:0;gap:0;align-items:start;max-width:220px;min-height:0;margin-top:var(--offset);color:var(--tint)}
   .markers .cursor:enabled:hover{background:none}
   .cursor :global(svg){fill:var(--tint);stroke:#21252f;filter:drop-shadow(0 1px 2px #0006)}
   .cursor span{margin:12px 0 0 -4px;padding:3px 6px;border-radius:0 6px 6px;background:var(--tint);color:#171a20;font-size:11px}
+  .cursor small{display:block;font-size:10px;opacity:.86}
+  .record{margin:6px 0}
+  summary{cursor:pointer}
   .cursor[aria-pressed=true] span{outline:2px solid white}
   .dock{position:absolute;bottom:12px;left:12px;max-width:calc(100% - 24px);padding:3px 5px;
     background:#15191fea;border:1px solid var(--sw-line);border-radius:10px;font-size:12px}

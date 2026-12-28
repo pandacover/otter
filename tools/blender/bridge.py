@@ -26,6 +26,9 @@ view = helper("view")
 merge = helper("merge")
 merge.edits = edits
 incremental = helper("incremental")
+activity = helper("activity")
+zero_trace = helper("zero_trace")
+recorder = None
 workbench = {name: helper(name) for name in ("modeling", "rigging", "layers", "shader", "evaluation", "capture")}
 workbench["layers"].edits = edits
 workbench["evaluation"].view = view
@@ -107,12 +110,16 @@ def record(o, counts=None):
 
 
 def state(refresh=False):
-    global catalog, catalog_key, catalog_time, catalog_frame, layer, snapshot, ticket, indices
+    global catalog, catalog_key, catalog_time, catalog_frame, layer, snapshot, ticket, indices, recorder
     c = bpy.context
     identity = (c.scene.session_uid, c.view_layer.as_pointer())
     if layer != identity:
         layer = identity
         ticket = uuid.uuid4().hex
+        if recorder:
+            recorder.close()
+        recorder = zero_trace.Recorder(folder, ticket)
+        bpy.app.driver_namespace["zero_trace"] = recorder
         snapshot = ""
         edits.history.clear()
         baseline.clear()
@@ -386,6 +393,10 @@ def on_load(_):
 
 
 def detach():
+    if recorder:
+        recorder.close()
+        if bpy.app.driver_namespace.get("zero_trace") is recorder:
+            del bpy.app.driver_namespace["zero_trace"]
     for handlers, fn in ((bpy.app.handlers.load_post, on_load),
                          (bpy.app.handlers.depsgraph_update_post, changed)):
         if fn in handlers:
@@ -398,6 +409,8 @@ def tick():
         if not folder.exists() or (folder / "stop").exists() or time.time() - (folder / "lease").stat().st_mtime > 90:
             detach()
             return None
+        if recorder and recorder.pending:
+            recorder.flush()
         request = folder / "request.json"
         if request.exists():
             cmd = json.loads(request.read_text(encoding="utf-8"))
@@ -405,14 +418,30 @@ def tick():
             if cmd["id"] != last_id:
                 last_id = cmd["id"]
                 error = ""
-                result = None
+                result = before = None
                 try:
                     if time.time() > cmd["until"]:
                         raise ValueError("Request expired before Blender received it.")
+                    if recorder and cmd.get("ticket") == ticket:
+                        before = activity.sample(cmd)
+                        if before and cmd["op"] in ("create", "edit"):
+                            recorder.emit(cmd.get("proposalActor") or cmd.get("actor", "You"),
+                                          cmd["name"], "working", before)
                     result = execute(cmd)
                 except Exception as exc:
                     error = str(exc)
                 updated = state(refresh=bool(error) or snapshot == last_id)
+                if (recorder and cmd.get("ticket") == ticket and cmd.get("name")
+                        and not (cmd.get("actor") == "You" and cmd["op"] == "details")):
+                    # New topology may reuse indices for unrelated elements.
+                    params = cmd.get("params")
+                    topology = isinstance(params, dict) and params.get("action") in ("extrude", "subdivide", "repair")
+                    phase = "applied" if cmd["op"] in ("edit", "create", "color") else "inspect"
+                    if error:
+                        phase = "failed"
+                    sample = before if error or topology else activity.sample(cmd, result) or before
+                    recorder.emit(cmd.get("proposalActor") or cmd.get("actor", "You"), cmd["name"], phase, sample,
+                                  before if phase == "applied" else None)
                 # Inspection requests usually leave the catalog untouched. Keep
                 # its revision stable so viewers don't reload it for each query.
                 if updated != last_state:

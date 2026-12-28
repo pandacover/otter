@@ -49,7 +49,7 @@
   const candidates=$derived(tasks.filter(t=>t.id!==threadId))
   const names=$derived(new Map(candidates.map(t=>[t.id,t.title])))
   function actor(id:string){
-    return id==='You'?'You':id===threadId?'Task agent':names.get(id)??'Shared task '+id.slice(0,8)
+    return id==='You'||id==='Blender'||id==='Script'?id:id===threadId?'Task agent':names.get(id)??'Shared task '+id.slice(0,8)
   }
   let notes=$state.raw<Notes>(), editingMemory=$state(false), direction=$state(''), saving=$state(false)
   const pins=$derived(notes?.pins??[])
@@ -423,7 +423,7 @@
         const bytes=await (await import('./sample.mjs')).sampleBytes(color)
         if(disposed)return
         result=await invoke<Reply>('studio_sample',bytes,{headers:{'x-zero-thread':threadId}})
-      }else result=await service(op,{...args(),...extra})
+      }else result=await service(op,{...args(),...extra,proposalActor:suggestion?.actor})
       if(suggestion){
         preview=false
         const op=suggestion.operation
