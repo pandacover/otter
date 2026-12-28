@@ -22,6 +22,44 @@ const LIMIT: usize = 64 * 1024;
 const LOST: &str =
     "PowerShell stopped responding. Effects unknown. Inspect the workspace before retrying.";
 
+// CREATE_NO_WINDOW covers PowerShell itself, not programs started by a script.
+// Supply a default, preserving explicit styles and the mutually exclusive
+// -NoNewWindow switch. This preference lives only in the agent process.
+const LAUNCH_DEFAULTS: &str = r#"$PSDefaultParameterValues['Start-Process:WindowStyle'] = {
+    if ($args[0].BoundParameters -notcontains 'NoNewWindow') { 'Hidden' }
+}
+"#;
+
+fn encoded(script: &str) -> String {
+    // A one-shot script can have a mandatory PowerShell prolog. Never
+    // invalidate a using statement or turn a param block into a command.
+    let first = script
+        .lines()
+        .map(str::trim_start)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .unwrap_or_default();
+    let prolog = first
+        .trim_start_matches('[')
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or_default();
+    let defaults = if prolog.eq_ignore_ascii_case("CmdletBinding")
+        || first.starts_with("<#")
+        || prolog.eq_ignore_ascii_case("using")
+        || prolog.eq_ignore_ascii_case("param")
+    {
+        ""
+    } else {
+        LAUNCH_DEFAULTS
+    };
+    let bytes: Vec<_> = defaults
+        .encode_utf16()
+        .chain(script.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    STANDARD.encode(bytes)
+}
+
 // The command is a UTF-8 payload, never interpolated into PowerShell source.
 // Run in a local scope and restore the working directory for every request.
 // A random trailer separates ordinary output from the final exit status.
@@ -74,7 +112,7 @@ while ($null -ne ($frame = $reader.ReadLine())) {
 pub(super) fn spec() -> Value {
     json!({
         "type":"function","name":"zero_shell",
-        "description":"Run one foreground Windows PowerShell 5.1 command at the workspace root. Use zero_read and zero_search for files. Quote literal patterns with single quotes, use -LiteralPath and rg -g for wildcards. Sandboxed calls run separately with a 45 s maximum. Full access can reuse PowerShell within a turn. No profiles, services, interactive input or guaranteed state between calls. Check exitCode. Output limited to 64 KiB.",
+        "description":"Run one noninteractive Windows PowerShell 5.1 command at the workspace root. Keep tools headless. Start-Process defaults to a hidden window. Use zero_read and zero_search for files. Quote literal patterns with single quotes, use -LiteralPath and rg -g for wildcards. Sandboxed calls run separately with a 45 s maximum. Full access can reuse PowerShell within a turn. No profiles, services, interactive input or guaranteed state between calls. Check exitCode. Output limited to 64 KiB.",
         "inputSchema":{
             "type":"object","additionalProperties":false,"required":["command"],
             "properties":{
@@ -121,7 +159,6 @@ impl Worker {
         }
         let mut exe = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Missing SystemRoot.")?);
         exe.push("System32/WindowsPowerShell/v1.0/powershell.exe");
-        let script: Vec<_> = LOOP.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let mut command = Command::new(exe);
         command
             .current_dir(&cwd)
@@ -129,9 +166,11 @@ impl Worker {
                 "-NoLogo",
                 "-NoProfile",
                 "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
                 "-EncodedCommand",
             ])
-            .arg(STANDARD.encode(script));
+            .arg(encoded(LOOP));
         let mut process = protocol::spawn(command)
             .map_err(|_| "Unable to start a supervised PowerShell process.")?;
         let output = BufReader::new(
@@ -243,8 +282,8 @@ async fn capture(mut pipe: impl tokio::io::AsyncRead + Unpin) -> std::io::Result
 }
 
 // ConstrainedLanguage blocks the .NET calls used by the persistent worker.
-// The restricted process executes exactly one script, with no wrapper or
-// interpolation. Dropping the future also closes its kill-on-close job.
+// The restricted process executes one script after the static launch defaults.
+// Dropping the future also closes its kill-on-close job.
 pub(super) async fn restricted(root: &Path, args: Value) -> Result<Value, String> {
     let args: Args = serde_json::from_value(args).map_err(|_| "Invalid shell arguments.")?;
     let timeout = args.timeout_ms.unwrap_or(30000);
@@ -258,8 +297,9 @@ pub(super) async fn restricted(root: &Path, args: Value) -> Result<Value, String
     }
     let mut exe = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Missing SystemRoot.")?);
     exe.push("System32/WindowsPowerShell/v1.0/powershell.exe");
-    // Bound the encoded payload below the Windows command-line limit.
-    if args.command.encode_utf16().count() > 12000 {
+    // Bound the complete payload below the Windows command-line limit.
+    let script = encoded(&args.command);
+    if script.len() > 32_000 {
         return Err(
             "Sandboxed PowerShell input too long. Split the script into shorter commands.".into(),
         );
@@ -272,18 +312,13 @@ pub(super) async fn restricted(root: &Path, args: Value) -> Result<Value, String
             "-NoLogo",
             "-NoProfile",
             "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
             "-OutputFormat",
             "Text",
             "-EncodedCommand",
         ])
-        .arg(
-            STANDARD.encode(
-                args.command
-                    .encode_utf16()
-                    .flat_map(u16::to_le_bytes)
-                    .collect::<Vec<_>>(),
-            ),
-        );
+        .arg(script);
     let mut child = protocol::spawn_captured(command).map_err(|_| {
         "Sandboxed PowerShell could not start. Check the workspace before retrying."
     })?;
@@ -389,6 +424,42 @@ mod tests {
             (-1, "ok".into(), false)
         );
         assert!(read_frame(&mut reader, "missing:").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn background_launch_defaults_respect_explicit_window_choices() {
+        // Exercise PowerShell's parameter binder without opening any windows.
+        let probe = json!({"command":r#"
+function Get-ZeroLaunchStyle {
+    [CmdletBinding()]param([string]$WindowStyle, [switch]$NoNewWindow)
+    if ($WindowStyle) { $WindowStyle } else { 'unset' }
+}
+$PSDefaultParameterValues['Get-ZeroLaunchStyle:WindowStyle'] = $PSDefaultParameterValues['Start-Process:WindowStyle']
+Get-ZeroLaunchStyle
+Get-ZeroLaunchStyle -NoNewWindow
+Get-ZeroLaunchStyle -WindowStyle Normal
+"#});
+        let root = std::env::current_dir().unwrap();
+        let id = Uuid::new_v4().to_string();
+        let persistent = run(&id, &root, &probe).await.unwrap();
+        close(&id);
+        let declaration = json!({"command":"param([int]$n=7)\nWrite-Output $n"});
+        let out = restricted(&root, declaration).await.unwrap();
+        // The restricted worker appends stderr, including first-use progress XML.
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["output"].as_str().unwrap().lines().next(), Some("7"));
+        for output in [persistent, restricted(&root, probe).await.unwrap()] {
+            assert_eq!(output["success"], true, "{output}");
+            assert_eq!(
+                output["output"]
+                    .as_str()
+                    .unwrap()
+                    .lines()
+                    .take(3)
+                    .collect::<Vec<_>>(),
+                ["Hidden", "unset", "Normal"]
+            );
+        }
     }
 
     #[tokio::test]

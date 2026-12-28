@@ -101,9 +101,16 @@ Only Full access in Build mode uses host execution. Restricted operations use `c
 | `zero_read` | Read up to 16 workspace-relative UTF-8 files with optional inclusive line bounds. Returns the digest of each complete file. |
 | `zero_search` | Search up to 16 exact paths or omit paths to search the workspace. Use `regex: true` for Rust regex and `glob: "**/*.rs"` to filter workspace paths. Each file reports the match count, first 50 matching lines and digest. |
 | `zero_edit` | Apply up to 32 unique, non-overlapping replacements in one file. Check the prior digest, stage the full result, recheck the source and verify saved bytes after replacement. |
-| `zero_shell` | Run a short foreground Windows PowerShell command in the verified workspace. Only Full access reuses PowerShell during a turn. |
+| `zero_shell` | Run a short noninteractive Windows PowerShell command in the verified workspace. Only Full access reuses PowerShell during a turn. |
 
 Repository search returns `files`, `skipped` and `truncated`. It skips ignored and hidden entries, links, node_modules, target and dist. It limits traversal to 64 levels, 50,000 entries and approximately 64 MiB of text. Long matching lines are clipped at 512 characters. Check each file's count for additional matches. Older threads may retain the original explicit-path schema. Start a new thread to get the expanded schema.
+
+Agent commands should use headless modes unless you ask to open a window.
+In `zero_shell`, PowerShell starts hidden and `Start-Process` defaults to a
+hidden window. Explicit window styles and `-NoNewWindow` still work. Use
+`-WindowStyle Hidden` explicitly in one-shot scripts that start with a
+`using` statement or `param` block, where PowerShell requires the declaration
+to come first. Programs launched directly can manage their own windows.
 
 Full-access zero_shell parses the entire script before execution and rejects common wildcard paths passed directly to rg. Use single-quoted patterns, -LiteralPath and `rg -g '*.rs' pattern src`. Sandboxed PowerShell runs separately. Built-in Codex commands follow their own execution path.
 

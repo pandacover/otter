@@ -436,6 +436,7 @@ export function viewport(canvas, pick, stats) {
     fitSize.set(fitSize.x * 1.1, fitSize.y * .74, 0)
   }
   function scale(by) {
+    overlay?.navigate()
     transition = undefined
     zoom = Math.max(.04, Math.min(150, zoom * by))
     schedule()
@@ -451,7 +452,10 @@ export function viewport(canvas, pick, stats) {
     scale(Math.exp(-e.deltaY * (e.deltaMode ? .03 : .001)))
   })
   on('pointerdown', e => {
-    if (!current || drag || manipulator?.down(e)) return
+    if (!current || drag) return
+    // Take over immediately, even for a click or a gizmo drag without orbiting.
+    overlay?.navigate()
+    if (manipulator?.down(e)) return
     canvas.setPointerCapture(e.pointerId)
     drag = { id:e.pointerId, x:e.clientX, y:e.clientY, yaw, pitch, pan:e.shiftKey || e.button !== 0,
       target:target.clone(), units:camera.position.distanceTo(target) * .536 / height }
@@ -460,7 +464,6 @@ export function viewport(canvas, pick, stats) {
     if (!drag) manipulator?.move(e)
     if (drag?.id !== e.pointerId) return
     const dx = e.clientX - drag.x, dy = e.clientY - drag.y
-    if (tracking && Math.hypot(dx,dy) >= 5) overlay?.navigate()
     if (drag.pan) {
       const direction = new Vector3(-dx, dy, 0).applyQuaternion(camera.quaternion)
       target.copy(drag.target).addScaledVector(direction, drag.units)
@@ -600,6 +603,7 @@ export function viewport(canvas, pick, stats) {
       schedule()
       return available
     },
+    stopFollowing() { overlay?.navigate() },
     presence(options) {
       if (overlay?.events !== options?.events) trace.update(options?.events ?? [])
       overlay = options
