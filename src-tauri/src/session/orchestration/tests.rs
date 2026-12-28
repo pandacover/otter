@@ -52,30 +52,54 @@ fn dispatch_survives_restart_without_replaying_or_bypassing_dependencies() {
         .as_str()
         .unwrap()
         .contains("Found the failing case."));
-    link(&s, &owner, &child, false).unwrap();
+    s.db.execute("UPDATE threads SET archived=1 WHERE id=?", [&child])
+        .unwrap();
     assert!(prepare(&s, &next).is_err());
-    assert!(accessible(&s, &owner, &id, true).is_err());
+    assert_eq!(view(&s, &owner, &id, true).unwrap()["status"], "completed");
 }
 
 #[test]
-fn revocation_and_mode_changes_prevent_queued_writes() {
+fn unrelated_projects_are_mutually_visible_without_grants_and_dispatch_rechecks_policy() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = Store::open(dir.path()).unwrap();
     journal::init(&s.db).unwrap();
-    let project = s.action("project", &json!({"cwd":dir.path()})).unwrap();
-    let mut create = || {
-        key(
-            &s.action("create", &json!({"projectId":project["id"]}))
-                .unwrap(),
-            "id",
-        )
-        .unwrap()
+    let mut create = |name: &str| {
+        let project = s
+            .action("project", &json!({"scratch":true, "name":name}))
+            .unwrap();
+        let thread = s
+            .action("create", &json!({"projectId":project["id"]}))
+            .unwrap();
+        key(&thread, "id").unwrap()
     };
-    let a = create();
-    let b = create();
+    let a = create("Studio");
+    let b = create("Assets");
+    let c = create("Retired");
+    s.db.execute(
+        "UPDATE threads SET archived=1,draft='private' WHERE id=?",
+        [&c],
+    )
+    .unwrap();
+    s.message(&json!({"threadId":c,"id":"note","role":"user","text":"old reference"}))
+        .unwrap();
+    let page = board(&s, &a, Some(&json!({"limit":1}))).unwrap();
+    assert_eq!(page["targets"][0]["id"], c);
+    assert_eq!(page["targets"][0]["archived"], true);
+    assert!(!page.to_string().contains("private"));
+    let next = board(&s, &a, Some(&json!({"before":page["nextBefore"]}))).unwrap();
+    assert_eq!(next["targets"].as_array().unwrap().len(), 1);
+    assert_eq!(next["targets"][0]["id"], b);
+    assert_eq!(
+        directory(&s, &b, &json!({"query":"studio"})).unwrap().0[0]["id"],
+        a
+    );
+    assert_eq!(
+        reports::read(&s, &c, &json!({})).unwrap()["messages"][0]["text"],
+        "old reference"
+    );
+    assert!(check_steer(&s, &a, &c).is_err());
+    assert!(check_steer(&s, &b, &a).is_ok());
     let p = json!({"action":"send","targetId":b,"brief":"Update docs","paths":["docs/notes.md"],"requestId":"write"});
-    assert!(submit(&mut s, &a, &p, true).is_err());
-    link(&s, &a, &b, true).unwrap();
     let job = submit(&mut s, &a, &p, true).unwrap();
     let id = key(&job, "id").unwrap();
     assert_eq!(prepare(&s, &id).unwrap()["threadId"], b);
@@ -83,6 +107,4 @@ fn revocation_and_mode_changes_prevent_queued_writes() {
         .unwrap();
     assert!(prepare(&s, &id).is_err());
     assert!(check_steer(&s, &a, &b).is_err());
-    link(&s, &a, &b, false).unwrap();
-    assert_eq!(view(&s, &a, &id, false).unwrap()["status"], "stopped");
 }

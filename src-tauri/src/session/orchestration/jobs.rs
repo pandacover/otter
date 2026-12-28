@@ -25,7 +25,7 @@ fn available(s: &Store, t: &Value) -> R<()> {
         || t["attachments"].as_array().is_some_and(|a| !a.is_empty())
     {
         return Err(
-            "Use a linked idle task without a draft, queue, active goal or pending review.".into(),
+            "Use an idle task without a draft, queue, active goal or pending review.".into(),
         );
     }
     Ok(())
@@ -54,7 +54,7 @@ pub(super) fn submit(s: &mut Store, owner: &str, p: &Value, agent: bool) -> R<Va
         if stored["intent"] != *p {
             return Err("This requestId already belongs to another instruction.".into());
         }
-        return accessible(s, owner, &id, false);
+        return view(s, owner, &id, false);
     }
     let busy:i64=s.db.query_row("SELECT count(*) FROM team_jobs WHERE owner=? AND (state='pending' OR EXISTS(SELECT 1 FROM runs WHERE runs.id=team_jobs.run AND runs.ended IS NULL))",[owner],|r|r.get(0)).msg()?;
     if busy >= 16 {
@@ -77,7 +77,7 @@ pub(super) fn submit(s: &mut Store, owner: &str, p: &Value, agent: bool) -> R<Va
     let after = strings(p, "after")?;
     // IDs must already exist in this owner's graph, so cycles are impossible.
     for id in &after {
-        accessible(s, owner, id, false)?;
+        view(s, owner, id, false)?;
     }
     let paths = strings(p, "paths")?;
     let (target, title, b) = if create {
@@ -95,7 +95,7 @@ pub(super) fn submit(s: &mut Store, owner: &str, p: &Value, agent: bool) -> R<Va
         (key(&target, "id")?, title, target)
     } else {
         let id = key(p, "targetId")?;
-        let (_, b) = authorize(s, owner, &id)?;
+        let (_, b) = active_pair(s, owner, &id)?;
         available(s, &b)?;
         (id, key(&b, "title")?, b)
     };
@@ -119,13 +119,11 @@ pub(super) fn submit(s: &mut Store, owner: &str, p: &Value, agent: bool) -> R<Va
         "ownerMode":a["permission"],"ownerPlan":a["plan"]==true,"intent":p});
     let tx = s.db.transaction().msg()?;
     if create {
-        // Insert the child, grant and work item together without changing the
+        // Insert the child and work item together without changing the
         // user's active thread, selection, draft or queue.
         tx.execute("INSERT INTO threads(id,project_id,title,cwd,model,effort,parent_id,read_only,inherited_read_only,updated,extra) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             params![target,a["projectId"].as_str(),title,a["cwd"].as_str(),a["model"].as_str(),a["effort"].as_str(),owner,b["readOnly"]==true,a["readOnly"]==true,now(),
                 json!({"permission":b["permission"],"plan":false}).to_string()]).msg()?;
-        tx.execute("INSERT INTO team_links VALUES(?,?)", params![owner, target])
-            .msg()?;
     }
     tx.execute("INSERT INTO team_jobs(id,owner,target,request,body,state,updated) VALUES(?,?,?,?,?,'pending',?)",
         params![id,owner,target,request,body.to_string(),now()]).msg()?;
@@ -169,18 +167,12 @@ pub(super) fn view(s: &Store, owner: &str, id: &str, full: bool) -> R<Value> {
     Ok(item)
 }
 
-pub(super) fn accessible(s: &Store, owner: &str, id: &str, full: bool) -> R<Value> {
-    let item = view(s, owner, id, full)?;
-    authorize(s, owner, &key(&item, "threadId")?)?;
-    Ok(item)
-}
-
 pub(in crate::session) fn prepare(s: &Store, job: &str) -> R<Value> {
     let Some((owner,target,body))=s.db.query_row(
         "SELECT owner,target,body FROM team_jobs WHERE id=? AND state='pending' AND NOT EXISTS(SELECT 1 FROM team_paused WHERE owner=team_jobs.owner)",
         [job],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional().msg()? else{return Ok(Value::Null)};
     let data: Value = serde_json::from_str(&body).msg()?;
-    let (a, b) = authorize(s, &owner, &target)?;
+    let (a, b) = active_pair(s, &owner, &target)?;
     if data["scope"] != snapshot(&b)
         || data["ownerMode"] != a["permission"]
         || data["ownerPlan"] != (a["plan"] == true)
@@ -195,7 +187,7 @@ pub(in crate::session) fn prepare(s: &Store, job: &str) -> R<Value> {
     available(s, &b)?;
     let mut handoffs = vec![];
     for id in strings(&data, "after")? {
-        let mut dep = accessible(s, &owner, &id, true)?;
+        let mut dep = view(s, &owner, &id, true)?;
         match dep["status"].as_str() {
             Some("pending" | "running") => return Ok(Value::Null),
             Some("completed")
@@ -211,6 +203,11 @@ pub(in crate::session) fn prepare(s: &Store, job: &str) -> R<Value> {
             }
         }
         let t = s.thread(&key(&dep, "threadId")?)?;
+        if t["archived"] == true {
+            return Err(
+                "A prerequisite was archived. Review the handoff before continuing.".into(),
+            );
+        }
         if t["checkpointPending"] == true {
             return Ok(Value::Null);
         }

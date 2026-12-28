@@ -27,13 +27,15 @@ itself. With a single slot, end its turn so the children can start.
 
 ## Access
 
-A coordinator can read and direct the specialists it creates. Under **Access**,
-grant it access to another trusted thread in the same project and folder.
-This is directional. It exposes user and assistant messages, including older
-ones, and permits follow-up instructions and steering subject to the target's
-permissions. Private drafts, tool logs and approval controls are excluded.
-Revocation prevents future access and cancels pending work for that link.
-It cannot retract previously read text or stop already dispatched work.
+Every Zero thread can find and read all other threads in this local history,
+including threads in other projects, folders and worktrees. Name a thread
+in your prompt to coordinate with it. No setup is required. Archived
+conversations are readable. Restore a thread before directing new work to it.
+
+Only user and assistant messages are shared. Drafts, tool logs and approval
+controls stay private. Follow-ups run in the target thread's working
+directory. Declare writer paths relative to that directory. Job management
+and handoffs remain with the coordinator that submitted the work.
 
 Plan-mode agents cannot dispatch. A read-only coordinator cannot direct a
 writer. Writable specialists inherit the parent's policy up to normal edit
@@ -47,7 +49,7 @@ live provider session. Use the returned IDs when referring to tasks and jobs.
 
 | Action | Arguments and behavior |
 | --- | --- |
-| `list` | Discover linked targets, current turn IDs and jobs. |
+| `list` | Find threads and current turn IDs, plus your own jobs. Filter by title, project or ID with `query`. Use `limit` (default 40, maximum 100) and pass `nextBefore` as `before` to continue. |
 | `read` | Give a `targetId`, optionally `query`, `limit` and an exclusive `before` sequence. Continue with `nextBefore`. |
 | `delegate` | Give `title`, `brief`, `requestId`, optional prerequisite job IDs in `after`, and `readOnly: false` with `paths` for a writer. |
 | `send` | Give `targetId`, `brief`, `requestId`, optional `after` and a writer's `paths`. The target must be idle with no draft or pending queue. |
