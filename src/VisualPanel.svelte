@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte'
-  import { ArrowUpRight, Camera, Check, Crop, Focus, ImagePlus, Laptop, Monitor,
+  import { onMount, untrack } from 'svelte'
+  import { ArrowUpRight, RefreshCw, Camera, Check, Crop, Focus, ImagePlus, Laptop, Monitor,
     MousePointer2, PenLine, Smartphone, Square, Tablet, Trash2, Undo2, Video, X } from 'lucide-svelte'
   import { call, on } from './bridge'
 
@@ -11,7 +11,7 @@
     compose: (text: string) => void
     notify: (text: string) => void
     attach: (path: string) => Promise<void> | void
-    html?: string
+    html?: { source:string }
   }
   type Item = { selector:string; x:number; y:number; width:number; height:number; color:string; font:string }
   type PreviewEvent = { id:string; kind:string; message?:string; item?:Item; width?:number; height?:number }
@@ -19,7 +19,7 @@
   type Frame = { image: HTMLCanvasElement; time:string; lines:Point[][] }
   type Phase = 'idle' | 'choosing' | 'snapshot' | 'recording' | 'finishing' | 'review'
 
-  let { threadId, compose, notify, attach, html = '' }: Props = $props()
+  let { compose, notify, attach, html }: Props = $props()
   const presets = [
     { name:'Phone', width:390, height:844, icon:Smartphone },
     { name:'Tablet', width:768, height:1024, icon:Tablet },
@@ -37,13 +37,46 @@
   let selected = $state<Item>()
   let error = $state('')
   let listening = $state(false)
-  let trigger = $state<HTMLButtonElement>()
+  let loading = $state(false)
+  let rendered = $state('')
+  let renderError = $state('')
+  let actualSize = $state(false)
+  let available = $state(0)
   let disposed = false
-  let owner = ''
-  let lastHtml = ''
+  let editorOpen = $state(true)
   const valid = $derived(Number.isInteger(width) && width>=240 && width<=3840 &&
     Number.isInteger(height) && height>=200 && height<=2160)
-  const scale = $derived(valid ? Math.min(186/width,103/height) : 0)
+  const scale = $derived(actualSize ? 1 : Math.min(1, available/width))
+
+  // Only the allowlisted document returned by the native renderer enters
+  // the sandbox. Discard late responses when the source or thread changes.
+  $effect(() => {
+    const html = source
+    renderError = ''
+    if (mode !== 'answer' || !html.trim()) {
+      rendered = ''
+      return
+    }
+    let current = true
+    const timer = setTimeout(async () => {
+      try {
+        const doc = await call<string>('visual','render',{html})
+        if (current) rendered = doc
+      } catch (e) {
+        if (current) { rendered = ''; renderError = message(e) }
+      }
+    }, 150)
+    return () => { current = false; clearTimeout(timer) }
+  })
+
+  $effect(() => {
+    if (!id || !loading) return
+    const timeout = setTimeout(() => {
+      close()
+      error = 'Opening the preview timed out. Check the address and try again.'
+    }, 25000)
+    return () => clearTimeout(timeout)
+  })
 
   function message(reason:unknown) {
     return reason instanceof Error ? reason.message : String(reason)
@@ -52,37 +85,50 @@
   function close() {
     const previous = id
     id = ''
-    opened = picking = false
+    loading = opened = picking = false
     if (previous) void call('visual','close',{id:previous}).catch(() => {})
   }
 
+  function changeMode(next:'live'|'answer') {
+    if (mode===next) return
+    mode = next
+    error = ''
+    selected = undefined
+    // Begin inline documents at a legible size, even in a narrow panel.
+    const preset = presets[next==='answer' ? 0 : 2]
+    width = preset.width
+    height = preset.height
+  }
+
+  // The parent keys this panel by thread. Each explicit Preview click has
+  // a distinct request, even when reopening the same code block.
   $effect(() => {
-    const current = threadId
-    if (owner !== current) {
-      if (owner) { close(); discard() }
-      owner = current
-      selected = undefined
-      source = url = lastHtml = error = ''
-      mode = 'live'
-    }
-    if (html && html !== lastHtml) {
+    const answer = html
+    if (!answer) return
+    untrack(() => {
       close()
-      lastHtml = source = html
-      mode = 'answer'
-    }
+      changeMode('answer')
+      source = answer.source
+      editorOpen = false
+      actualSize = false
+      error = ''
+    })
   })
 
   onMount(() => {
     const subscription = on<PreviewEvent>('visual', event => {
       if (event.id !== id || disposed) return
       switch (event.kind) {
-        case 'ready': opened = true; break
+        case 'ready': loading = false; opened = true; error = ''; break
+        case 'loadFailed':
+          loading = opened = picking = false
+          error = event.message ?? 'The page failed to load.'
+          break
         case 'closed':
         case 'error':
           error = event.message ?? ''
           id = ''
-          opened = picking = false
-          void tick().then(() => trigger?.focus())
+          loading = opened = picking = false
           break
         case 'blocked': error = 'Navigation blocked. Open a new preview to change sites.'; break
         case 'cancel': picking = false; break
@@ -105,23 +151,29 @@
     if (!valid || id || !listening) return
     const current = crypto.randomUUID()
     id = current
+    loading = true
+    if (mode==='live') {
+      const input = url.trim()
+      url = /^(localhost|127\.0\.0\.1|\[::1\])([:/?#]|$)/i.test(input) ? 'http://'+input : input
+    }
     selected = undefined
     error = ''
     try {
       await call('visual','open',{id:current, mode, width, height, ...(mode==='live' ? {url:url.trim()} : {html:source})})
       if (disposed || id !== current) void call('visual','close',{id:current}).catch(() => {})
     } catch (reason) {
-      if (id === current) { id = ''; error = message(reason) }
+      if (id === current) { close(); error = message(reason) }
     }
   }
 
   async function command(action:string) {
-    if (!opened) return
+    if (!id || (!opened && action!=='reload')) return
+    if (action==='reload') { loading = true; opened = picking = false; selected = undefined }
     const current = id
     error = ''
     if (action === 'pick') picking = true
     try { await call('visual',action,{id:current,width,height}) }
-    catch (reason) { if (id===current) {error=message(reason); picking=false} }
+    catch (reason) { if (id===current) {error=message(reason); loading=picking=false} }
   }
 
   function addContext(item:Item) {
@@ -334,63 +386,77 @@
 <div class="visuals">
   <section aria-label="Preview">
     <header>
-      <h3>Preview</h3>
       <div class="switch">
-        <button disabled={!!id} aria-pressed={mode==='live'} onclick={()=>{mode='live';error=''}}>Website</button>
-        <button disabled={!!id} aria-pressed={mode==='answer'} onclick={()=>{mode='answer';error=''}}>HTML</button>
+        <button disabled={!!id} aria-pressed={mode==='live'} onclick={()=>changeMode('live')}>Website</button>
+        <button disabled={!!id} aria-pressed={mode==='answer'} onclick={()=>changeMode('answer')}>HTML</button>
       </div>
+      <span role="status" class={{connected:opened}}>{loading?'Loading…':opened?'Open in window':id?'Unable to load':mode==='live'?'Private window':'Offline'}</span>
     </header>
     <form onsubmit={launch}>
       {#if mode==='live'}
-        <input class="z-field source" type="url" aria-label="Website address" placeholder="http://localhost:3000" maxlength="4096" required disabled={!!id} bind:value={url}/>
+        <div class="address z-flex">
+          <input class="z-field source z-fill" type="text" inputmode="url" aria-label="Website address" placeholder="localhost:3000" autocomplete="off" spellcheck="false" maxlength="4096" required disabled={!!id} bind:value={url}/>
+          {#if id}
+            <button type="button" class="z-icon" disabled={loading} title="Reload preview" aria-label="Reload preview" onclick={()=>command('reload')}><RefreshCw size={15}/></button>
+          {:else}
+            <button class="z-primary" disabled={!listening || !valid || !url.trim()}>Open <ArrowUpRight size={15}/></button>
+          {/if}
+        </div>
       {:else}
-        <textarea class="z-field source" aria-label="HTML answer" rows="5" placeholder="Paste HTML or an SVG diagram" spellcheck="false" required disabled={!!id} bind:value={source}></textarea>
+        <details bind:open={editorOpen}>
+          <summary>Source</summary>
+          <textarea class="z-field source" aria-label="HTML answer" rows="5" placeholder="Paste HTML or SVG to preview" spellcheck="false" required disabled={!!id} bind:value={source}></textarea>
+        </details>
       {/if}
-      <div class="stage">
-        {#if valid}
-          <div class={['viewport',{active:opened}]} style:width={width*scale+'px'} style:height={height*scale+'px'}>
-            <span></span><span></span><span></span><span></span>
-          </div>
-        {/if}
+      <div class="dimensions">
         <div class="presets">
           {#each presets as preset}
             <button type="button" title={preset.name+' · '+preset.width+' × '+preset.height} aria-label={preset.name}
-              aria-pressed={width===preset.width && height===preset.height}
+              aria-pressed={width===preset.width && height===preset.height} disabled={loading}
               onclick={()=>{width=preset.width;height=preset.height;void command('resize')}}>
               <preset.icon size={16}/>
             </button>
           {/each}
         </div>
+        <label><input aria-label="Viewport width" type="number" min="240" max="3840" required bind:value={width}/></label>
+        <span>×</span>
+        <label><input aria-label="Viewport height" type="number" min="200" max="2160" required bind:value={height}/></label>
       </div>
-      <div class="dimensions">
-        <label>W <input aria-label="Viewport width" type="number" min="240" max="3840" required bind:value={width}/></label>
-        <label>H <input aria-label="Viewport height" type="number" min="200" max="2160" required bind:value={height}/></label>
-        {#if opened}
-          <button type="button" class="z-btn" disabled={!valid} onclick={()=>command('resize')}>Resize</button>
-        {:else}
-          <button bind:this={trigger} class="z-primary" disabled={!listening || !!id || !valid || !(mode==='live'?url:source).trim()}>
-            {id?'Opening…':'Open'} <ArrowUpRight size={15}/>
-          </button>
+      {#if !valid}<p class="problem">Width 240–3840 px, height 200–2160 px.</p>{/if}
+      {#if mode==='answer'}
+        {#if rendered && valid}
+          <div class="stage" bind:clientWidth={available}>
+            <div class="paper" style:width={width*scale+'px'} style:height={height*scale+'px'}>
+              <iframe title="HTML preview" sandbox="" srcdoc={rendered} width={width} height={height} style:transform={'scale('+scale+')'}></iframe>
+            </div>
+          </div>
         {/if}
-      </div>
-      {#if !valid}
-        <p>Width 240–3840 px, height 200–2160 px.</p>
-      {:else if !opened}
-        <p>{mode==='live'?'Opens in a private window. Navigation stays on this site.':'Offline preview supports CSS, SVG and form controls. Scripts and external resources are blocked.'}</p>
+        {#if renderError}<p class="problem" role="alert">{renderError}</p>{/if}
+        <div class="tools">
+          <button type="button" class="z-btn" disabled={!rendered} aria-pressed={actualSize} onclick={()=>actualSize=!actualSize}>{actualSize?'Fit to panel':'100%'}</button>
+          {#if !id}
+            <button class="z-btn" disabled={!listening || !valid || !rendered || !!renderError}>Open in window <ArrowUpRight size={14}/></button>
+          {/if}
+        </div>
+        <p>HTML and SVG render here. Scripts and external resources are blocked.</p>
+      {:else if !id}
+        <p>Enter a local server or website to open it in a private window. Pick an element there to add its details to your draft.</p>
+      {/if}
+      {#if id}
+        <div class="tools">
+          {#if opened}
+            {#if mode==='live'}
+              <button type="button" class="z-btn" aria-pressed={picking} onclick={()=>command(picking?'cancel':'pick')}>
+                <MousePointer2 size={15}/>{picking?'Cancel selection':'Pick element'}
+              </button>
+            {/if}
+            <button type="button" class="z-btn" disabled={!valid} onclick={()=>command('resize')}>Resize</button>
+            <button type="button" class="z-icon" title="Focus preview" aria-label="Focus preview" onclick={()=>command('focus')}><Focus size={16}/></button>
+          {/if}
+          <button type="button" class="z-btn" title="Close preview" aria-label="Close preview" onclick={close}><X size={15}/>{loading?'Cancel':'Close'}</button>
+        </div>
       {/if}
     </form>
-    {#if id}
-      <div class="tools">
-        {#if opened && mode==='live'}
-          <button class="z-btn" aria-pressed={picking} onclick={()=>command(picking?'cancel':'pick')}>
-            <MousePointer2 size={15}/>{picking?'Cancel selection':'Pick element'}
-          </button>
-        {/if}
-        <span class="z-fill"></span>
-        {#if opened}<button class="z-icon" title="Focus preview" aria-label="Focus preview" onclick={()=>command('focus')}><Focus size={16}/></button>{/if}
-        <button class="z-icon" title="Close preview" aria-label="Close preview" onclick={close}><X size={17}/></button>
-      </div>
-    {/if}
     {#if picking}<p role="status">Click an element in the preview. Escape cancels.</p>{/if}
     {#if error}<p class="problem" role="alert">{error}</p>{/if}
     {#if selected}
@@ -485,21 +551,17 @@
   .switch button[aria-pressed=true],.times button[aria-pressed=true] { background:var(--raised); color:var(--text); box-shadow:0 1px 3px #0001; opacity:1; }
   .z-primary:enabled:hover { color:var(--bg); }
   .source { display:block; width:100%; }
-  textarea { font:12px/1.5 var(--display); resize:vertical; min-height:70px; }
-  .stage { position:relative; display:grid; place-items:center; height:142px; margin:12px 0 10px; padding-right:38px;
-    border:1px solid var(--line); border-radius:10px;
-    background:linear-gradient(90deg,var(--grid) 1px,transparent 1px) center/14px 14px,
-    linear-gradient(var(--grid) 1px,transparent 1px) center/14px 14px,var(--panel);
-    --grid:color-mix(in srgb,var(--text) 4%, transparent); }
-  .viewport { position:relative; border:1px solid var(--accent); background:color-mix(in srgb,var(--accent-soft) 69%,transparent);
-    transition:width .19s,height .19s; }
-  .viewport.active { box-shadow:inset 0 0 0 2px var(--raised); background:var(--accent-soft); }
-  .viewport span { position:absolute; width:6px; height:6px; border:1px solid var(--accent); background:var(--raised); }
-  .viewport span:nth-child(odd) { left:-3px; }
-  .viewport span:nth-child(even) { right:-3px; }
-  .viewport span:nth-child(-n+2) { top:-3px; }
-  .viewport span:nth-child(n+3) { bottom:-3px; }
-  .presets { display:grid; position:absolute; right:8px; padding:2px; border:1px solid var(--line); background:var(--raised); border-radius:8px; }
+  .address {gap:8px}
+  .address button {flex:none}
+  .connected {color:var(--accent)}
+  .connected::before {content:'';display:inline-block;width:6px;height:6px;border-radius:50%;background:currentColor;margin-right:6px;vertical-align:2px}
+  summary {cursor:pointer;color:var(--muted);font-size:12px}
+  textarea {margin-top:8px;font:12px/1.5 monospace;resize:vertical;min-height:70px}
+  .stage {margin-top:12px;max-height:55vh;overflow:auto;border-radius:8px;border:1px solid var(--line);background:var(--panel)}
+  .paper {position:relative;overflow:hidden;margin:auto}
+  iframe {display:block;transform-origin:0 0;background:white;border:0;color-scheme:light}
+  .dimensions {margin-top:12px;color:var(--muted);font-size:12px;gap:5px}
+  .presets {display:flex;padding:2px;border:1px solid var(--line);background:var(--raised);border-radius:8px;margin-right:auto}
   .presets button { display:grid; place-items:center; width:30px; height:29px; color:var(--muted); border-radius:5px; }
   .presets button:enabled:hover { background:var(--hover); }
   .presets button[aria-pressed=true],.tools button[aria-pressed=true] { color:var(--accent); background:var(--accent-soft); }

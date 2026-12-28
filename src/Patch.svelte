@@ -4,10 +4,11 @@
   import { call } from './bridge'
   import { reason } from './session'
 
-  let { cwd, threadId, target, label, expanded, inspect, restore, locked }: {
+  let { cwd, threadId, target, version, label, expanded, inspect, restore, locked }: {
     cwd: string
     threadId: string
     target: { mode: 'turn' | 'live' | 'branch' | 'commit' | 'staged' | 'unstaged'; path: string; id?: number }
+    version: number
     label: string
     expanded: boolean
     inspect: () => void
@@ -55,8 +56,22 @@
     return {lines,added,removed,total,tokens}
   }
   let patch = $state.raw<ReturnType<typeof read>>()
+  let loaded = -1
   $effect(() => {
-    if (open && !patch) patch = read()
+    if (!open || loaded === version) return
+    const current = version
+    const next = untrack(read)
+    // Keep the previous diff visible until its replacement is ready.
+    let cancelled = false
+    if (loaded < 0) patch = next
+    const publish = () => {
+      if (!cancelled) {
+        loaded = current
+        patch = next
+      }
+    }
+    void next.then(publish,publish)
+    return () => { cancelled = true }
   })
 </script>
 

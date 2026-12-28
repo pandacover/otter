@@ -1,7 +1,7 @@
 <script lang="ts">
   import {
     ArrowUpRight, Check, ChevronRight, CircleAlert, CircleDashed, CircleStop,
-    GitBranch, Network, Pause, Play, Plus, RefreshCw, Send
+    GitBranch, Workflow, Pause, Play, Plus, RefreshCw, Send
   } from 'lucide-svelte'
   import Modal from './Modal.svelte'
   import { call, on } from './bridge'
@@ -142,9 +142,9 @@
   }
 </script>
 
-<button class="z-icon" title="Thread orchestration" aria-label="Thread orchestration"
+<button class="z-icon threads" title="Manage tasks across threads" aria-label="Thread orchestration"
   aria-haspopup="dialog" aria-expanded={visible} onclick={()=>visible=true}>
-  <Network size={16}/>
+  <Workflow size={16}/><span>Threads</span>
 </button>
 {#if visible}
   <Modal title="Thread orchestration" {close} width={680}>
@@ -281,6 +281,11 @@
 {/if}
 
 <style>
+  .threads {width:auto;padding:0 8px;gap:5px;font-size:12px}
+  @media (max-width:880px) {
+    .threads {width:29px;padding:0}
+    .threads span {display:none}
+  }
   .board,.detail,label:not(.z-flex){display:grid;grid-template-columns:minmax(0,1fr);gap:12px;user-select:text;overflow-wrap:anywhere;font-size:13px}
   nav{border-bottom:1px solid var(--line);margin-bottom:2px;gap:18px}
   nav [aria-pressed]{font-weight:540;color:var(--muted);padding:10px 0;border-bottom:2px solid transparent}

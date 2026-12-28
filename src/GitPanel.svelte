@@ -180,6 +180,9 @@
   let serial = 0
   let ready = false
   let timer: ReturnType<typeof setTimeout>
+  let refreshTimer: ReturnType<typeof setTimeout>
+  let dirty = false
+  let refreshing = false
   let staged = $derived(status?.changes.filter((x) => x.staged) ?? [])
   let unstaged = $derived(status?.changes.filter((x) => x.unstaged) ?? [])
   let locked = $derived(pending || writing || busy)
@@ -227,7 +230,8 @@
     })
     return () => {
       save(k)
-      ready = false
+      ready = dirty = false
+      clearTimeout(refreshTimer)
       serial++
       clearTimeout(timer)
     }
@@ -249,11 +253,50 @@
       navigate('Changes')
     })
   })
+  // Checkpoint events can arrive in bursts. Never replace the active review
+  // with a loading screen or cancel a user's request to service an event.
+  function scheduleRefresh() {
+    clearTimeout(refreshTimer)
+    if (dirty && !refreshing && !pending) refreshTimer = setTimeout(refresh, 240)
+  }
+  async function refresh() {
+    if (!ready || !dirty || pending || refreshing || writing || confirm || selected) return
+    const seq = serial
+    dirty = false
+    refreshing = true
+    try {
+      if (tab==='Files') {
+        const result = await request<Listing>('files', { path: folder, filter })
+        if (seq===serial) listing = result
+      } else if (tab==='Worktrees') {
+        const result = await request<Tree[]>('worktrees')
+        if (seq===serial) trees = result
+      } else if (tab==='PRs') {
+        const result = await request<PR[]>('prs')
+        if (seq===serial) prs = result
+      } else {
+        const result = await request<Status>('status')
+        if (seq===serial) {
+          status = result
+          // A modified file may have new contents with the same git status.
+          if (tab==='Changes') version++
+        }
+      }
+    } catch (e) {
+      if (seq===serial) error = String(e)
+    } finally {
+      refreshing = false
+      scheduleRefresh()
+    }
+  }
   onMount(() => {
     const unsubscribe = on<{ cwd: string; action: string }>('git', (event) => {
-      if (!ready || event.cwd !== cwd || confirm || writing || selected) return
-      if (event.action === 'after' && scope==='work') id = undefined
-      void load(scroll?.scrollTop)
+      if (!ready || event.cwd !== cwd || confirm || writing || selected || event.action==='before') return
+      if (tab==='Changes' && scope!=='work') return
+      if (tab==='PRs' && event.action!=='pr' && event.action!=='push') return
+      if (tab==='Worktrees' && event.action!=='worktree' && event.action!=='remove') return
+      dirty = true
+      scheduleRefresh()
     })
     return () => {
       void unsubscribe.then((stop) => stop()).catch(() => {})
@@ -261,13 +304,15 @@
   })
   async function load(top = 0) {
     clearTimeout(timer)
+    clearTimeout(refreshTimer)
+    dirty = false
     const seq = ++serial
     pending = true
     error = ''
     comment = ''
     first = last = undefined
     const target = selected
-    version = seq
+    version++
     turn = comparison = undefined
     try {
       if (target) {
@@ -320,6 +365,7 @@
     } finally {
       if (seq === serial) {
         pending = false
+        scheduleRefresh()
         await tick()
         if (scroll && seq === serial) {
           scroll.scrollTop = top
@@ -519,12 +565,12 @@
 {#snippet changes(label:string,rows:Change[],mode:Exclude<Mode,'file'>|'initial')}
   {#if rows.length}
     <h3>{label}<span>{rows.length}</span></h3>
-    {#each rows as row,index}
+    {#each rows as row,index (row.path)}
       {#if tab==='Changes' && mode!=='initial'}
         {const target = $derived({mode,path:row.path,id:mode==='turn'||mode==='live'?id:undefined,
           liveHash:row.liveHash,baseId:comparison?.baseId,headId:comparison?.headId})}
-        {#key JSON.stringify([key, version, target])}
-          <Patch {cwd} {threadId} {target} label={changeLabel(row,mode)} expanded={index===0 && !pending}
+        {#key JSON.stringify([key, target])}
+          <Patch {cwd} {threadId} {target} {version} label={changeLabel(row,mode)} expanded={index===0 && !pending}
             {locked} restore={mode==='turn'&&!row.reason?()=>review('restore',{path:row.path,id}):undefined}
             inspect={()=>navigate(tab,target)}/>
         {/key}

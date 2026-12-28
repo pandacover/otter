@@ -84,6 +84,12 @@ impl Engine {
                 "partial",
                 Some("Outcome unresolved. Workspace reviewed manually.".to_string()),
             )
+        } else if thread["turnId"].is_null() && {
+            let (id, prior) = (t.clone(), run.clone());
+            self.db(move |s| journal::unsent(&s.db, &id, &prior))
+                .await?
+        } {
+            ("stopped", None)
         } else {
             let turn = key(&thread, "turnId")
                 .map_err(|_| "No confirmed turn ID. Review local changes before acknowledging.")?;
@@ -201,7 +207,27 @@ impl Engine {
         }
         let thread = self.thread(&t).await?;
         match action {
-            "acknowledge" | "reconcile" => self.reconcile(thread, action == "acknowledge").await,
+            "acknowledge" | "reconcile" => {
+                if p["runId"].is_string() && p["runId"] != thread["runId"] {
+                    return Err("The turn changed. Review the current task.".into());
+                }
+                self.reconcile(thread, action == "acknowledge").await
+            }
+            "resumeTurn" => {
+                let prior = key(&p, "runId")?;
+                if thread["runId"] != prior || thread["archived"] == true {
+                    return Err(
+                        "This task changed. Review the current turn before resuming.".into(),
+                    );
+                }
+                if thread["status"] == "needsReview" {
+                    let resolved = self.reconcile(thread, false).await?;
+                    if resolved["status"] == "completed" {
+                        return Ok(json!({"alreadyCompleted":true}));
+                    }
+                }
+                self.resume_turn(t, prior).await
+            }
             "compare" => self.compare(&thread, &p).await,
             "fork" | "child" => self.link(&thread, &p, action == "fork", None).await,
             "skills" => {

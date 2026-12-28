@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Panorama from './Panorama.svelte'
   import Picker from './Picker.svelte'
   import { permissionOptions } from './permissions'
   import type { Permission } from './session'
@@ -13,6 +14,7 @@
     reason,
     shortcut,
     bindingError,
+    backgrounds,
     keys,
     captions,
     type Action,
@@ -220,11 +222,11 @@
       </section>
       <section>
         <b>Chat background</b>
-        <div class="backgrounds z-flex">
-          {#each ['observatory','plain'] as option}
-            <button aria-pressed={prefs.background===option} onclick={()=>prefs.background=option==='plain'?'plain':'observatory'}>
-              <span class={{observatory:option==='observatory'}}></span>
-              {option==='plain'?'Plain':'Observatory'}
+        <div class="backgrounds">
+          {#each backgrounds as option}
+            <button aria-pressed={prefs.background===option.id} onclick={()=>prefs.background=option.id}>
+              <span class={{observatory:option.id==='observatory'}}><Panorama scene={option.id} thumbnail/></span>
+              {option.name}
             </button>
           {/each}
         </div>
@@ -300,9 +302,10 @@ Codex {data.version||'version unavailable'}
 </Modal>
 <style>
   .permission-defaults {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,175px),1fr));gap:8px}
-  .backgrounds {gap:16px;margin-top:12px}
+  .backgrounds {display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:12px;margin-top:12px}
+  .backgrounds [aria-pressed=true] {font-weight:600;color:var(--text)}
   .backgrounds button {font-size:12px;color:var(--muted)}
-  .backgrounds span {display:grid;place-items:center;width:126px;height:74px;border-radius:7px;border:1px solid var(--edge);margin-bottom:7px;background:var(--bg)}
+  .backgrounds span {display:grid;place-items:center;isolation:isolate;position:relative;overflow:hidden;width:100%;height:70px;border-radius:7px;border:1px solid var(--edge);margin-bottom:7px;background:var(--bg)}
   .backgrounds span.observatory {background:url('/observatory.webp') center/cover}
   .backgrounds span::after {content:'';width:64%;height:16px;border-radius:3px;background:var(--raised);border:1px solid var(--edge);box-shadow:var(--lift);margin-top:14px}
   .backgrounds [aria-pressed=true] span {outline:2px solid var(--accent);outline-offset:2px}
@@ -331,7 +334,7 @@ Codex {data.version||'version unavailable'}
   .z-mute {margin-top:4px; line-height:1.58}
   .binding {border-bottom:1px solid var(--line); padding-block:6px; margin:0 0 7px; font-size:13px}
   @media(max-width:680px) {
-    .backgrounds span {width:90px;height:54px}
+    .backgrounds span {height:54px}
     .settings {grid-template-columns:130px minmax(0,1fr)}
     .rail {padding-inline:6px}
     [role=tab] {font-size:13px; padding:9px 8px; gap:6px}

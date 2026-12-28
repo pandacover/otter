@@ -37,6 +37,7 @@
   import { positions } from './timeline/history'
   import type { RewindMode } from './session'
   import Agents from './Agents.svelte'
+  import Panorama from './Panorama.svelte'
   import Orchestration from './Orchestration.svelte'
   import { isTauri } from '@tauri-apps/api/core'
   import { getCurrentWebview } from '@tauri-apps/api/webview'
@@ -63,7 +64,7 @@
     { id: 'activity', name: 'Activity', icon: Activity },
     { id: 'changes', name: 'Changes and files', icon: GitCompare },
     { id: 'studio', name: 'Studio', icon: Box },
-    { id: 'visual', name: 'Visual workspace', icon: PanelsTopLeft },
+    { id: 'visual', name: 'Preview and capture', icon: PanelsTopLeft },
     { id: 'automation', name: 'Automation', icon: CalendarClock },
   ] as const
   let prefs = $state(preferences())
@@ -78,7 +79,7 @@
     drawer = $state<HTMLElement>(),
     nav = $state<HTMLElement>()
   let dark = $state(window.matchMedia('(prefers-color-scheme: dark)').matches)
-  let html = $state(''),
+  let html = $state.raw<{source:string}>(),
     scratch = $state(''),
     loginId = $state('')
   let composer: Composer,
@@ -126,7 +127,7 @@
   async function reviewRequest(r: typeof waiting[number]) {
     requestAnchor = undefined
     panel = undefined
-    html = ''
+    html = undefined
     await open(r.threadId)
     requestFocus = {id:r.requestId}
   }
@@ -164,8 +165,17 @@
   const studio = $derived(panel === 'studio')
   const narrow = $derived(width < 880 || studio)
   const showNav = $derived(narrow ? smallNav : prefs.sidebar)
-  const floating = $derived(!studio && (narrow || width - (showNav ? 260 : 0) < panelWidth + 460))
+  let draggingWidth = $state<number>()
+  const sidebarMax = $derived(Math.max(200, Math.min(520, width - (narrow ? 48 : 540))))
+  const sidebarWidth = $derived(Math.max(200, Math.min(sidebarMax, draggingWidth ?? prefs.sidebarWidth)))
+  function saveWidth() {
+    if (draggingWidth !== undefined) prefs.sidebarWidth = sidebarWidth
+    draggingWidth = undefined
+  }
+  const floating = $derived(!studio && (narrow || width - (showNav ? sidebarWidth : 0) < panelWidth + 460))
   const review = $derived(thread?.status === 'needsReview')
+  const resumable = $derived(thread?.runId && !thread.archived && thread.goal?.status!=='active'
+    && (review || thread.status==='stopped' || thread.status==='partial' || thread.status==='failed'))
   const origin = $derived(data.threads.find((t) => t.id === thread?.parentId))
   const outbox = new SvelteMap<string, Message>()
   const outgoing = $derived(thread && outbox.get(thread.id))
@@ -186,7 +196,7 @@
         composer.compose(text)
         if (floating) {
           panel = undefined
-          html = ''
+          html = undefined
           focusComposer()
         }
       },
@@ -291,7 +301,7 @@
   }
   function closePanel() {
     panel = undefined
-    html = ''
+    html = undefined
     const focus = previousFocus
     void tick().then(() => (focus?.isConnected ? focus.focus({ preventScroll: true }) : composer?.focus()))
   }
@@ -318,7 +328,7 @@
     }
     if (id !== workspace.active || seq != null) {
       if (!(studio&&!thread)) panel = undefined
-      html = ''
+      html = undefined
     }
     smallNav = false
     workspace.select(id, seq)
@@ -332,7 +342,7 @@
   function reset() {
     panel = undefined
     smallNav = false
-    html = ''
+    html = undefined
     workspace.select()
     focusComposer()
   }
@@ -401,17 +411,32 @@
     if (workspace.active === id) reset()
     await workspace.refresh()
   }
-  async function recover(action: 'acknowledge' | 'reconcile') {
+  async function recover(action: 'acknowledge' | 'reconcile' | 'resumeTurn', continueAfterReview=false) {
     if (!thread || recovering) return
+    const id = thread.id
+    const payload = {threadId:id, runId:thread.runId}
+    const checking = review && action==='resumeTurn'
     recovering = true
     try {
-      await call('session', action, { threadId: thread.id })
-      dismiss()
+      if (continueAfterReview) await call('session','acknowledge',payload)
+      const result = await call<{alreadyCompleted?:boolean}>('session', action, payload)
+      if (thread?.id === id) {
+        if (result?.alreadyCompleted) notify('Codex already finished this turn.')
+        if (overlay==='acknowledge') dismiss()
+      }
       workspace.revision++
       await workspace.refresh()
     } catch (e) {
-      if (overlay) dialogError = reason(e)
-      else report(e)
+      await workspace.refresh()
+      if (checking && !overlay && thread?.id===id && thread.runId===payload.runId && review) {
+        show('acknowledge')
+        dialogError = reason(e)
+      } else if (overlay==='acknowledge' && review) {
+        dialogError = reason(e)
+      } else {
+        if (overlay==='acknowledge') dismiss()
+        report(e)
+      }
     } finally {
       recovering = false
     }
@@ -573,7 +598,7 @@
 </script>
 
 <svelte:window bind:innerWidth={width} onkeydown={keydown} onfocus={workspace.markRead}/>
-<div class={['app',{studio}]}>
+<div class={['app',{studio}]} style:--sidebar-width={sidebarWidth+'px'}>
   <header class="top z-flex" data-tauri-drag-region>
     <div class={['brand z-flex',{expanded:showNav&&!narrow}]} data-tauri-drag-region>
       <button class="z-icon" aria-label={showNav?'Hide sidebar':'Show sidebar'} aria-expanded={showNav}
@@ -640,6 +665,12 @@
     {#if narrow}<button class="scrim" aria-label="Hide navigation" onclick={toggleNav}></button>{/if}
     <div class={['sidebar',{overlay:narrow}]} bind:this={nav} inert={!!panel&&floating}>
       <Sidebar data={navigation} bind:prefs active={workspace.active} {action} {open} start={p=>void create(p)} {manage}/>
+      <input class="resize nav-resize" aria-label="Sidebar width" title="Drag to resize · Double-click to reset"
+        type="range" min="200" max={sidebarMax} value={sidebarWidth}
+        oninput={e=>prefs.sidebarWidth=e.currentTarget.valueAsNumber}
+        onpointerdown={e=>{e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId)}}
+        onpointermove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))draggingWidth=Math.round(e.clientX)}}
+        onlostpointercapture={saveWidth} ondblclick={()=>prefs.sidebarWidth=260}/>
     </div>
   {/if}
   {#if studio}
@@ -673,6 +704,7 @@
     {/if}
     {#if studio}<div class="studio-agent z-flex"><img src={logo} width="17" alt=""/>Agent<span class="z-fill"></span><span class="z-clip">{project?.name??'New task'}</span></div>{/if}
     <div class={['body z-fill',{home,initializing,illustrated:!studio&&prefs.background==='observatory'}]}>
+      {#if !studio&&!initializing}<Panorama scene={prefs.background} muted={!home}/>{/if}
       {#if studio&&home}
         <div class="studio-hint">
           <strong>{thread?'Work with your scene':'Choose a project to connect Blender'}</strong>
@@ -683,15 +715,22 @@
       {#if !home && thread}
         {#key thread.id + ':' + historyEpoch}
           <Timeline rewind={(message,mode)=>{rewind={message,mode}}} {thread} {outgoing} {requestFocus} openBranch={child=>{workspace.append([child]);void open(child.id);void workspace.refresh()}} reviewTurn={id=>revealPanel('changes',id)} reviewFile={(path,line)=>revealPanel('changes',undefined,{path,line})} {notify} jump={workspace.jump} revision={workspace.revision} refresh={workspace.refresh}
-            requests={data.requests.filter(r=>r.threadId===thread?.id)} preview={code=>{html=code;revealPanel('visual')}}/>
+            requests={data.requests.filter(r=>r.threadId===thread?.id)} preview={code=>{html={source:code};revealPanel('visual')}}/>
         {/key}
       {/if}
       <div class="bottom">
-        {#if review}
+        {#if (review || resumable) && !thread?.archived}
           <div class="strip z-flex">
-            <button class="z-btn" disabled={recovering} onclick={()=>recover('reconcile')}>Check with Codex</button>
+            <span class="z-fill">{review?'Turn interrupted':thread?.status==='failed'?'Turn failed':'Turn stopped'}</span>
+            {#if review}
+              <button class="z-btn" disabled={recovering} onclick={()=>recover('reconcile')}>Check with Codex</button>
+              <button class="z-btn" disabled={recovering} onclick={()=>show('acknowledge')}>Record uncertainty…</button>
+            {/if}
             <button class="z-btn" onclick={()=>revealPanel('changes')}>Inspect changes</button>
-            <button class="z-btn" disabled={recovering} onclick={()=>show('acknowledge')}>Record uncertainty…</button>
+            {#if resumable}
+              <button class="z-primary" disabled={recovering||thread?.checkpointPending}
+                title="Continue in this conversation and verify prior work" onclick={()=>recover('resumeTurn')}>Resume turn</button>
+            {/if}
           </div>
         {:else if thread?.archived}
           <div class="strip z-flex"><span class="z-fill">Archived task</span><button class="z-btn" onclick={e=>thread&&manage(thread,e.currentTarget)}>Manage</button></div>
@@ -774,8 +813,12 @@
   <Modal title="Record an uncertain result?" close={dismiss}>
     <p>Only continue after reviewing the task and files. Some operations may have completed. Zero cannot undo them or verify their outcome.</p>
     {#if dialogError}<p role="alert">{dialogError}</p>{/if}
-    <div class="z-flex"><button class="z-btn" data-focus onclick={dismiss}>Cancel</button>
-      <button class="z-primary" disabled={recovering} onclick={()=>recover('acknowledge')}>Record uncertainty</button></div>
+    <div class="z-flex">
+      <button class="z-btn" data-focus onclick={dismiss}>Cancel</button>
+      <button class="z-btn" disabled={recovering} onclick={()=>{dismiss();revealPanel('changes')}}>Inspect changes</button>
+      <button class="z-btn" disabled={recovering} onclick={()=>recover('acknowledge')}>Record uncertainty</button>
+      {#if resumable}<button class="z-primary" disabled={recovering} onclick={()=>recover('resumeTurn',true)}>Record and resume</button>{/if}
+    </div>
   </Modal>
 {/if}
 {#if toast}
@@ -792,10 +835,12 @@
   main {container-type:inline-size; --gutter:clamp(16px,3cqw,32px);margin-left:6px}
   .sidebar + main {margin-left:0}
   main,aside {border:1px solid var(--line); border-radius:11px; overflow:hidden;box-shadow:0 1px 2px #00000006}
-  .sidebar {width:260px; flex:none; max-width:92vw}
+  .body {position:relative;isolation:isolate}
+  .sidebar {position:relative;width:var(--sidebar-width); flex:none; max-width:92vw}
+  .resize.nav-resize {left:auto;right:-4px}
   .top {position:fixed;inset:0 0 auto;height:var(--bar);padding:0 8px;gap:3px;user-select:none;z-index:4}
   .brand {flex:none;gap:7px;padding-right:8px}
-  .brand.expanded {width:249px}
+  .brand.expanded {width:calc(var(--sidebar-width) - 11px)}
   .brand strong {font:650 16px var(--display);letter-spacing:-.7px;margin-right:auto}
   .brand img {margin-left:3px}
   .thread-title {min-width:0;max-width:70%;font-size:13px;font-weight:550;border-radius:6px;padding:6px 9px;gap:6px}

@@ -227,6 +227,14 @@ export function bindingError(bindings: typeof keys, action: Action, key: string)
   const clash = (Object.keys(bindings) as Action[]).find((id) => id !== action && bindings[id] === key)
   return clash ? 'Already used for ' + captions[clash].toLowerCase() + '.' : ''
 }
+export const backgrounds = [
+  { id:'sunset', name:'Ember Bay' },
+  { id:'alpine', name:'Blue Hour' },
+  { id:'meadow', name:'Meadow Line' },
+  { id:'observatory', name:'Observatory' },
+  { id:'plain', name:'Plain' }
+] as const
+
 export interface Preferences {
   theme: 'light' | 'dark' | 'system'
   size: number
@@ -234,10 +242,11 @@ export interface Preferences {
   promptSuggestions: boolean
   bindings: typeof keys
   reconnect?: boolean
-  background: 'observatory' | 'plain'
+  background: typeof backgrounds[number]['id']
   favoriteModels: string[]
   density: 'detailed' | 'compact'
   sidebar: boolean
+  sidebarWidth: number
   width: number
   hiddenProjects?: string[]
   collapsed: string[]
@@ -249,10 +258,11 @@ export const defaults: Preferences = {
   notifications: true,
   promptSuggestions: true,
   bindings: keys,
-  background: 'observatory',
+  background: 'sunset',
   favoriteModels: [],
   density: 'detailed',
   sidebar: true,
+  sidebarWidth: 260,
   width: 0, // Follow the window until the user resizes the review pane.
   hiddenProjects: [],
   collapsed: [],

@@ -441,7 +441,7 @@ pub async fn dispatch(app: AppHandle, _dir: PathBuf, action: String, p: Value) -
         "answer" => e.answer(p).await,
         "connect" => e.connect(true).await.map(|(_, v)| v),
         "login" | "cancelLogin" | "fork" | "child" | "compare" | "goal" | "skills" | "compact"
-        | "reconcile" | "acknowledge" => e.control(&action, p).await,
+        | "resumeTurn" | "reconcile" | "acknowledge" => e.control(&action, p).await,
         _ => Err("Unknown session action.".into()),
     }
 }

@@ -85,6 +85,34 @@ fn queue_and_recovery() {
 }
 
 #[test]
+fn resume_uses_unsent_input_only_before_dispatch_and_consumes_one_interruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, t) = local(dir.path());
+    let request = json!({"threadId":t,"text":"apply once","attachments":["file"]});
+    journal::reserve(&mut s, &request, "first", false).unwrap();
+    journal::state(&mut s, &t, "first", None, "stopped", None).unwrap();
+    let thread = s.thread(&t).unwrap();
+    let unsent = journal::continuation(&s.db, &thread, "first").unwrap();
+    assert_eq!(unsent["text"], request["text"]);
+    assert_eq!(unsent["attachments"], request["attachments"]);
+
+    journal::reserve(&mut s, &unsent, "second", false).unwrap();
+    s.db.execute("UPDATE runs SET dispatched=1 WHERE id='second'", [])
+        .unwrap();
+    journal::state(&mut s, &t, "second", Some("turn"), "needsReview", None).unwrap();
+    assert!(journal::continuation(&s.db, &s.thread(&t).unwrap(), "second").is_err());
+    journal::state(&mut s, &t, "second", None, "stopped", None).unwrap();
+    let mut thread = s.thread(&t).unwrap();
+    thread["nativeId"] = json!("original");
+    assert!(journal::continuation(&s.db, &thread, "first").is_err());
+    let next = journal::continuation(&s.db, &thread, "second").unwrap();
+    assert_ne!(next["text"], request["text"]);
+    assert!(next["attachments"].is_null());
+    journal::reserve(&mut s, &next, "third", false).unwrap();
+    assert!(journal::reserve(&mut s, &next, "duplicate", false).is_err());
+}
+
+#[test]
 fn checkpoint_completion_retains_queue_and_protects_the_next_run() {
     for mode in ["success", "error", "restart"] {
         let dir = tempfile::tempdir().unwrap();
@@ -257,12 +285,13 @@ $turn=0
             continue frames
         }
         'thread/turns/list' {
-            $result=@{data=@(@{id='idle';status='completed';items=@(@{id='saved';type='agentMessage';text='Recovered'})})}
+            $result=@{data=@(@{id='idle';status='completed';items=@(@{id='saved';type='agentMessage';text='Recovered'})},@{id='closed';status='interrupted';items=@()})}
         }
         'turn/start' {
             $turn++
             if($turn -eq 3){exit 9}
             if($turn -eq 2){
+                if($r.params.threadId -ne 'n' -or $r.params.input[0].text -notlike 'Continue the interrupted*'){exit 13}
                 Write-Frame @{id=$r.id;result=@{turn=@{id='idle'}}}
                 Write-Frame @{method='turn/started';params=@{threadId='n';turn=@{id='idle'}}}
                 Write-Frame @{method='thread/status/changed';params=@{threadId='n';status=@{type='idle'}}}
@@ -395,12 +424,26 @@ async fn supervised_run_approval_and_uncertain_dispatch() {
             .answer(json!({"requestId":pending["requestId"],"threadId":t,"decision":"decline"}))
             .await
             .is_err());
-        e.send(
-            json!({"threadId":t,"text":"missing final","operationId":"idle"}),
-            false,
-        )
+        // Simulate a restart with an accepted turn and no final event. Only
+        // the matching interrupted turn can start one continuation.
+        let id = t.clone();
+        e.db(move |s| {
+            journal::reserve(
+                s,
+                &json!({"threadId":id,"text":"before shutdown"}),
+                "lost",
+                false,
+            )?;
+            s.db.execute("UPDATE runs SET dispatched=1 WHERE id='lost'", [])
+                .msg()?;
+            journal::state(s, &id, "lost", Some("closed"), "needsReview", None)
+        })
         .await
         .unwrap();
+        let resume = json!({"threadId":t,"runId":"lost"});
+        e.control("resumeTurn", resume.clone()).await.unwrap();
+        assert!(e.control("resumeTurn", resume).await.is_err());
+        assert_eq!(e.snapshot().await.unwrap()["queue"][0]["paused"], true);
         while e.count.load(Ordering::Acquire) > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await
         }
@@ -424,7 +467,7 @@ async fn supervised_run_approval_and_uncertain_dispatch() {
                 .as_array()
                 .unwrap()
                 .len(),
-            4
+            5
         );
     })
     .await

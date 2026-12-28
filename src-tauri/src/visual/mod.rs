@@ -7,7 +7,7 @@ use native::{Command, Proxy};
 use policy::Page;
 use serde_json::{json, Value};
 use std::{fs, path::PathBuf, sync::Mutex, thread, time::Duration};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
 struct Session {
@@ -70,11 +70,6 @@ fn open(app: AppHandle, id: Uuid, page: Page, size: (u32, u32)) -> Result<Value>
         .spawn(move || {
             let emit = |mut event: Value| {
                 event["id"] = json!(id);
-                if event["kind"] == "selection" {
-                    if let Some(main) = app.get_webview_window("main") {
-                        let _ = main.set_focus();
-                    }
-                }
                 let _ = app.emit_to("main", "zero:visual", event);
             };
             let registered = |proxy| {
@@ -85,8 +80,6 @@ fn open(app: AppHandle, id: Uuid, page: Page, size: (u32, u32)) -> Result<Value>
                     return false;
                 };
                 owner.proxy = Some(proxy);
-                drop(guard);
-                emit(json!({"kind":"ready"}));
                 true
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -142,6 +135,9 @@ pub fn shutdown() {
 }
 
 fn handle(app: AppHandle, action: &str, payload: Value) -> Result<Value> {
+    if action == "render" {
+        return policy::answer(payload["html"].as_str().unwrap_or_default()).map(Value::String);
+    }
     let id = Uuid::parse_str(payload["id"].as_str().unwrap_or_default())
         .context("Missing preview ID.")?;
     let command = match action {
@@ -159,6 +155,7 @@ fn handle(app: AppHandle, action: &str, payload: Value) -> Result<Value> {
         }
         "close" => Command::Close,
         "focus" => Command::Focus,
+        "reload" => Command::Reload,
         "pick" => Command::Pick,
         "cancel" => Command::Cancel,
         "resize" => {

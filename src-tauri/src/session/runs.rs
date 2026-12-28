@@ -104,11 +104,16 @@ impl Engine {
         queued: bool,
         reservation: Option<compare::Slot>,
     ) -> R<Value> {
-        self.admit_inner(p, queued, reservation, None).await
+        self.admit_inner(p, queued, reservation, None, None).await
+    }
+
+    pub(super) async fn resume_turn(&'static self, thread: String, prior: String) -> R<Value> {
+        self.admit_inner(json!({"threadId":thread}), false, None, None, Some(prior))
+            .await
     }
 
     pub(super) async fn dispatch_job(&'static self, job: String, target: String) -> R<Value> {
-        self.admit_inner(json!({"threadId":target}), false, None, Some(job))
+        self.admit_inner(json!({"threadId":target}), false, None, Some(job), None)
             .await
     }
 
@@ -118,6 +123,7 @@ impl Engine {
         queued: bool,
         reservation: Option<compare::Slot>,
         job: Option<String>,
+        resume: Option<String>,
     ) -> R<Value> {
         let t = key(&p, "threadId")?;
         let mut live = self.live.lock().await;
@@ -135,6 +141,14 @@ impl Engine {
         let thread = self.thread(&t).await?;
         if thread["archived"] == true {
             return Err("Restore this task before sending a message.".into());
+        }
+        if let Some(prior) = resume {
+            // Check the expected run under the same lock as admission. A double
+            // click or a different sender cannot continue a newer conversation.
+            let current = thread.clone();
+            p = self
+                .db(move |s| journal::continuation(&s.db, &current, &prior))
+                .await?;
         }
         if queued {
             if live.contains_key(&t) {
