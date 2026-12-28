@@ -2,6 +2,7 @@ export const editors = [
   {value:'notepad',label:'Notepad'},
   {value:'vscode',label:'VS Code'},
   {value:'cursor',label:'Cursor'},
+  {value:'zed',label:'Zed'},
 ]
 
 const key = 'zero.trustedEditor'

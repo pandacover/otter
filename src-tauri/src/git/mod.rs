@@ -484,6 +484,80 @@ fn idle(path: &Path) -> Result<()> {
     Ok(())
 }
 
+// The thread card only needs a small summary. Avoid collecting status entries,
+// hashing files, warming checkpoints or contacting a remote on every open.
+fn thread_summary(root: &Path) -> Value {
+    let host = std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{s} (Windows)"))
+        .unwrap_or_else(|| "Windows".into());
+    let mut card = json!({"host":host,"editors":crate::desktop::project_editors(),"checkout":"Local checkout","branch":null,
+        "base":null,"added":null,"removed":null});
+    let Ok(info) = line(
+        root,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+            "--revs-only",
+            "HEAD",
+            "--symbolic-full-name",
+            "HEAD",
+        ],
+    ) else {
+        return card;
+    };
+    let mut refs = info.lines();
+    let (Some(git_dir), Some(common_dir)) = (refs.next(), refs.next()) else {
+        return card;
+    };
+    if git_dir != common_dir {
+        card["checkout"] = json!("Git worktree");
+    }
+    if refs.next().is_none() {
+        card["branch"] = json!(line(root, &["branch", "--show-current"]).ok());
+        return card;
+    }
+    let name = refs.next().and_then(|s| s.strip_prefix("refs/heads/"));
+    card["branch"] = json!(name.unwrap_or("Detached HEAD"));
+    let upstream = name
+        .and_then(|_| line(root, &["rev-parse", "--abbrev-ref", "@{upstream}"]).ok())
+        .filter(|s| !s.is_empty());
+    let revision = if upstream.is_some() {
+        "@{upstream}"
+    } else {
+        "HEAD"
+    };
+    card["base"] = json!(upstream.as_deref().unwrap_or("HEAD"));
+    // Shortstat reports tracked files, including staged and unstaged edits.
+    // Git runs with LC_ALL=C. A clean or binary-only diff has no +/- fields.
+    if let Ok(stats) = line(
+        root,
+        &[
+            "diff",
+            "--shortstat",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            revision,
+            "--",
+        ],
+    ) {
+        let count = |suffix: &str| {
+            stats
+                .split(',')
+                .find(|s| s.ends_with(suffix))
+                .and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        card["added"] = json!(count("(+)"));
+        card["removed"] = json!(count("(-)"));
+    }
+    card
+}
+
 fn handle(dir: &Path, action: &str, p: &Value) -> Result<Value> {
     if matches!(action, "checkpointStorage" | "purgeDeleted") {
         return checkpoints::storage(dir, action, p);
@@ -491,6 +565,7 @@ fn handle(dir: &Path, action: &str, p: &Value) -> Result<Value> {
     let root = canonical(Path::new(field(p, "cwd")?))?;
     ensure!(root.is_dir(), "Choose an existing folder.");
     match action {
+        "threadSummary" => return Ok(thread_summary(&root)),
         "compareRevision" => return revisions::list(&root, p),
         "projectIcon" => return Ok(json!(favicon::find(&root))),
         "branch" => {

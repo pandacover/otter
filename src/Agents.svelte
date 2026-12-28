@@ -1,6 +1,7 @@
 ﻿<script lang="ts">
   import { onMount, untrack } from 'svelte'
-  import { UsersRound, ChevronRight, RefreshCw } from 'lucide-svelte'
+  import ChevronRight from 'lucide-svelte/icons/chevron-right'
+  import RefreshCw from 'lucide-svelte/icons/refresh-cw'
   import Flyout from './Flyout.svelte'
   import { call, on } from './bridge'
   import { isBusy, reason, type Thread } from './session'
@@ -19,8 +20,12 @@
     result?: string
   }
   type Report = { agents: Agent[]; missing?: boolean; limited?: boolean }
-  let { thread }: {thread:Thread} = $props()
-  let anchor = $state<HTMLElement>()
+  let { thread, anchor = $bindable(), cardOpen, counts }:{
+    thread:Thread
+    anchor?:HTMLElement
+    cardOpen:boolean
+    counts:(total:number|undefined, running:number, limited:boolean)=>void
+  } = $props()
   let report = $state.raw<Report>({agents:[]})
   let failure = $state('')
   let loading = $state(false)
@@ -61,21 +66,20 @@
     loading=false
   }
   $effect(()=>{
-    void current
-    // A slow response from another chat cannot repopulate this one.
-    untrack(close)
-    report={agents:[]}
-    failure=''
+    const total = report.agents.length
+    counts(failure || (!total && (loading || report.missing)) ? undefined : total, running, !!report.limited)
   })
+  // The parent keys this component by thread. Only fetch a closed card's
+  // summary during a run, when the header can show live agent activity.
   $effect(()=>{
-    void current
-    void busy
-    if (native) untrack(()=>void load())
+    const runningTurn = busy
+    if (anchor || (native && (runningTurn || cardOpen))) untrack(()=>void load())
+    else close()
   })
   onMount(()=>{
     let timer:ReturnType<typeof setTimeout>|undefined
     const stop=on<{threadId:string}>('agents', event=>{
-      if (event.threadId!==current) return
+      if (event.threadId!==current || !(busy || cardOpen || anchor)) return
       clearTimeout(timer)
       timer=setTimeout(()=>void load(),150)
     })
@@ -87,18 +91,11 @@
   })
 </script>
 
-<button class={['z-icon','agents',{chosen:!!anchor}]} title="Subagents in this thread" aria-label="Subagents" aria-expanded={!!anchor}
-  onclick={event=>{if(anchor) close(); else {anchor=event.currentTarget; void load()}}}>
-  <UsersRound size={16}/>
-  {#if report.agents.length}
-    <span class={{active:running>0}}>{running || (report.limited ? '200+' : report.agents.length)}</span>
-  {/if}
-</button>
 {#if anchor}
   <Flyout {anchor} {close} label="Thread subagents" width={380} form>
     <div class="agents-panel">
       <div class="z-flex heading">
-        <strong>Subagents</strong>
+        <strong>Codex subagents</strong>
         <span class="z-fill">{#if report.agents.length}{running ? running+' running · ' : ''}{report.agents.length}{report.limited?'+':''} total{/if}</span>
         <button class="z-icon" aria-label="Refresh subagents" disabled={loading} onclick={()=>void load()}><RefreshCw size={14}/></button>
       </div>
@@ -138,9 +135,6 @@
 {/if}
 
 <style>
-  .agents {position:relative;flex-shrink:0}
-  .agents.chosen {color:var(--accent);background:var(--accent-soft)}
-  .agents span {position:absolute;right:-2px;bottom:-1px;font:600 10px/1.2 system-ui;background:var(--raised);border-radius:4px;padding:0 2px}
   .agents-panel {text-align:left;white-space:normal;line-height:1.5;user-select:text;font-weight:400;color:var(--text)}
   .heading {gap:9px;padding-bottom:8px}
   .heading strong {font-size:14px;font-weight:610}

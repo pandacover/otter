@@ -6,7 +6,6 @@
     Box,
     CalendarClock,
     ChevronDown,
-    PanelRight,
     GitCompare,
     PanelLeft,
     Search,
@@ -36,9 +35,8 @@
   import Rewind from './timeline/Rewind.svelte'
   import { positions } from './timeline/history'
   import type { RewindMode } from './session'
-  import Agents from './Agents.svelte'
+  import ThreadCard from './ThreadCard.svelte'
   import Panorama from './Panorama.svelte'
-  import Orchestration from './Orchestration.svelte'
   import { isTauri } from '@tauri-apps/api/core'
   import { getCurrentWebview } from '@tauri-apps/api/webview'
   import WindowControls from './WindowControls.svelte'
@@ -74,6 +72,7 @@
     anchor = $state<HTMLElement>(),
     point = $state<{x:number; y:number}>()
   let titleButton = $state<HTMLButtonElement>()
+  let scriptRequest = $state<{threadId:string}>()
   let width = $state(window.innerWidth),
     smallNav = $state(false),
     drawer = $state<HTMLElement>(),
@@ -310,11 +309,17 @@
       composer.chooseProject()
       return
     }
+    scriptRequest = undefined
     if (!panel) previousFocus = document.activeElement as HTMLElement
     smallNav = false
     checkpoint = thread && (turn || file) ? {threadId:thread.id,cwd:thread.cwd,id:turn,file} : undefined
     panel = id
     void tick().then(() => drawer?.querySelector('button')?.focus({ preventScroll: true }))
+  }
+  function addScript() {
+    if (!thread) return
+    revealPanel('automation')
+    scriptRequest = {threadId:thread.id}
   }
   function togglePanel(id: Panel) {
     if (panel === id) closePanel()
@@ -635,27 +640,21 @@
         </Flyout>
       {/if}
     {/if}
-    <button class={['studio-toggle','z-btn',{chosen:studio}]} title="Blender Studio" aria-label="Studio" aria-pressed={studio} onclick={()=>togglePanel('studio')}>
-      <Box size={16}/>Studio
-      {#if thread&&proposals.get(thread.id)?.length}<b>{proposals.get(thread.id)?.length}</b>{:else if thread&&studioOwner===thread.id}<i></i>{/if}
-    </button>
     {#if thread}
       {#if thread.checkpointPending}
         <span class="state" role="status">Saving checkpoint…</span>
       {:else if (busy && !(thread.status==='waiting' && waiting.some(r=>r.threadId===thread?.id)))||review||thread.status==='failed'}
         <span class={['state',{hot:busy,'z-danger':review||thread.status==='failed'}]} role="status">{labels[thread.status]}</span>
       {/if}
-      <div class="actions z-flex">
-        {#key thread.id}
-          <Orchestration {thread} threads={data.threads} openTask={id=>void open(id)}/>
-          <Agents {thread}/>
-        {/key}
-        {#each panels.filter(p=>p.id!=='changes'&&p.id!=='studio') as p}
-          <button class={['z-icon',{chosen:panel===p.id}]} title={p.name} aria-label={p.name} aria-pressed={panel===p.id} onclick={()=>togglePanel(p.id)}><p.icon size={16}/></button>
-        {/each}
-        <button class={['changes z-icon',{chosen:panel==='changes'}]} aria-label="Changes and files" title={panel==='changes'?'Hide changes':'Changes and files'} aria-pressed={panel==='changes'} onclick={()=>togglePanel('changes')}><PanelRight size={16}/></button>
-      </div>
+      {#key thread.id}
+        <ThreadCard {thread} threads={data.threads} {origin} {panels} {panel} {togglePanel} {addScript} {notify}
+          studioConnected={studioOwner===thread.id} proposals={proposals.get(thread.id)?.length ?? 0}
+          manage={anchor=>thread && manage(thread,anchor)} openTask={id=>void open(id)}/>
+      {/key}
     {:else}
+      <button class={['studio-toggle','z-btn',{chosen:studio}]} title="Blender Studio" aria-label="Studio" aria-pressed={studio} onclick={()=>togglePanel('studio')}>
+        <Box size={16}/>Studio
+      </button>
       <button class="scratch z-flex" onclick={()=>show('scratch')}><SquarePen size={15}/>Start a scratch task</button>
     {/if}
     {#if isTauri()}<WindowControls/>{/if}
@@ -767,7 +766,7 @@
             {:catch error}<p role="alert">{reason(error)}</p>{/await}
           {:else}
             {#await import('./AutomationPanel.svelte') then module}
-              <module.default {...props}/>
+              <module.default {...props} {scriptRequest}/>
             {:catch error}<p role="alert">{reason(error)}</p>{/await}
           {/if}
         {/key}
@@ -851,13 +850,8 @@
   .scratch:hover {background:var(--hover); color:var(--text)}
   .origin {color:var(--muted); font-size:12px; align-self:flex-start; margin:6px 24px; max-width:calc(100% - 48px)}
   .origin:hover {color:var(--accent)}
-  .actions {gap:1px;flex:none}
-  .changes {margin-left:2px}
-  .changes.chosen {background:var(--hover);color:var(--text)}
   .studio-toggle {margin-right:4px;font-size:12px;gap:6px;flex:none}
   .studio-toggle.chosen {border-color:var(--accent-soft)}
-  .studio-toggle b {border-radius:6px;background:var(--action);color:white;padding:0 5px}
-  .studio-toggle i {width:6px;height:6px;border-radius:50%;background:#34bb87}
   .stage {container-type:inline-size;display:flex;overflow:hidden;border:1px solid var(--line);border-radius:11px;margin-left:6px;background:var(--bg)}
   .studio main {flex:0 0 clamp(314px,30vw,540px);--reading:14px}
   .studio .body.home::before {display:none}
@@ -911,6 +905,6 @@
   p[role=alert] {color:var(--danger); overflow-wrap:anywhere}
   @media (max-width:1000px) {
     .state{display:none}
-    .actions,.top {gap:0}
+    .top {gap:0}
   }
 </style>

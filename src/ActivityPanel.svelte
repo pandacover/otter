@@ -5,7 +5,7 @@
   import { call } from './bridge'
   import Usage from './Usage.svelte'
   import LinkedTask from './LinkedTask.svelte'
-  import { reason, isBusy, type Thread, type Snapshot, type Goal } from './session'
+  import { reason, isBusy, speedOptions, standardTier, type Thread, type Snapshot, type Goal } from './session'
   let {
     thread,
     data,
@@ -50,6 +50,8 @@
     modelA = $state(''),
     modelB = $state('')
   const goal = $derived(thread.goal)
+  const model = $derived(data.models.find(m => thread.model ? m.model===thread.model : m.isDefault))
+  const speed = $derived(speedOptions(model).find(s=>s.value===(thread.serviceTier??standardTier)))
   $effect(() => {
     const { id, status, runId } = thread
     if (!id || (!status && !runId)) return
@@ -119,7 +121,7 @@
   <section>
     <h3>{thread.title}</h3>
     <div class="z-mute">{thread.cwd}</div>
-    <p>{permissionLabel(thread)}{thread.plan?' · Plan':''} · {thread.model||'Default model'}{thread.effort?' · '+thread.effort:''}</p>
+    <p>{permissionLabel(thread)}{thread.plan?' · Plan':''} · {model?.displayName||thread.model||'Default model'}{thread.effort?' · '+thread.effort:''} · {speed ? speed.label+' speed' : 'Saved speed unavailable'}</p>
     {#if thread.forkTurnId}<p class="z-mute">Inherited context through turn {thread.forkTurnId}</p>{/if}
     <button class="z-btn" onclick={showChanges}><GitCompare size={15}/>Inspect changes</button>
   </section>

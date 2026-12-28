@@ -1,6 +1,6 @@
 import { call } from '../bridge'
 import { permissionMode } from '../permissions'
-import { isBusy, reason, type Message, type Snapshot, type Thread } from '../session'
+import { isBusy, reason, standardTier, type Message, type Snapshot, type Thread } from '../session'
 import type { Workspace } from '../workspace.svelte'
 import type { Identity, Scene } from './scene'
 
@@ -69,7 +69,7 @@ export class Workflow {
     return {
       operationId:crypto.randomUUID(),threadId:t.id,mode:'send',text,attachments:[],
       permission:permissionMode(t),plan:!!t.plan,revision:t.revision,previousRun:t.runId??null,
-      model:t.model,effort:t.effort,studioWorkflow:{...scope,review},
+      model:t.model,effort:t.effort,serviceTier:t.serviceTier ?? standardTier,studioWorkflow:{...scope,review},
     }
   }
   start(scene:Identity & Pick<Scene,'owner'|'collab'>,memory:string){

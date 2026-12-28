@@ -28,6 +28,7 @@ export interface Thread {
   archived: boolean
   model?: string | null
   effort?: string | null
+  serviceTier?: string | null
   readOnly: boolean
   nativeId?: string | null
   forkTurnId?: string | null
@@ -63,6 +64,21 @@ export interface Model {
   isDefault: boolean
   supportedReasoningEfforts: { reasoningEffort: string; description: string }[]
   defaultReasoningEffort: string
+  serviceTiers?: { id: string; name: string; description: string }[]
+  defaultServiceTier?: string | null
+  additionalSpeedTiers?: string[]
+}
+
+// Standard is always explicit, even when the model recommends another speed.
+// The host normalizes supported legacy speeds into the same catalog.
+export const standardTier = 'default'
+export function speedOptions(model?: Model) {
+  return [
+    { value:standardTier, label:'Standard', detail:'Standard speed and usage' },
+    ...(model?.serviceTiers ?? []).map(t => ({
+      value:t.id, label:t.name, detail:t.description || 'Usage may differ from Standard.',
+    })),
+  ]
 }
 export type RewindMode = 'edit' | 'editRevert' | 'revert'
 export interface Message {
@@ -107,6 +123,7 @@ export interface Queued {
   paused: boolean
   model?: string | null
   effort?: string | null
+  serviceTier?: string | null
 }
 export interface Goal {
   objective: string

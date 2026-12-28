@@ -41,6 +41,9 @@ impl Engine {
                     break;
                 }
             }
+            for model in &mut models {
+                speed::normalize(model);
+            }
             if let Ok(v) = self
                 .client
                 .request(g, "account/rateLimits/read", json!({}))
@@ -160,7 +163,7 @@ impl Engine {
             permissions::mode(thread)
         };
         let mut child = json!({"projectId":thread["projectId"],"cwd":thread["cwd"],"parentId":t,"title":p["title"],
-            "readOnly":read_only,"permission":mode,"plan":thread["plan"]==true,"model":thread["model"],"effort":thread["effort"]});
+            "readOnly":read_only,"permission":mode,"plan":thread["plan"]==true,"model":thread["model"],"effort":thread["effort"],"serviceTier":thread["serviceTier"]});
         let turn = through.or_else(|| thread["turnId"].as_str());
         if fork {
             let (g, identity) = self.connect(false).await?;

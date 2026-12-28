@@ -24,8 +24,9 @@ export class Draft {
   delivery?: Promise<void>
   stopping = $state(false)
   updating = $state(false)
-  model = $state('')
-  effort = $state('')
+  // Local choices for a queued or pending message. Otherwise follow the latest
+  // thread snapshot, including changes made while this draft was inactive.
+  selection = $state.raw<Pick<Thread,'model'|'effort'|'serviceTier'>>()
   writes: DraftWrites
 
   constructor(thread: Thread | undefined, notify: (text: string) => void) {
@@ -42,8 +43,6 @@ export class Draft {
     this.revision = thread?.revision ?? 0
     this.text = thread?.draft ?? ''
     this.attachments = [...(thread?.attachments ?? [])]
-    this.model = thread?.model ?? ''
-    this.effort = thread?.effort ?? ''
     this.writes = new DraftWrites(async () => {
       try {
         const saved = await call<Thread>('session', 'draft', {
@@ -107,8 +106,6 @@ export class Drafts {
     this.entries.delete('')
     draft.id = thread.id
     draft.revision = thread.revision
-    draft.model = thread.model || ''
-    draft.effort = thread.effort || ''
     this.entries.set(thread.id, draft)
     if (draft.text || draft.attachments.length) draft.writes.change()
   }

@@ -9,16 +9,17 @@ vi.mock('./bridge',()=>({call:vi.fn(),on:vi.fn()}))
 const thread={id:'chat',nativeId:'native',status:'running'} as Thread
 const stub={id:'child',name:'/root/inspect_sources',nickname:'Newton',status:'running',model:'model',effort:'high'}
 let receive:(e:unknown)=>void
+const anchor=document.createElement('button')
 beforeEach(()=>{
+  document.body.append(anchor)
   vi.mocked(on).mockImplementation(async (_,handler)=>{receive=handler;return ()=>{}})
 })
-afterEach(()=>{cleanup();vi.resetAllMocks()})
+afterEach(()=>{cleanup();anchor.remove();vi.resetAllMocks()})
 
 it('scopes the flyout to the current thread and updates open agent details in place',async()=>{
   let row={...stub,result:''}
   vi.mocked(call).mockImplementation(async()=>({agents:[row]}))
-  render(Agents,{thread})
-  await fireEvent.click(screen.getByRole('button',{name:'Subagents'}))
+  render(Agents,{props:{thread,cardOpen:false,anchor,counts:vi.fn()}})
   expect(call).toHaveBeenLastCalledWith('session','agents',{threadId:'chat',details:true})
   const task=await screen.findByText('inspect sources')
   const details=task.closest('details')!
@@ -41,10 +42,11 @@ it('scopes the flyout to the current thread and updates open agent details in pl
 it('discards results that arrive after switching chats',async()=>{
   let pending!:(rows:unknown)=>void
   vi.mocked(call).mockImplementation(async(_,__,p)=>p?.details ? new Promise(resolve=>pending=resolve) : {agents:[]})
-  const app=render(Agents,{thread})
-  await fireEvent.click(screen.getByRole('button',{name:'Subagents'}))
-  await app.rerender({thread:{...thread,id:'another'}})
+  const counts = vi.fn()
+  const app=render(Agents,{props:{thread,cardOpen:false,anchor,counts}})
+  await app.rerender({thread:{...thread,id:'another'},anchor:undefined,cardOpen:true})
   pending({agents:[stub]})
   await waitFor(()=>expect(screen.queryByRole('group')).toBeNull())
   expect(screen.queryByText('inspect sources')).toBeNull()
+  expect(counts).not.toHaveBeenCalledWith(1,1,false)
 })

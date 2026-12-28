@@ -10,8 +10,13 @@ pub(super) fn paused(db: &Connection, owner: &str) -> R<bool> {
 }
 
 fn snapshot(t: &Value) -> Value {
-    json!({"cwd":t["cwd"],"permission":t["permission"],"plan":t["plan"]==true,
-        "model":t["model"],"effort":t["effort"],"revision":t["revision"],"runId":t["runId"]})
+    let mut scope = json!({"cwd":t["cwd"],"permission":t["permission"],"plan":t["plan"]==true,
+        "model":t["model"],"effort":t["effort"],"revision":t["revision"],"runId":t["runId"]});
+    // Existing pending jobs predate speed selection and implicitly use Standard.
+    if t["serviceTier"].is_string() && t["serviceTier"] != "default" {
+        scope["serviceTier"] = t["serviceTier"].clone();
+    }
+    scope
 }
 
 fn available(s: &Store, t: &Value) -> R<()> {

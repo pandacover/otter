@@ -1,5 +1,5 @@
 use super::*;
-use crate::session::{native_tools::STUDIO_TOOLS_VERSION, permissions};
+use crate::session::{native_tools::STUDIO_TOOLS_VERSION, permissions, speed};
 
 fn project_row(row: &Row<'_>) -> rusqlite::Result<Value> {
     Ok(json!({
@@ -29,6 +29,9 @@ fn thread_row(row: &Row<'_>) -> rusqlite::Result<Value> {
     }
     value["readOnly"] = row.get::<_, bool>("read_only")?.into();
     value["permission"] = json!(permissions::mode(&value));
+    if value["serviceTier"].is_null() {
+        value["serviceTier"] = json!("default");
+    }
     value["permissionLocked"] =
         json!(row.get::<_, bool>("inherited_read_only")? || row.get::<_, bool>("parent_locked")?);
     value["pinned"] = row.get::<_, bool>("pinned")?.into();
@@ -265,6 +268,11 @@ impl Store {
         let id = Uuid::new_v4().to_string();
         let title = label(p, "title", "New task")?;
         let mut extra = json!({"permission":permission,"plan":flag(p,"plan",false)?});
+        // Leave Standard implicit so empty tasks remain reusable placeholders.
+        let tier = speed::selection(p, &Value::Null)?;
+        if tier != "default" {
+            extra["serviceTier"] = json!(tier);
+        }
         if linked && native.is_some() {
             if let Some(turn) = p["forkTurnId"].as_str() {
                 extra["forkTurnId"] = json!(turn);
@@ -334,10 +342,12 @@ impl Store {
         let plan = flag(p, "plan", old["plan"] == true)?;
         let model = p.get("model").unwrap_or(&old["model"]).as_str();
         let effort = p.get("effort").unwrap_or(&old["effort"]).as_str();
+        let tier = speed::selection(p, &old)?;
         if old["permission"] != permission
             || plan != (old["plan"] == true)
             || model != old["model"].as_str()
             || effort != old["effort"].as_str()
+            || tier != old["serviceTier"]
         {
             ensure!(
                 editable(&old),
@@ -361,7 +371,7 @@ impl Store {
                 read_only,
                 model,
                 effort,
-                json!({"permission":permission,"plan":plan}).to_string(),
+                json!({"permission":permission,"plan":plan,"serviceTier":(tier != "default").then_some(tier)}).to_string(),
                 id
             ],
         )?;

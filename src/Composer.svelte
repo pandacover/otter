@@ -1,10 +1,11 @@
 <script lang="ts">
   import Picker from './Picker.svelte'
   import Flyout from './Flyout.svelte'
+  import Gauge from 'lucide-svelte/icons/gauge'
   import ModelPicker from './composer/ModelPicker.svelte'
   import { convertFileSrc, isTauri } from '@tauri-apps/api/core'
   import Video from 'lucide-svelte/icons/video'
-  import { isVideo } from './session'
+  import { isVideo, speedOptions, standardTier } from './session'
   import { permissionMode } from './permissions'
   import type { Identity, Message, Permission } from './session'
   import { onMount, tick, untrack } from 'svelte'
@@ -50,8 +51,7 @@
   const draft = $derived(editing?.draft ?? drafts.get(thread))
   function editQueued(item: Queued) {
     if (!thread || thread.id!==item.threadId) return
-    const editor = new Draft({...thread, id:'', draft:item.text, attachments:item.attachments,
-      model:item.model, effort:item.effort}, notify)
+    const editor = new Draft({...thread, id:'', draft:item.text, attachments:item.attachments}, notify)
     edits.set(thread.id,{item, draft:editor})
     library = undefined
     void tick().then(focus)
@@ -72,14 +72,19 @@
     identity?.permissionBlocks?.[permissionMode(thread)] ||
     (thread.plan && identity?.planAvailable === false ? 'Plan mode is unavailable. Refresh Codex or choose Build.' : '')
   ))
-  const model = $derived(draft.model ? models.find(m => m.model === draft.model) : models.find(m => m.isDefault) ?? models[0])
+  const settings = $derived(draft.selection ?? editing?.item ?? thread)
+  const model = $derived(settings?.model ? models.find(m => m.model === settings?.model) : models.find(m => m.isDefault) ?? models[0])
+  const speeds = $derived(speedOptions(model))
+  const serviceTier = $derived(settings?.serviceTier ?? standardTier)
+  const speed = $derived(speeds.find(s => s.value === serviceTier))
   const efforts = $derived(model?.supportedReasoningEfforts ?? [])
-  const effort = $derived(draft.effort || model?.defaultReasoningEffort || '')
+  const effort = $derived(settings?.effort || model?.defaultReasoningEffort || '')
   const selectedEffort = $derived(efforts.find(e => e.reasoningEffort === effort))
   const problem = $derived(!accountReady || !thread || mode === 'steer' ? '' :
     permissionProblem ? permissionProblem :
     !models.length ? 'No Codex models available.' :
     !model ? 'The saved model is unavailable. Choose another model.' :
+    !speed ? 'The saved speed is unavailable. Choose a supported speed.' :
     effort && efforts.length && !selectedEffort ? 'Choose a supported reasoning effort.' : '')
   const blocked = $derived(locked || !!draft.attaching || (!draft.text.trim() && !draft.attachments.length) || !!problem || staleTurn || stopping ||
     thread?.status === 'needsReview' || !!thread?.archived)
@@ -180,6 +185,7 @@
   export function restoreDraft(saved:Thread) {
     const target = drafts.get(saved)
     target.revision = saved.revision
+    target.selection = undefined
     target.saveSuggestion('')
     target.steering = target.suggestionRun = target.error = ''
     target.text = saved.draft
@@ -272,20 +278,27 @@
     }
   }
 
-  async function configure(options: {model?: string; effort?: string | null; permission?: Permission; plan?: boolean}) {
+  async function configure(options: {model?: string; effort?: string | null; serviceTier?: string; permission?: Permission; plan?: boolean}) {
     const target = draft
-    if (!thread || locked) return
-    if (busy || thread.checkpointPending || !target.id) {
-      if (options.model) target.model = options.model
-      if ('effort' in options) target.effort = options.effort || ''
+    if (!thread || thread.archived || locked || mode === 'steer') return
+    // Keep the speed bound to the model the user saw, including a previously
+    // implicit default. A new model never inherits the old model's paid speed.
+    const selection = 'model' in options || 'effort' in options || 'serviceTier' in options ? {
+      model: options.model ?? model?.model,
+      effort: 'effort' in options ? options.effort : effort || null,
+      serviceTier: options.serviceTier ?? (options.model && options.model !== model?.model ? standardTier : serviceTier),
+    } : undefined
+    if (busy || thread.checkpointPending || editing) {
+      if (selection) target.selection = selection
       return
     }
     target.updating = true
     try {
-      const saved = await call<Thread>('session', 'update', { threadId: target.id, ...options })
-      if (options.model) target.model = saved.model || ''
-      if ('effort' in options) target.effort = saved.effort || ''
+      const saved = await call<Thread>('session', 'update', { threadId: target.id, ...options, ...selection })
+      if (selection) target.selection = {model:saved.model, effort:saved.effort, serviceTier:saved.serviceTier}
       await refresh()
+      if (selection && thread?.id === target.id && saved.model === thread.model && saved.effort === thread.effort &&
+          (saved.serviceTier ?? standardTier) === (thread.serviceTier ?? standardTier)) target.selection = undefined
     } catch (e) { notify(reason(e)) }
     finally { target.updating = false }
   }
@@ -299,7 +312,7 @@
       try {
         await call('session','queue',{threadId:item.threadId, id:item.id, op:'replace',
           originalText:item.text, originalAttachments:[...item.attachments],
-          text:target.text, attachments:[...target.attachments], model:model?.model, effort:effort||undefined})
+          text:target.text, attachments:[...target.attachments], model:model?.model, effort:effort||undefined, serviceTier})
         edits.delete(item.threadId)
         notify('Message updated. Resume the queue when ready.')
         refresh()
@@ -323,7 +336,7 @@
       operationId: crypto.randomUUID(), threadId: thread.id, mode,
       permission: permissionMode(thread), plan: !!thread.plan,
       turnId: target.steering || undefined, text: target.text, attachments: [...target.attachments],
-      model: mode === 'steer' ? undefined : model?.model, effort: mode === 'steer' ? undefined : effort || undefined,
+      ...(mode === 'steer' ? {} : { model:model?.model, effort:effort || undefined, serviceTier }),
     }
     target.sending = true
     target.pending = mode
@@ -337,6 +350,7 @@
       try {
         await target.writes.flush()
         await call('session', 'send', { ...request, revision: target.revision })
+        if (request.mode !== 'steer') target.selection = undefined
         target.steering = ''
         target.change(target.followup, [])
       } catch (e) {
@@ -546,9 +560,21 @@
         <div class="control model">
           {#key draft}
             <ModelPicker {thread} {models} {model} {effort} {identity} {permissionLock} {configure} {locked} bind:favoriteModels
-              saved={draft.model} disabled={mode==='steer' || draft.sending} taskLocked={busy || !!thread.checkpointPending || !!editing || thread.archived}/>
+              saved={settings?.model ?? ''} disabled={mode==='steer' || draft.sending || thread.archived} taskLocked={busy || !!thread.checkpointPending || !!editing || thread.archived}/>
           {/key}
         </div>
+        {#if model && mode !== 'steer'}
+          <div class={['control','speed',{custom:serviceTier!==standardTier}]}>
+            {#key draft}
+              <Picker label="Speed" variant="inline" value={serviceTier} options={speeds}
+                title={!speed ? 'Choose a supported speed' : speeds.length===1 ? 'Only Standard speed is available for this model' : 'Speed · '+speed.label+' · '+speed.detail}
+                disabled={locked || thread.archived || (speeds.length===1 && !!speed)}
+                onchange={value=>void configure({serviceTier:value})}>
+                <Gauge size={15}/><span class="z-clip">{speed?.label ?? 'Unavailable'}</span>
+              </Picker>
+            {/key}
+          </div>
+        {/if}
       {:else if accountReady}
         <span class="z-mute">Codex</span>
       {/if}
@@ -580,7 +606,7 @@
 
 </div>
 {#if library && libraryAnchor && thread && libraryDraft === draft}
-  <Library anchor={libraryAnchor} view={library} threadId={thread.id} text={draft.text} attachments={draft.attachments} {queue}
+  <Library anchor={libraryAnchor} view={library} threadId={thread.id} text={draft.text} attachments={draft.attachments} {queue} {models}
     {editQueued} turnId={thread.status==='running'?thread.turnId??undefined:undefined} archived={thread.archived} {apply} {refresh} close={() => library = undefined}/>
 {/if}
 {#if preview}
@@ -660,7 +686,10 @@
   .file button:hover,.folder:hover { color:var(--text); background:var(--hover); }
   .mode:has(:disabled) :global(.lucide-chevron-down) { display:none }
   .model { color:var(--text); max-width:58%; margin-left:3px; }
-  .mode { color:var(--accent); }
+  .speed {max-width:25%}
+  .speed :global(.inline:disabled) {opacity:1}
+  .speed :global(.inline:disabled .lucide-chevron-down) {display:none}
+  .speed.custom,.mode { color:var(--accent); }
   .send,.stop,.connect { background:var(--action); color:white; border-radius:6px; margin-left:4px; width:29px; height:29px; justify-content:center; }
   .send {box-shadow:inset 0 0 0 1px #0002,0 1px 2px #0001}
   .send:disabled {opacity:.62}
@@ -694,6 +723,8 @@
     .toolbar { gap:1px; padding-inline:7px; }
     .control :global(.inline),.folder { padding-inline:5px; gap:4px; }
     .toolbar:has(.mode) .model { max-width:36%; }
+    .speed :global(.lucide-chevron-down) {display:none}
+    .speed {max-width:34%}
     .context { gap:2px; }
     .model { margin-left:0; }
   }

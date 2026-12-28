@@ -14,6 +14,7 @@ mod prediction;
 mod profile;
 mod protocol;
 mod runs;
+mod speed;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -339,6 +340,12 @@ impl Engine {
         )
         .await
     }
+}
+
+pub(crate) async fn thread_directory(id: &str) -> R<PathBuf> {
+    let engine = ENGINE.get().ok_or("Session service is starting.")?;
+    let thread = engine.thread(id).await?;
+    Ok(PathBuf::from(key(&thread, "cwd")?))
 }
 
 pub(crate) async fn studio_task(id: &str, guests: Option<&[Value]>) -> R<String> {

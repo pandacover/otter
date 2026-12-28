@@ -56,6 +56,28 @@ fn decisions_never_expand() {
 }
 
 #[test]
+fn speed_stays_with_the_model_and_queued_turn_that_selected_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, id) = local(dir.path());
+    let fast = json!({"threadId":id,"model":"a","serviceTier":"priority","text":"queued"});
+    store.action("update", &fast).unwrap();
+    journal::enqueue(&mut store, &fast, false).unwrap();
+    let changed = store
+        .action("update", &json!({"threadId":id,"model":"b"}))
+        .unwrap();
+    assert_eq!(changed["serviceTier"], "default");
+    let queued = journal::list(&store.db, Some(&id)).unwrap()[0].clone();
+    assert_eq!(queued["serviceTier"], "priority");
+    let account = json!({"account":"user","models":[{"model":"a","serviceTiers":[]}]});
+    assert!(runs::validate(&queued, &account).is_err());
+    journal::reserve(&mut store, &queued, "run", true).unwrap();
+    let current = store.thread(&id).unwrap();
+    assert_eq!(current["model"], "b");
+    assert_eq!(current["serviceTier"], "default");
+    assert!(store.action("update", &fast).is_err());
+}
+
+#[test]
 fn queue_and_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let (mut s, t) = local(dir.path());
@@ -258,7 +280,7 @@ $turn=0
         'initialize' {$result=@{userAgent='zero/0.179.0 (Windows)'}}
         'initialized' {continue frames}
         'account/read' {$result=@{account=@{type='apiKey'}}}
-        'model/list' {$result=@{data=@()}}
+        'model/list' {$result=@{data=@(@{model='m';isDefault=$true;serviceTiers=@(@{id='priority';name='Fast'})})}}
         'account/rateLimits/read' {$result=@{}}
         'configRequirements/read' {$result=@{requirements=$null}}
         'collaborationMode/list' {$result=@{data=@()}}
@@ -289,6 +311,8 @@ $turn=0
         }
         'turn/start' {
             $turn++
+            if($turn -eq 1 -and $r.params.serviceTierForTurn -ne 'priority'){exit 16}
+            if($turn -eq 2 -and $r.params.serviceTierForTurn -ne 'default'){exit 17}
             if($turn -eq 3){exit 9}
             if($turn -eq 2){
                 if($r.params.threadId -ne 'n' -or $r.params.input[0].text -notlike 'Continue the interrupted*'){exit 13}
@@ -358,7 +382,7 @@ async fn supervised_run_approval_and_uncertain_dispatch() {
     });
     tokio::time::timeout(Duration::from_secs(20), async {
         e.send(
-            json!({"threadId":t,"text":"hello","operationId":"a"}),
+            json!({"threadId":t,"text":"hello","operationId":"a","serviceTier":"priority"}),
             false,
         )
         .await
@@ -392,6 +416,10 @@ async fn supervised_run_approval_and_uncertain_dispatch() {
         let history = e.store("history", json!({"threadId":t})).await.unwrap();
         assert_eq!(history["messages"].as_array().unwrap().len(), 2);
         assert_eq!(history["messages"][1]["text"], "hello");
+        assert_eq!(e.thread(&t).await.unwrap()["serviceTier"], "priority");
+        e.store("update", json!({"threadId":t,"serviceTier":"default"}))
+            .await
+            .unwrap();
         let goal = e
             .control(
                 "goal",
@@ -513,12 +541,13 @@ fn steering_consumes_the_saved_queue_item_exactly_once_and_keeps_evidence() {
         .unwrap()
         .to_owned();
     let replace = json!({"threadId":t,"id":id,"op":"replace","originalText":"first","originalAttachments":[],
-        "attachments":[],"text":"revised","model":"m","effort":"high"});
+        "attachments":[],"text":"revised","model":"m","effort":"high","serviceTier":"priority"});
     journal::edit(&mut s, &replace).unwrap();
     assert!(journal::edit(&mut s, &replace).is_err());
     let (input, body) = journal::take_for_steer(&mut s, &t, &id, "token", "r").unwrap();
     assert_eq!(input[0]["text"], "revised");
     assert_eq!(body["effort"], "high");
+    assert_eq!(body["serviceTier"], "priority");
     assert!(journal::take_for_steer(&mut s, &t, &id, "duplicate", "r").is_err());
     assert!(journal::list(&s.db, None)
         .unwrap()

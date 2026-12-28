@@ -171,6 +171,7 @@ fn editor_binary(editor: &str) -> Option<PathBuf> {
             "Programs/Microsoft VS Code/Code.exe",
         ],
         "cursor" => ["Cursor/Cursor.exe", "Programs/cursor/Cursor.exe"],
+        "zed" => ["Zed/bin/zed.exe", "Programs/Zed/bin/zed.exe"],
         "notepad" => {
             return std::env::var_os("SystemRoot")
                 .map(PathBuf::from)
@@ -185,17 +186,41 @@ fn editor_binary(editor: &str) -> Option<PathBuf> {
         .filter_map(|(root, path)| std::env::var_os(root).map(|v| PathBuf::from(v).join(path)))
         .find(|p| p.is_absolute() && p.is_file())
 }
+const FOLDER_EDITORS: [&str; 3] = ["vscode", "cursor", "zed"];
+
+pub(crate) fn project_editors() -> Vec<&'static str> {
+    FOLDER_EDITORS
+        .into_iter()
+        .filter(|id| editor_binary(id).is_some())
+        .collect()
+}
+
 pub(crate) fn open_editor(path: &Path, editor: &str, line: Option<u64>) -> Result<(), String> {
     if !path.is_absolute() || !path.is_file() {
         return Err("Choose a regular file.".into());
     }
+    launch_editor(path, editor, line, false)
+}
+
+fn launch_editor(path: &Path, editor: &str, line: Option<u64>, folder: bool) -> Result<(), String> {
     let exe = editor_binary(editor).ok_or(
         "Editor not installed in a standard location. Choose another in Settings → Workspace.",
     )?;
     let mut command = std::process::Command::new(&exe);
     command.current_dir(exe.parent().ok_or("Missing editor folder.")?);
-    if editor != "notepad" {
-        command.arg("--goto").arg(format!(
+    if editor == "zed" {
+        // Use the bundled CLI without a transient console window.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+    }
+    if !folder && editor != "notepad" {
+        if editor != "zed" {
+            command.arg("--goto");
+        }
+        command.arg(format!(
             "{}:{}",
             path.display(),
             line.filter(|v| *v > 0).unwrap_or(1)
@@ -276,6 +301,25 @@ pub async fn dispatch(app: AppHandle, action: &str, p: Value) -> Result<Value, S
             })
             .await
             .map_err(|e| e.to_string())?
+        }
+        "editProject" => {
+            // Resolve the saved checkout, never an arbitrary path or program from the webview.
+            let id = p["threadId"].as_str().ok_or("Missing task.")?;
+            let path = crate::session::thread_directory(id).await?;
+            if !path.is_absolute() || !path.is_dir() {
+                return Err("The workspace folder is unavailable.".into());
+            }
+            match p["editor"].as_str() {
+                Some("explorer") => app
+                    .opener()
+                    .open_path(path.to_string_lossy().to_string(), None::<&str>)
+                    .map_err(|e| e.to_string())?,
+                Some(editor) if FOLDER_EDITORS.contains(&editor) => {
+                    launch_editor(&path, editor, None, true)?
+                }
+                _ => return Err("Choose a folder editor or File Explorer.".into()),
+            }
+            Ok(Value::Null)
         }
         "editFile" => {
             let path = crate::git::workspace_item(&p).map_err(|e| format!("{e:#}"))?;
