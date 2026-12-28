@@ -49,6 +49,19 @@ it('loads a single binary preview, attaches real draft context and releases the 
   expect(view.destroy).toHaveBeenCalledOnce()
 })
 
+it('keeps a guest’s mesh selected when a remote edit replaces the preview',async()=>{
+  const rig={...object,name:'Rig',type:'ARMATURE',uid:5}
+  const guest={...scene,guest:true,owner:'owner',uid:rig.uid,active:rig.name,objects:[object,rig]}
+  open(guest)
+  await waitFor(()=>expect(view.load).toHaveBeenCalledOnce())
+  await fireEvent.click(screen.getByTitle('Jacket'))
+  expect(screen.getByTitle('Jacket').getAttribute('aria-pressed')).toBe('true')
+  vi.mocked(call).mockResolvedValue({...guest,snapshot:'new',revision:'2'})
+  await fireEvent(document,new Event('visibilitychange'))
+  await waitFor(()=>expect(view.load).toHaveBeenCalledTimes(2))
+  expect(screen.getByTitle('Jacket').getAttribute('aria-pressed')).toBe('true')
+})
+
 it('plays the inclusive scene range locally and scrubs without writing to Blender',async()=>{
   const playback={start:10,end:19,fps:20}
   const {compose,unmount}=open({...scene,frame:18,playback})

@@ -40,6 +40,8 @@
   let selected=$state(-1),hidden=$state<number[]>([]),materialCount=$state(0)
   let meshes=$state.raw<Mesh[]>([])
   const part=$derived(meshes[selected])
+  // Viewer selection is local. Keep its identity across incoming scene snapshots.
+  let guestSelection:number|undefined
   const object=$derived(live?.objects.find(o=>live?.guest&&part?o.name===part.name:o.uid===live?.uid))
   const others=$derived(live?.objects.filter(o=>o.type!=='MESH')??[])
   const access=$derived(live?.guest?undefined:live?.collab)
@@ -214,8 +216,13 @@
   }
   function pick(i:number, surface?:{name:string;point:number[]}){
     if(pending)return
+    renderer?.stopFollowing?.()
     hit=creating?surface:undefined
-    if(!live||live.guest){selected=i;return}
+    if(!live||live.guest){
+      guestSelection=live?.objects.find(o=>o.name===meshes[i].name)?.uid
+      selected=i
+      return
+    }
     if(!current)return
     const o=live.objects.find(x=>x.name===meshes[i].name)
     if(!o){error='This mesh has no matching source object. Refresh the scene.';return}
@@ -348,6 +355,7 @@
       markup=chosen=undefined
       curves=preview=team=false
     }
+    if(newScene||!result.guest)guestSelection=undefined
     if(newScene||old?.uid!==result.uid){
       details=undefined;readError=bone='';tool=undefined
     }
@@ -380,7 +388,11 @@
         for(const slot of o.shader)renderer?.shader(o.name,slot.material,slot.graph,true)
       }
     }
-    if(changed||result.active!==old?.active||old?.uid!==result.uid)highlight(result.active)
+    if(changed||result.active!==old?.active||old?.uid!==result.uid){
+      const local=guestSelection===undefined?undefined:result.objects.find(o=>o.uid===guestSelection)
+      if(!local)guestSelection=undefined
+      highlight(local?.name??result.active)
+    }
     if(changed||result.frame!==lastFrame||!old){
       pause()
       frame=lastFrame=result.frame
@@ -531,6 +543,7 @@
             disabled={!!pending||!canEdit}
             onchange={e=>{
               const o=others.find(o=>o.uid===Number(e.currentTarget.value))
+              renderer?.stopFollowing?.()
               if(o)void run('select',{name:o.name,uid:o.uid})
             }}>
             <option value="" disabled>Rigs &amp; objects</option>

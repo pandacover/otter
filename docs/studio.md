@@ -290,8 +290,9 @@ stops the relay and keeps the generated scene. A new link gets its own folder.
 
 ### Watch work on the canvas
 
-Open **Pins and activity** in the lower left. Select a collaborator to follow
-their target. Orbit or pan to take control again. Labels distinguish proposals,
+Open **Pins and activity** in the lower left. Select a collaborator there to
+follow their target. Cursor arrows let clicks pass through to the mesh. Click,
+orbit, pan, zoom or switch windows to stop following. Labels distinguish proposals,
 in-progress operations, successful edits, failures and external reports.
 The cursor glides between sampled targets and follows reported strokes. It
 represents tool activity, not a recording of someone’s mouse. Reduced motion
@@ -351,8 +352,8 @@ dispatch. Check the task before replanning. The plan lasts for this app
 session and continues when the panel closes. Task conversations persist.
 
 **Pins** shows recent tool activity for each linked task, including proposals.
-An agent cursor marks its target in the preview. Select the agent to follow
-its target and supported inspection angle. Orbit to take control again.
+An agent cursor marks its target in the preview. Choose the agent in **Pins
+and activity** to follow its target and supported inspection angle.
 Markers expire after 30 seconds. Camera renders have no matching orbit view.
 
 ### Workflow templates

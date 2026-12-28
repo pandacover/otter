@@ -154,17 +154,18 @@
   }
 </script>
 
-<svelte:window onkeydown={e=>{if(e.key==='Escape'&&!saving&&(open||placing))close()}}/>
+<svelte:window onblur={navigate} onkeydown={e=>{if(e.key==='Escape'&&!saving&&(open||placing))close()}}/>
 
 {#if ready}
   <div class={['markers',{placing}]}>
     {#each agents as a,i (a.actor)}
-      <button class="cursor" {@attach label(a.actor)} style:--tint={a.color}
-        style:--offset={agents.slice(0,i).filter(b=>b.name===a.name).length*42+'px'}
-        title={'Follow '+actor(a.actor)+' · '+a.name} aria-pressed={follow===a.actor}
-        onclick={()=>track(a.actor)} disabled={saving||!!draft}>
-        <MousePointer2/><span class="z-clip">{actor(a.actor)}<small class="z-clip">{a.label}</small></span>
-      </button>
+      <div class={['cursor',{following:follow===a.actor}]} {@attach label(a.actor)} style:--tint={a.color}
+        style:--offset={agents.slice(0,i).filter(b=>b.name===a.name).length*42+'px'}>
+        <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M1 1 22.25 6.69 6.69 22.25Z" stroke-width="1.5" stroke-linejoin="round"/>
+        </svg>
+        <span class="z-clip">{actor(a.actor)}<small class="z-clip">{a.label}</small></span>
+      </div>
     {/each}
     {#each markers as pin,i (pin.id)}
       <button class="pin" {@attach label('pin-'+pin.id)} title={pin.text||'New surface pin'}
@@ -253,19 +254,21 @@
 
 <style>
   .markers{position:absolute;inset:0;overflow:hidden;pointer-events:none}
-  .markers button{position:absolute;top:0;left:0;pointer-events:auto;visibility:hidden}
+  .markers button,.cursor{position:absolute;top:0;left:0;visibility:hidden}
+  .markers button{pointer-events:auto}
   .markers.placing button,.markers button:disabled{pointer-events:none}
   .markers .pin{background:#ffda9a;color:#301e09;border:2px solid #fff7ed;border-radius:50%;font-size:11px;font-weight:700;
     width:23px;min-height:23px;padding:0;margin:-11px;box-shadow:0 2px 5px #14100877}
   .markers .pin:enabled:hover,.markers .pin[aria-pressed=true]{background:#fff;color:#261d0f;border-color:#e8a332}
-  .markers .cursor{padding:0;gap:0;align-items:start;max-width:220px;min-height:0;margin-top:var(--offset);color:var(--tint)}
-  .markers .cursor:enabled:hover{background:none}
-  .cursor :global(svg){fill:var(--tint);stroke:#21252f;filter:drop-shadow(0 1px 2px #0006)}
-  .cursor span{margin:12px 0 0 -4px;padding:3px 6px;border-radius:0 6px 6px;background:var(--tint);color:#171a20;font-size:11px}
-  .cursor small{display:block;font-size:10px;opacity:.86}
+  /* Only the caption stacks. Keep each arrow tip on its projected target
+     and let pointer input reach the canvas. Follow is explicit in the dock. */
+  .cursor{display:flex;align-items:start;max-width:220px;margin:-1px;pointer-events:none;user-select:none}
+  .cursor svg{flex:none;fill:var(--tint);stroke:#21252f;filter:drop-shadow(0 1px 2px #0006)}
+  .cursor span{margin:calc(16px + var(--offset)) 0 0 -6px;padding:3px 6px;border-radius:0 6px 6px;background:var(--tint);color:#171a20;font-size:11px;font-weight:500}
+  .cursor small{display:block;color:inherit;font-size:10px;opacity:.86}
   .record{margin:6px 0}
   summary{cursor:pointer}
-  .cursor[aria-pressed=true] span{outline:2px solid white}
+  .cursor.following span{outline:2px solid white}
   .dock{position:absolute;bottom:12px;left:12px;max-width:calc(100% - 24px);padding:3px 5px;
     background:#15191fea;border:1px solid var(--sw-line);border-radius:10px;font-size:12px}
   .dock.open{width:min(290px,calc(100% - 24px));max-height:70%;overflow:auto;padding:8px 10px}
