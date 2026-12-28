@@ -47,11 +47,11 @@ fn options(thread: &Value, p: &mut Value) {
     }
 }
 
-pub(super) fn validate(p: &Value, identity: &Value) -> R<()> {
+pub(super) fn validate<'a>(p: &Value, identity: &'a Value) -> R<&'a Value> {
     if identity["account"].is_null() {
         return Err("Sign in to Codex before sending.".into());
     }
-    if let Some(models) = identity["models"].as_array().filter(|m| !m.is_empty()) {
+    let model = if let Some(models) = identity["models"].as_array().filter(|m| !m.is_empty()) {
         let model = models
             .iter()
             .find(|m| {
@@ -69,8 +69,12 @@ pub(super) fn validate(p: &Value, identity: &Value) -> R<()> {
         {
             return Err("Choose a supported reasoning effort for this model.".into());
         }
-    }
-    Ok(())
+        model
+    } else {
+        &Value::Null
+    };
+    speed::check(model, &p["serviceTier"])?;
+    Ok(model)
 }
 pub(super) fn sandbox(thread: &Value) -> Value {
     permissions::sandbox(thread)
@@ -159,6 +163,10 @@ impl Engine {
             if p.is_null() || p["paused"] == true {
                 return Ok(Value::Null);
             }
+            // Jobs queued before speed selection existed always run at Standard.
+            if p["serviceTier"].is_null() {
+                p["serviceTier"] = json!("default");
+            }
         } else if !p["revision"].is_null() && p["revision"] != thread["revision"] {
             return Err("Draft changed. Review it before sending.".into());
         }
@@ -186,12 +194,21 @@ impl Engine {
                 return Err("Task settings changed. Check the current mode before sending.".into());
             }
             let paths = p["paths"].clone();
-            p = json!({"teamJob":job,"paths":paths,"threadId":t,"text":p["text"],"attachments":p["attachments"],"model":p["model"],"effort":p["effort"],
+            let tier = speed::selection(&p, &thread).msg()?;
+            p = json!({"serviceTier":tier,"teamJob":job,"paths":paths,"threadId":t,"text":p["text"],"attachments":p["attachments"],"model":p["model"],"effort":p["effort"],
                 "studioWorkflow":p["studioWorkflow"],
                 "permission":permissions::mode(&thread),"plan":thread["plan"]==true,
                 "mode":p["mode"],"goalOp":p["goalOp"],"tokenBudget":p["tokenBudget"],"operationId":p["operationId"],"cwd":thread["cwd"],"readOnly":thread["readOnly"]});
         }
         options(&thread, &mut p);
+        if p["serviceTier"] != "default" {
+            // Reject stale tiers before consuming a pending message. Recheck
+            // after connecting in case the account changed during startup.
+            let identity = self.identity.lock().await;
+            if identity["connected"] == true {
+                validate(&p, &identity)?;
+            }
+        }
         // A user can submit another prompt while the last result is visible
         // but its checkout is still locked. Use the existing durable queue.
         let saving = thread["checkpointPending"] == true && thread["status"] == "completed";
@@ -348,9 +365,17 @@ impl Engine {
             .await
         };
         let ((generation, account), guide) = tokio::try_join!(self.connect(false), guidance)?;
-        validate(&p, &account)?;
+        let catalog_model = validate(&p, &account)?;
         permissions::check(&thread, &account)?;
         let mut params = sandbox(&thread);
+        // Native goals start through thread/goal/set without a turn/start.
+        if p["goalOp"].is_string() {
+            params["serviceTier"] = if p["serviceTier"] == "default" {
+                Value::Null
+            } else {
+                p["serviceTier"].clone()
+            };
+        }
         // The reservation wrote the requested model after we read this row.
         if p["model"].is_string() {
             params["model"] = p["model"].clone();
@@ -507,6 +532,11 @@ impl Engine {
             return self.begin_goal(generation, t, &native, &p).await;
         }
         let mut params = json!({"threadId":native,"input":input,"model":p["model"],"effort":p["effort"],"clientUserMessageId":run});
+        speed::apply(
+            &mut params,
+            &p["serviceTier"],
+            catalog_model["legacySpeed"] == true,
+        );
         if let Some(mode) = collaboration {
             params["collaborationMode"] = mode;
         }

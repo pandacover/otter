@@ -70,7 +70,7 @@ it('searches models, selects by keyboard and returns focus without sending', asy
   expect(screen.queryByRole('option',{name:'Model A'})).toBeNull()
   await fireEvent.keyDown(search,{key:'Enter'})
   await waitFor(()=>expect(trigger.textContent).toContain('Second model'))
-  expect(invoke).toHaveBeenCalledWith('session','update',{threadId:'t1',model:'model-b',effort:'medium'})
+  expect(invoke).toHaveBeenCalledWith('session','update',{threadId:'t1',model:'model-b',effort:'medium',serviceTier:'default'})
   await fireEvent.keyDown(search,{key:'Escape'})
   expect(document.activeElement).toBe(trigger)
   expect(sends()).toHaveLength(0)
@@ -145,19 +145,45 @@ it('checks saved revision, submits once, then clears only the accepted draft', a
   expect(field().value).toBe('')
 })
 
+const accelerated = {
+  ...props.models[0], defaultServiceTier:'priority',
+  serviceTiers:[{id:'priority', name:'Fast', description:'Faster responses with increased usage'}],
+}
+
+it('requires an explicit speed choice, saves its wire ID and blocks stale paid settings', async () => {
+  const view = render(Composer,{...props,models:[accelerated],thread:{...thread,draft:'Check'}})
+  const speed = screen.getByLabelText('Speed')
+  expect(speed.textContent).toContain('Standard')
+  await fireEvent.click(speed)
+  expect(screen.getByText(accelerated.serviceTiers[0].description)).toBeTruthy()
+  const saved = {...thread,model:'model-a',effort:'medium',serviceTier:'priority'}
+  invoke.mockResolvedValueOnce(saved)
+  await fireEvent.click(screen.getByRole('option',{name:'Fast'}))
+  expect(invoke).toHaveBeenCalledWith('session','update',{threadId:'t1',model:'model-a',effort:'medium',serviceTier:'priority'})
+  await view.rerender({thread:saved,models:props.models})
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent',expect.stringContaining('saved speed'))
+  await fireEvent.keyDown(field(),{key:'Enter'})
+  expect(sends()).toHaveLength(0)
+  await view.rerender({models:[accelerated]})
+  await fireEvent.keyDown(field(),{key:'Enter'})
+  await waitFor(()=>expect(sends()[0]?.[2]).toMatchObject({serviceTier:'priority',effort:'medium'}))
+})
+
 it('changes the next queued model and effort without reconfiguring the live turn', async () => {
   const model = {...props.models[0], model:'model-b',displayName:'Model B',defaultReasoningEffort:'low',
     supportedReasoningEfforts:[{reasoningEffort:'low',description:'Quick'}, {reasoningEffort:'high',description:'Thorough'}]}
-  render(Composer,{...props,models:[...props.models,model],thread:{...thread,status:'running',turnId:'x',permission:'supervised'}})
+  render(Composer,{...props,models:[accelerated,model],thread:{...thread,status:'running',turnId:'x',permission:'supervised',serviceTier:'priority'}})
+  expect(screen.getByLabelText('Speed').textContent).toContain('Fast')
   await fireEvent.click(screen.getByLabelText('Model'))
   await fireEvent.click(screen.getByRole('option',{name:'Model B'}))
+  expect(screen.getByLabelText('Speed').textContent).toContain('Standard')
   expect(screen.getByLabelText('Reasoning effort').textContent).toContain('low')
   await fireEvent.click(screen.getByRole('option',{name:'high'}))
   expect(invoke).not.toHaveBeenCalled()
   expect((screen.getByLabelText('Permission scope') as HTMLButtonElement).disabled).toBe(true)
   await type('Queued prompt')
   await fireEvent.keyDown(field(),{key:'Enter'})
-  await waitFor(()=>expect(sends()[0]?.[2]).toMatchObject({mode:'queue',permission:'supervised',model:'model-b',effort:'high'}))
+  await waitFor(()=>expect(sends()[0]?.[2]).toMatchObject({mode:'queue',permission:'supervised',model:'model-b',effort:'high',serviceTier:'default'}))
 })
 
 it('keeps the full workspace path available without filling the footer', async () => {
@@ -227,6 +253,7 @@ it('keeps the original thread, draft and delivery target across a late rejection
   await fireEvent.click(screen.getByLabelText('Steer current turn'))
   await waitFor(() => expect(sends()).toHaveLength(1))
   expect(sends()[0][2]).toMatchObject({ threadId:'t1', mode:'steer', turnId:'a' })
+  expect(sends()[0][2]).not.toHaveProperty('serviceTier')
   await view.rerender({thread:{...thread,id:'t2',draft:'Another task'}})
   decline(new Error('Turn changed'))
   await waitFor(() => expect(notify).toHaveBeenCalledWith('Turn changed'))
@@ -291,16 +318,18 @@ it('restores a stash by merging both text and attachments without overwriting th
 it('changes only the selected queue entry and requires an explicit resume after a pause', async () => {
   const queued = {threadId:'t1',text:'Second task',attachments:[],paused:true,id:'q2'}
   invoke.mockResolvedValue(null)
-  render(Composer,{...props,queue:[queued],thread:{...thread,draft:'keep this'}})
+  render(Composer,{...props,models:[accelerated],queue:[queued],thread:{...thread,draft:'keep this',serviceTier:'priority'}})
   await fireEvent.click(screen.getByText('Manage'))
   await fireEvent.click(screen.getByLabelText('Edit in composer'))
   await waitFor(()=>expect(field().value).toBe('Second task'))
+  expect(screen.getByLabelText('Speed').textContent).toContain('Standard')
   await type('Review only')
   await fireEvent.click(screen.getByText('Save'))
   expect(invoke).toHaveBeenCalledExactlyOnceWith('session','queue',expect.objectContaining({
-    threadId:'t1',id:'q2',op:'replace',text:'Review only',attachments:[],originalText:'Second task'
+    threadId:'t1',id:'q2',op:'replace',serviceTier:'default',text:'Review only',attachments:[],originalText:'Second task'
   }))
   await waitFor(()=>expect(field().value).toBe('keep this'))
+  expect(screen.getByLabelText('Speed').textContent).toContain('Fast')
   await fireEvent.click(screen.getByText('Manage'))
   await waitFor(() => expect((screen.getByText('Resume') as HTMLButtonElement).disabled).toBe(false))
   await fireEvent.click(screen.getByText('Resume'))

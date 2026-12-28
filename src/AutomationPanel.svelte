@@ -4,7 +4,7 @@
   import { ArrowUpRight, ChevronRight, Play, Plus, RefreshCw, X } from 'lucide-svelte'
   import { call, on } from './bridge'
 
-  type Props = { cwd: string; threadId: string; busy: boolean; compose: (text: string) => void; notify: (text: string) => void }
+  type Props = { cwd: string; threadId: string; scriptRequest?: {threadId:string}; busy: boolean; compose: (text: string) => void; notify: (text: string) => void }
   type Definition = { name: string; exe: string; args: string[]; folder: string; inputs: string[] }
   type Action = {
     key: string; definition: Definition; source: string; executable: string; cwd: string
@@ -20,7 +20,7 @@
   type Context = { text: string; enabled: boolean; skills: { name: string; path: string }[] }
   const pages = ['Actions', 'Flows', 'PRs', 'Guidance', 'Activity'] as const
   type Page = typeof pages[number]
-  let { cwd, threadId, busy, compose, notify }: Props = $props()
+  let { cwd, threadId, scriptRequest, busy, compose, notify }: Props = $props()
   let page = $state<Page>('Actions')
   let data = $state<Snapshot>()
   let catalog = $state<Catalog>()
@@ -99,6 +99,15 @@
     void cwd
     void threadId
     untrack(reset)
+  })
+  let nameInput = $state<HTMLInputElement>()
+  $effect(() => {
+    if (scriptRequest?.threadId !== threadId) return
+    page = 'Actions'
+    creating = true
+  })
+  $effect(() => {
+    if (scriptRequest?.threadId === threadId) nameInput?.focus()
   })
   onMount(() => {
     const unsub = on<{ kind: string; project?: string; title?: string }>('automation', event => {
@@ -233,7 +242,7 @@
           </div>
           {#if creating}
             <form onsubmit={e => { e.preventDefault(); addAction() }}>
-              <label>Name<input class="z-field" required bind:value={name} placeholder="Check types" /></label>
+              <label>Name<input class="z-field" required bind:this={nameInput} bind:value={name} placeholder="Check types" /></label>
               <label>Windows program<input class="z-field" required bind:value={exe} placeholder="bun.exe" /></label>
               <label>Arguments, one per line<textarea class="z-field" rows="3" bind:value={args} placeholder={'run\ncheck'}></textarea></label>
               <label>Working folder<input class="z-field" bind:value={folder} placeholder="Project root" /></label>

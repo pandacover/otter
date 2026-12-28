@@ -1,8 +1,16 @@
 # Coordinating Zero threads
 
-Open **Thread orchestration** in the task header. Choose **New specialist**
-to give a separate task a title and a brief. A specialist starts read-only
-by default. For a writer, enable **Allow edits** and list its intended output
+A **task specialist** is a separate Zero thread with a specific assignment.
+It has its own conversation, draft and queue. It can work while you continue
+in the original thread, then return a handoff with its findings, changed
+files and blockers. For example, ask one specialist to investigate a failing
+test while another updates the documentation. **Previous agents** shows the
+Codex subagents that worked inside a conversation.
+
+Open **Thread details** in the header and choose **Task specialists** →
+**New specialist**. Give the task a title and a brief. A specialist starts
+read-only by default.
+For a writer, enable **Allow edits** and list its intended output
 files, one workspace-relative path per line. Zero checks and reserves them
 together at dispatch. Reservations coordinate concurrent work and do not
 change filesystem permissions. See [shared checkouts](shared-worktrees.md)

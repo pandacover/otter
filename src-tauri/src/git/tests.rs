@@ -210,6 +210,27 @@ fn shared_shell_overwrite_cannot_be_attributed_to_a_native_edit() -> Result<()> 
 }
 
 #[test]
+fn thread_summary_compares_tracked_edits_with_the_local_upstream() -> Result<()> {
+    let repo = Fixture::new()?;
+    let summary = || repo.call("threadSummary", json!({}));
+    let clean = summary()?;
+    assert_eq!(clean["base"], "HEAD");
+    assert_eq!(clean["branch"], "main");
+    assert_eq!(clean["added"], 0);
+    git(&repo.root, &["branch", "baseline"])?;
+    git(&repo.root, &["branch", "--set-upstream-to=baseline"])?;
+    repo.write(b"committed\n")?;
+    git(&repo.root, &["commit", "-am", "one change"])?;
+    repo.write(b"committed\nmore\n")?;
+    let delta = summary()?;
+    assert_eq!(delta["base"], "baseline");
+    assert_eq!(delta["added"], 2);
+    assert_eq!(delta["removed"], 1);
+    assert!(thread_summary(repo._temp.path())["branch"].is_null());
+    Ok(())
+}
+
+#[test]
 fn combined_checkout_read_distinguishes_unborn_attached_and_detached() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = canonical(temp.path())?;

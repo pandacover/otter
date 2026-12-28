@@ -208,7 +208,7 @@
     {:else if page==='Workspace'}
       <section class="z-flex">
         <div class="z-fill"><b>Open files in</b>
-          <div class="z-mute">VS Code and Cursor support line links. Choose an editor installed in its standard Windows folder.</div>
+          <div class="z-mute">VS Code, Cursor and Zed support line links. Choose an editor installed in its standard Windows folder.</div>
         </div>
         <Picker label="External editor" value={editor.current.value} options={editors}
           onchange={value=>run('editor',async()=>chooseEditor(value))}/>

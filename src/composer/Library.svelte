@@ -3,7 +3,7 @@
   import { ArrowDown, ArrowUp, Pause, Pencil, Play, Trash2 } from 'lucide-svelte'
   import Flyout from '../Flyout.svelte'
   import { call } from '../bridge'
-  import type { Queued } from '../session'
+  import { speedOptions, standardTier, type Model, type Queued } from '../session'
 
   interface Stash { id: string; name: string; text: string; attachments: string[] }
   interface Props {
@@ -13,6 +13,7 @@
     text: string
     attachments: string[]
     queue: Queued[]
+    models: Model[]
     turnId?: string
     archived?: boolean
     editQueued: (item:Queued) => void
@@ -20,7 +21,7 @@
     refresh: () => void
     close: () => void
   }
-  let { anchor, view, threadId, text, attachments, queue, turnId, archived, editQueued, apply, refresh, close }: Props = $props()
+  let { anchor, view, threadId, text, attachments, queue, models, turnId, archived, editQueued, apply, refresh, close }: Props = $props()
   let stashes = $state<Stash[]>([])
   let pending = $state(false)
   let error = $state('')
@@ -29,6 +30,11 @@
   let disposed = false
   const hasDraft = $derived(!!text.trim() || attachments.length > 0)
   const paused = $derived(queue.some(q => q.paused))
+
+  function speed(item:Queued) {
+    const tier = item.serviceTier ?? standardTier
+    return speedOptions(models.find(m => m.model === item.model)).find(s => s.value === tier)?.label ?? tier
+  }
 
   async function once(action: () => Promise<void>) {
     if (pending) return
@@ -142,7 +148,7 @@
     {#each queue as item, i (item.id)}
       <div class="item">
         <div class="z-flex">
-          <strong class="z-fill">{i + 1} / {queue.length} {item.model || ''} {item.effort || ''}</strong>
+          <strong class="z-fill">{i + 1} / {queue.length} {item.model || ''} {item.effort || ''} · {speed(item)}</strong>
           {#if deleting === item.id}
             <button class="z-btn" onclick={() => deleting = ''}>Cancel</button>
             <button class="z-btn z-danger" disabled={pending} onclick={() => manage('remove', item.id)}>Remove</button>
@@ -155,7 +161,8 @@
         </div>
         <div class="preview">{item.text}</div>
         {#if turnId && !archived && !deleting}
-          <button class="z-btn" disabled={pending} title="Steer this turn using its current model and effort" onclick={()=>sendNow(item)}>Send now</button>
+          <button class="z-btn" disabled={pending} title="Steer this turn using its current model, effort and speed" onclick={()=>sendNow(item)}>Send now</button>
+          <small class="z-mute">Uses the running turn’s settings</small>
         {/if}
         {#if item.attachments.length}<div class="z-mute">{item.attachments.join(' · ')}</div>{/if}
       </div>

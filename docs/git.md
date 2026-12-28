@@ -4,6 +4,8 @@ Zero uses the Git CLI in the selected repository root. In a plain folder, use Fi
 
 ## Review
 
+The thread card reads the local checkout on demand. Its line counts compare tracked files with the local copy of the current branch’s upstream or with `HEAD` if the branch has no upstream. They include staged and unstaged edits. No remote fetch or checkpoint is needed. Untracked files are listed separately in Changes.
+
 Changes shows staged and unstaged paths separately. An untracked file carries `?`. Git reports rename pairs in the form old path to new path. Turn history lists the eight most recent checkpoints for this thread and folder, newest first. Pre-existing status is shown separately from observed byte differences. Changes during a turn may include another writer. If an end snapshot is missing, review compares the starting files with the current checkout. Later edits may be included. Refresh if the checkout changes. This temporary comparison never creates a historical snapshot or enables restore. Expired checkpoints are marked in the conversation when Zero prunes them.
 
 Use **Diff source** to compare the current branch with its common ancestor with a base branch, or to inspect a single commit against its first parent. The first commit compares against an empty tree. Both modes exclude uncommitted changes. Renamed files appear as deletion and addition in these committed comparisons.

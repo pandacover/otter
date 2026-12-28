@@ -1,7 +1,7 @@
 <script lang="ts">
   import {
     ArrowUpRight, Check, ChevronRight, CircleAlert, CircleDashed, CircleStop,
-    GitBranch, Workflow, Pause, Play, Plus, RefreshCw, Send
+    GitBranch, Pause, Play, Plus, RefreshCw, Send
   } from 'lucide-svelte'
   import Modal from './Modal.svelte'
   import { call, on } from './bridge'
@@ -13,11 +13,11 @@
     summary?:string; artifacts?:string[]; blockers?:string[]
   }
   type Board = {paused:boolean; jobs:Job[]; parentId?:string}
-  let { thread, threads, openTask }:{
-    thread:Thread; threads:Thread[]; openTask:(id:string)=>void
+  let { thread, threads, openTask, visible = $bindable(false) }:{
+    thread:Thread; threads:Thread[]; openTask:(id:string)=>void; visible?:boolean
   } = $props()
 
-  let visible=$state(false), page=$state<'tasks'|'create'>('tasks')
+  let page=$state<'tasks'|'create'>('tasks')
   let report=$state.raw<Board>(), pending=$state(false), loading=$state(false)
   let error=$state(''), fetchError=$state('')
   let title=$state(''), brief=$state(''), paths=$state(''), write=$state(false), after=$state<string[]>([])
@@ -142,12 +142,8 @@
   }
 </script>
 
-<button class="z-icon threads" title="Manage tasks across threads" aria-label="Thread orchestration"
-  aria-haspopup="dialog" aria-expanded={visible} onclick={()=>visible=true}>
-  <Workflow size={16}/><span>Threads</span>
-</button>
 {#if visible}
-  <Modal title="Thread orchestration" {close} width={680}>
+  <Modal title="Task specialists" {close} width={680}>
     <div class="board">
       <div class="z-flex">
         <GitBranch size={15}/>
@@ -157,8 +153,9 @@
         {/if}
         <button class="z-icon" aria-label="Refresh tasks" disabled={loading || pending} onclick={()=>void refresh()}><RefreshCw size={15}/></button>
       </div>
+      <p class="z-mute">A specialist works in a separate Zero thread and returns a handoff here. Give it a specific brief. It starts read-only unless you allow edits.</p>
       {#if report}
-        <nav class="z-flex" aria-label="Orchestration views">
+        <nav class="z-flex" aria-label="Specialist tasks">
           <button aria-pressed={page==='tasks'} disabled={pending} onclick={()=>{page='tasks';error=''}}>Tasks <span>{jobs.length}</span></button>
           <div class="z-fill"></div>
           {#if page!=='create'}
@@ -236,9 +233,10 @@
               </div>
             </details>
           {:else}
-            <p class="empty">Ask this agent to work with any thread by name, or create a new specialist. Delegated work appears here.</p>
+            <p class="empty">No delegated tasks yet. To use an existing thread, mention it by name, even across projects.</p>
           {/each}
         </div>
+        <p class="z-mute">Codex subagents run within a turn. Find their results under Previous agents in Thread details.</p>
       {:else}
         <label>Task title
           <input class="z-field" maxlength="100" placeholder="Review the animation export" bind:value={title} disabled={pending}/>
@@ -281,18 +279,13 @@
 {/if}
 
 <style>
-  .threads {width:auto;padding:0 8px;gap:5px;font-size:12px}
-  @media (max-width:880px) {
-    .threads {width:29px;padding:0}
-    .threads span {display:none}
-  }
   .board,.detail,label:not(.z-flex){display:grid;grid-template-columns:minmax(0,1fr);gap:12px;user-select:text;overflow-wrap:anywhere;font-size:13px}
   nav{border-bottom:1px solid var(--line);margin-bottom:2px;gap:18px}
   nav [aria-pressed]{font-weight:540;color:var(--muted);padding:10px 0;border-bottom:2px solid transparent}
   nav [aria-pressed=true]{color:var(--text);border-color:var(--accent)}
   nav span{background:var(--hover);padding:1px 5px;border-radius:5px;margin-left:3px;font-size:12px}
   .jobs{max-height:54dvh;overflow:auto;overscroll-behavior:contain}
-  .empty{padding:30px 14%;color:var(--muted);text-align:center;line-height:1.6}
+  .empty{padding:25px 12%;background:var(--hover);border-radius:8px;color:var(--muted);text-align:center;line-height:1.6}
   summary{display:flex;align-items:center;gap:9px;cursor:pointer;list-style:none;padding:12px 6px;border-radius:6px}
   summary:hover{background:var(--hover)}
   summary:focus-visible{outline-offset:-2px}

@@ -170,8 +170,11 @@ async function pasteVideo(page) {
 // Reopening the panel checks that a saved marker replaces its draft cleanly.
 async function studioJourney(page,threadId) {
   page.setDefaultTimeout(25000)
-  const studio = page.getByTitle('Blender Studio',{exact:true})
-  await studio.click()
+  const toggleStudio = async () => {
+    await page.getByRole('button',{name:'Thread details', exact:true}).click()
+    await page.getByRole('menuitem',{name:'Studio', exact:true}).click()
+  }
+  await toggleStudio()
   await page.getByText('Edit sample in Blender',{exact:true}).click()
   const book=page.getByTitle('Project memory')
   await book.click()
@@ -189,8 +192,8 @@ async function studioJourney(page,threadId) {
   await page.getByLabel('Surface note').fill('Check this seam')
   await page.getByText('Save pin',{exact:true}).click()
   await expect.poll(async()=> (await dispatch(page,'studio','memory',payload)).pins.length).toBe(1)
-  await studio.click()
-  await studio.click()
+  await toggleStudio()
+  await toggleStudio()
   await expect(pins).toContainText('1',{timeout:15000})
   await book.click()
   assert.equal(await page.getByLabel('Project direction').inputValue(),'Amber lighting')
@@ -252,7 +255,8 @@ async function journey() {
     await conversation.getByText('Ran 2 commands', {exact:true}).click()
     await expect(conversation.getByText('git diff', {exact:true})).toBeVisible()
     await expect(conversation.getByLabel('Copy message')).toHaveCount(0)
-    await page.getByRole('button', {name:'Subagents', exact:true}).click()
+    await page.getByRole('button', {name:'Thread details', exact:true}).click()
+    await page.getByRole('menuitem', {name:/Previous agents/}).click()
     const agents = page.getByRole('group', {name:'Thread subagents'})
     await agents.getByText('Scout', {exact:true}).click()
     await expect(agents.getByText('smoke-child', {exact:false})).toBeVisible()

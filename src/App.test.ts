@@ -74,6 +74,14 @@ beforeEach(() => {
     switch (action) {
       case 'ready':
         return { bench }
+      case 'threadSummary':
+        return { host:'Windows PC', editors:['zed'], checkout:'Git worktree', branch:'feature', base:'origin/main', added:41, removed:6 }
+      case 'agents':
+        return {agents:[]}
+      case 'editProject':
+        return null
+      case 'orchestration':
+        return {paused:false,jobs:[]}
       case 'snapshot':
         return structuredClone(state)
       case 'history':
@@ -256,11 +264,35 @@ it('keeps a completed conversation usable during checkpoint saving and surfaces 
   expect(field().value).toBe('Keep this draft')
 })
 
-it('keeps both sidebar toggles in the title bar across repeated clicks', async () => {
+it('loads thread details on demand, opens the installed editor and keeps delegation read-only', async () => {
+  state.threads = [{...sample,readOnly:false}]
+  render(App)
+  const trigger = await screen.findByLabelText('Thread details')
+  expect(actions('threadSummary')).toHaveLength(0)
+  await fireEvent.keyDown(trigger,{key:'ArrowDown'})
+  await screen.findByText('Git worktree')
+  expect(actions('threadSummary')).toEqual([['git','threadSummary',{cwd:project.cwd}]])
+  expect(screen.getByText('vs origin/main')).toBeTruthy()
+  expect(screen.getByText('+41')).toBeTruthy()
+  await fireEvent.click(screen.getByLabelText('Choose editor'))
+  expect(screen.getByRole('menuitem',{name:'File Explorer'})).toBeTruthy()
+  await fireEvent.keyDown(document,{key:'Escape'})
+  expect(document.activeElement).toBe(trigger)
+  await fireEvent.click(trigger)
+  await fireEvent.click(await screen.findByText('Open in Zed'))
+  expect(actions('editProject')).toEqual([['shell','editProject',{threadId:sample.id,editor:'zed'}]])
+  await fireEvent.click(trigger)
+  await fireEvent.click(screen.getByRole('menuitem',{name:'Task specialists'}))
+  await fireEvent.click(await screen.findByText('New specialist'))
+  expect((screen.getByLabelText('Allow edits') as HTMLInputElement).checked).toBe(false)
+  expect(actions('orchestration').every(c=>c[2]?.action==='list')).toBe(true)
+})
+
+it('keeps navigation and thread details available when toggling the changes panel', async () => {
   render(App)
   await screen.findByText('Original question')
   const left = screen.getByLabelText('Hide sidebar')
-  const right = screen.getByRole('button', { name: 'Changes and files' })
+  const right = screen.getByLabelText('Thread details')
   for (const expanded of [false, true]) {
     await fireEvent.click(left)
     expect(screen.getByLabelText(expanded ? 'Hide sidebar' : 'Show sidebar')).toBe(left)
@@ -268,8 +300,8 @@ it('keeps both sidebar toggles in the title bar across repeated clicks', async (
   }
   for (const expanded of [true, false]) {
     await fireEvent.click(right)
-    expect(screen.getByRole('button', { name: 'Changes and files' })).toBe(right)
-    expect(right.getAttribute('aria-pressed')).toBe(String(expanded))
+    await fireEvent.click(screen.getByRole('menuitem',{name:'Changes and files'}))
+    expect(screen.getByLabelText('Thread details')).toBe(right)
     expect(!!screen.queryByLabelText('Close panel')).toBe(expanded)
     expect(right.closest('[inert]')).toBeNull()
   }
@@ -432,6 +464,7 @@ it('forks with read-only access and preserves the original draft and fork point'
   render(App)
   await screen.findByText('Original question')
   await input('Parent draft')
+  await fireEvent.click(screen.getByLabelText('Thread details'))
   await fireEvent.click(screen.getByLabelText('Activity'))
   await fireEvent.click(screen.getByText('Fork'))
   await fireEvent.click(screen.getByText('Create task'))
@@ -449,6 +482,7 @@ it('requires a positive goal budget and explicit start, then shows the backend g
   state.account = 'Fixture'
   render(App)
   await screen.findByText('Original question')
+  await fireEvent.click(screen.getByLabelText('Thread details'))
   await fireEvent.click(screen.getByLabelText('Activity'))
   await fireEvent.click(screen.getByText('Set goal'))
   await fireEvent.input(screen.getByLabelText('Objective'), { target: { value: 'Pass checks' } })

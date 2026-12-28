@@ -191,6 +191,7 @@ pub(super) fn edit(s: &mut Store, p: &Value) -> R<()> {
         if item["text"] != p["originalText"] || item["attachments"] != p["originalAttachments"] {
             return Err("This message changed. Reopen the queue.".into());
         }
+        item["serviceTier"] = json!(speed::selection(p, &item).msg()?);
         for k in ["text", "attachments", "model", "effort"] {
             item[k] = p[k].clone();
         }
@@ -367,8 +368,7 @@ pub(super) fn reserve(s: &mut Store, p: &Value, run: &str, queued: bool) -> R<Va
     tx.execute("UPDATE threads SET title=? WHERE id=? AND title='New task' AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id=? AND role='user')",
         params![title,thread,thread]).msg()?;
     // Keep the intent even if the process stops as soon as the queue advances.
-    let mut message =
-        json!({"runId":run,"attachments":p["attachments"],"operationId":p["operationId"]});
+    let mut message = json!({"runId":run,"attachments":p["attachments"],"operationId":p["operationId"],"serviceTier":p["serviceTier"]});
     if p["goalOp"].is_string() {
         message["goalOp"] = p["goalOp"].clone();
         message["tokenBudget"] = p["tokenBudget"].clone();
@@ -380,15 +380,23 @@ pub(super) fn reserve(s: &mut Store, p: &Value, run: &str, queued: bool) -> R<Va
         params![run, thread, now()],
     )
     .msg()?;
+    // Advancing the queue must not replace the user's newer model or speed
+    // preference with one scoped to a previously queued turn.
     if tx.execute(
-        "UPDATE threads SET status='starting',model=coalesce(?,model),effort=?,updated=?,
-        extra=json_set(json_remove(extra,'$.checkpointError'),'$.runId',?,'$.turnId',NULL,'$.error',NULL) WHERE id=?
+        "UPDATE threads SET status='starting',
+        model=CASE WHEN ?1 THEN model ELSE coalesce(?2,model) END,
+        effort=CASE WHEN ?1 THEN effort ELSE ?3 END,updated=?4,
+        extra=json_set(json_remove(extra,'$.checkpointError'),'$.runId',?5,'$.turnId',NULL,'$.error',NULL,
+            '$.serviceTier',CASE WHEN ?1 THEN coalesce(json_extract(extra,'$.serviceTier'),'default') ELSE ?6 END)
+        WHERE id=?7
         AND coalesce(json_extract(extra,'$.checkpointPending'),0)=0",
         params![
+            queued,
             p["model"].as_str(),
             p["effort"].as_str(),
             now(),
             run,
+            p["serviceTier"].as_str().unwrap_or("default"),
             thread
         ],
     )
