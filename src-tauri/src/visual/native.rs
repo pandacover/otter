@@ -14,8 +14,9 @@ use tao::{
 };
 use webview2_com::{
     BasicAuthenticationRequestedEventHandler, LaunchingExternalUriSchemeEventHandler,
-    Microsoft::Web::WebView2::Win32::*, NavigationStartingEventHandler,
-    ScreenCaptureStartingEventHandler, WebResourceRequestedEventHandler,
+    Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, ScreenCaptureStartingEventHandler,
+    WebResourceRequestedEventHandler,
 };
 use windows::core::{w, Interface, PWSTR};
 use wry::{
@@ -28,6 +29,8 @@ pub enum Command {
     Close,
     Focus,
     Resize(u32, u32),
+    Reload,
+    Loaded(bool),
     Pick,
     Cancel,
     Result(u64, String),
@@ -158,6 +161,7 @@ pub fn run(
     let window = WindowBuilder::new()
         .with_title(title)
         .with_visible(false)
+        .with_focused(false)
         .with_inner_size(LogicalSize::new(size.0, size.1))
         .build(&events)?;
     let mut context = WebContext::new(Some(profile.to_owned()));
@@ -192,6 +196,28 @@ pub fn run(
     #[cfg(test)]
     let live = live || matches!(page, Page::InteractiveFixture(_));
     restrict(&view, live, profile)?;
+    let loaded = proxy.clone();
+    unsafe {
+        let mut token = 0;
+        view.webview().add_NavigationCompleted(
+            &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let mut success = Default::default();
+                    args.IsSuccess(&mut success)?;
+                    if !success.as_bool() {
+                        let mut status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+                        args.WebErrorStatus(&mut status)?;
+                        if status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+                            return Ok(());
+                        }
+                    }
+                    let _ = loaded.send_event(Command::Loaded(success.as_bool()));
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
     if !register(proxy.clone()) {
         return Ok(());
     }
@@ -209,7 +235,6 @@ pub fn run(
         }
     };
     window.set_visible(visible);
-    focus();
     let mut generation = 0;
     let mut pending = false;
     let mut deadline = None;
@@ -237,6 +262,15 @@ pub fn run(
             } if size.width > 0 && size.height > 0 => {
                 let size = size.to_logical::<u32>(window.scale_factor());
                 emit(json!({"kind":"resize","width":size.width,"height":size.height}));
+            }
+            Event::UserEvent(Command::Loaded(true)) => emit(json!({"kind":"ready"})),
+            Event::UserEvent(Command::Loaded(false)) => {
+                emit(json!({"kind":"loadFailed","message":"Page unavailable. Check the address and make sure the server is running."}));
+            }
+            Event::UserEvent(Command::Reload) if live => {
+                if view.reload().is_err() {
+                    emit(json!({"kind":"loadFailed","message":"Reload failed. Close the preview and open it again."}));
+                }
             }
             Event::UserEvent(Command::Focus) => focus(),
             Event::UserEvent(Command::Resize(w, h)) => {
@@ -359,6 +393,7 @@ mod tests {
                 .unwrap()
             });
             let proxy = recv.recv_timeout(Duration::from_secs(20)).unwrap();
+            while events.recv_timeout(Duration::from_secs(10)).unwrap()["kind"] != "ready" {}
             proxy.send_event(Command::Resize(620, 400)).unwrap();
             let mut output = String::new();
             for _ in 0..20 {

@@ -272,6 +272,66 @@ pub(super) fn edit(s: &mut Store, p: &Value) -> R<()> {
     tx.commit().msg()
 }
 
+pub(super) fn unsent(db: &Connection, thread: &str, run: &str) -> R<bool> {
+    db.query_row(
+        "SELECT dispatched=0 FROM runs WHERE id=? AND thread=? AND status='needsReview'",
+        params![run, thread],
+        |row| row.get(0),
+    )
+    .msg()
+}
+
+// Only a turn that never crossed the dispatch boundary can reuse its input.
+// A dispatched turn may have applied changes even if its reply was lost.
+pub(super) fn continuation(db: &Connection, thread: &Value, run: &str) -> R<Value> {
+    if thread["runId"] != run
+        || !matches!(
+            thread["status"].as_str(),
+            Some("stopped" | "partial" | "failed")
+        )
+    {
+        return Err("This turn changed. Check the latest activity before resuming.".into());
+    }
+    let t = key(thread, "id")?;
+    let (sent, text, extra) = db
+        .query_row(
+            "SELECT r.dispatched,m.text,m.extra FROM runs r
+             JOIN messages m ON m.id=r.id AND m.thread_id=r.thread AND m.role='user'
+             WHERE r.thread=? AND r.id=? AND r.status=? AND r.ended IS NOT NULL",
+            params![t, run, thread["status"].as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, bool>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .msg()?;
+    let meta: Value = serde_json::from_str(&extra).msg()?;
+    let mut input = json!({"threadId":t, "mode":"send", "operationId":format!("resume:{run}")});
+    if sent {
+        key(thread, "nativeId").map_err(|_| "The original Codex conversation is unavailable.")?;
+        input["text"] = json!("Continue the interrupted task from where you left off. Check the current workspace and prior tool results first. Preserve completed work and verify uncertain operations before retrying them.");
+    } else {
+        input["text"] = json!(text);
+        input["attachments"] = meta["attachments"].clone();
+    }
+    if meta["goalOp"].is_string() {
+        if sent || meta["goalOp"] == "resume" {
+            if thread["goal"]["status"] != "paused" || thread["goal"]["objective"] != text {
+                return Err("Review the current goal in Activity before resuming.".into());
+            }
+            input["goalOp"] = json!("resume");
+        } else {
+            input["goalOp"] = json!("set");
+        }
+        input["text"] = json!(text);
+        input["tokenBudget"] = meta["tokenBudget"].clone();
+    }
+    Ok(input)
+}
+
 pub(super) fn reserve(s: &mut Store, p: &Value, run: &str, queued: bool) -> R<Value> {
     let thread = key(p, "threadId")?;
     let tx = s.db.transaction().msg()?;
@@ -309,6 +369,10 @@ pub(super) fn reserve(s: &mut Store, p: &Value, run: &str, queued: bool) -> R<Va
     // Keep the intent even if the process stops as soon as the queue advances.
     let mut message =
         json!({"runId":run,"attachments":p["attachments"],"operationId":p["operationId"]});
+    if p["goalOp"].is_string() {
+        message["goalOp"] = p["goalOp"].clone();
+        message["tokenBudget"] = p["tokenBudget"].clone();
+    }
     let seq: i64 = tx.query_row("INSERT INTO messages(id,thread_id,seq,role,text,extra) VALUES(?,?,(SELECT coalesce(max(seq),0)+1 FROM messages WHERE thread_id=?),'user',?,?) RETURNING seq",
         params![run,thread,thread,text,message.to_string()], |row| row.get(0)).msg()?;
     tx.execute(

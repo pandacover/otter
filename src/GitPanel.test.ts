@@ -43,6 +43,20 @@ it('offers only a live comparison when the end snapshot is missing', async () =>
   })))
 })
 
+it('coalesces checkpoint events without reopening collapsed diffs',async()=>{
+  ipc.call.mockImplementation(async (_,action) => action==='status'
+    ? {head:'a',branch:'main',changes:[{path:'changed.ts',unstaged:'M'}]}
+    : {text:'@@ -1 +1 @@\n-old\n+new'})
+  const view = render(GitPanel,{props:{...props,threadId:'stable'}})
+  const row = await view.findByTitle('changed.ts')
+  await fireEvent.click(row)
+  const emit = ipc.on.mock.calls[0][1]
+  for (const action of ['before','after','after','after']) emit({cwd:props.cwd,action})
+  await waitFor(()=>expect(ipc.call.mock.calls.filter(([,action])=>action==='status')).toHaveLength(2))
+  expect(view.getByTitle('changed.ts')).toBe(row)
+  expect(row.getAttribute('aria-expanded')).toBe('false')
+})
+
 it('loads a single commit into an immutable patch, excluding the working tree',async()=>{
   const view = render(GitPanel,{props:{...props,threadId:'commit'}})
   await fireEvent.click(await view.findByRole('combobox',{name:'Diff source'}))
