@@ -221,7 +221,7 @@
         </div>
       </section>
       <section>
-        <b>Chat background</b>
+        <b>Empty chat background</b>
         <div class="backgrounds">
           {#each backgrounds as option}
             <button aria-pressed={prefs.background===option.id} onclick={()=>prefs.background=option.id}>
@@ -241,7 +241,7 @@
       </label>
       <p class="sample" style:font-size={prefs.size+'px'}>This is how messages will look in your conversations.</p></section>
       <label class="z-flex"><span class="z-fill"><b>Suggest a follow-up</b>
-        <div class="z-mute">Show a draft after a reply. Tab accepts it, Escape dismisses it. Suggestions use an extra Codex request.</div></span>
+        <div class="z-mute">Show a draft after a reply. Press Tab to accept it. Clear your draft to see it again until the next turn. Suggestions use an extra Codex request.</div></span>
         <input type="checkbox" bind:checked={prefs.promptSuggestions}/>
       </label>
       <label class="z-flex"><span class="z-fill"><b>Desktop notifications</b>

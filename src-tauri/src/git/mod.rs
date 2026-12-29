@@ -566,6 +566,20 @@ fn handle(dir: &Path, action: &str, p: &Value) -> Result<Value> {
     ensure!(root.is_dir(), "Choose an existing folder.");
     match action {
         "threadSummary" => return Ok(thread_summary(&root)),
+        "branchRefs" => {
+            let refs = line(
+                &root,
+                &[
+                    "for-each-ref",
+                    "--sort=-committerdate",
+                    "--format=%(if)%(symref)%(then)%(else)%(refname:short)%(end)",
+                    "refs/heads",
+                    "refs/remotes",
+                ],
+            )?;
+            let branches: Vec<_> = refs.lines().filter(|s| !s.is_empty()).collect();
+            return Ok(json!(branches));
+        }
         "compareRevision" => return revisions::list(&root, p),
         "projectIcon" => return Ok(json!(favicon::find(&root))),
         "branch" => {
