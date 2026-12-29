@@ -218,6 +218,9 @@ fn thread_summary_compares_tracked_edits_with_the_local_upstream() -> Result<()>
     assert_eq!(clean["branch"], "main");
     assert_eq!(clean["added"], 0);
     git(&repo.root, &["branch", "baseline"])?;
+    let branches = repo.call("branchRefs", json!({}))?;
+    assert!(branches.as_array().unwrap().contains(&json!("baseline")));
+    assert!(branches.as_array().unwrap().contains(&json!("main")));
     git(&repo.root, &["branch", "--set-upstream-to=baseline"])?;
     repo.write(b"committed\n")?;
     git(&repo.root, &["commit", "-am", "one change"])?;

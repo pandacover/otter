@@ -9,22 +9,18 @@ vi.mock('./bridge',()=>({call:vi.fn(),on:vi.fn()}))
 const thread={id:'chat',nativeId:'native',status:'running'} as Thread
 const stub={id:'child',name:'/root/inspect_sources',nickname:'Newton',status:'running',model:'model',effort:'high'}
 let receive:(e:unknown)=>void
-const anchor=document.createElement('button')
 beforeEach(()=>{
-  document.body.append(anchor)
   vi.mocked(on).mockImplementation(async (_,handler)=>{receive=handler;return ()=>{}})
 })
-afterEach(()=>{cleanup();anchor.remove();vi.resetAllMocks()})
+afterEach(()=>{cleanup();vi.resetAllMocks()})
 
-it('scopes the flyout to the current thread and updates open agent details in place',async()=>{
+it('scopes the panel to the current thread and updates open agent details in place',async()=>{
   let row={...stub,result:''}
   vi.mocked(call).mockImplementation(async()=>({agents:[row]}))
-  render(Agents,{props:{thread,cardOpen:false,anchor,counts:vi.fn()}})
+  render(Agents,{props:{thread,panel:true,counts:vi.fn()}})
   expect(call).toHaveBeenLastCalledWith('session','agents',{threadId:'chat',details:true})
   const task=await screen.findByText('inspect sources')
-  const details=task.closest('details')!
   await fireEvent.click(task)
-  expect(details.open).toBe(true)
   expect(screen.getByText('Running')).toBeTruthy()
   expect(screen.getByText('Newton · model · high')).toBeTruthy()
   row={...stub,status:'completed',result:'Verified outputs'}
@@ -33,20 +29,40 @@ it('scopes the flyout to the current thread and updates open agent details in pl
   expect(screen.queryByText('Verified outputs')).toBeNull()
   receive({threadId:'chat'})
   expect(await screen.findByText('Verified outputs')).toBeTruthy()
-  expect(details.open).toBe(true)
   expect(screen.getByText('Completed')).toBeTruthy()
-  await fireEvent.keyDown(document,{key:'Escape'})
-  expect(screen.queryByText('Verified outputs')).toBeNull()
+  await fireEvent.click(screen.getByLabelText('All subagents'))
+  expect(screen.getByText('1 total')).toBeTruthy()
 })
 
 it('discards results that arrive after switching chats',async()=>{
   let pending!:(rows:unknown)=>void
   vi.mocked(call).mockImplementation(async(_,__,p)=>p?.details ? new Promise(resolve=>pending=resolve) : {agents:[]})
   const counts = vi.fn()
-  const app=render(Agents,{props:{thread,cardOpen:false,anchor,counts}})
-  await app.rerender({thread:{...thread,id:'another'},anchor:undefined,cardOpen:true})
+  const app=render(Agents,{props:{thread,panel:true,counts}})
+  await app.rerender({thread:{...thread,id:'another'},panel:false,cardOpen:true})
   pending({agents:[stub]})
-  await waitFor(()=>expect(screen.queryByRole('group')).toBeNull())
+  await waitFor(()=>expect(screen.queryByLabelText('Refresh subagents')).toBeNull())
   expect(screen.queryByText('inspect sources')).toBeNull()
   expect(counts).not.toHaveBeenCalledWith(1,1,false)
+})
+
+it('expands agent history nine at a time with previews and direct panel access',async()=>{
+  const agents=Array.from({length:21},(_,i)=>({...stub,id:String(i),name:'Worker '+i,result:'Output '+i}))
+  vi.mocked(call).mockResolvedValue({agents})
+  const openAgents=vi.fn()
+  render(Agents,{props:{thread,cardOpen:true,openAgents}})
+  await screen.findByText(/21 running/)
+  expect(call).toHaveBeenLastCalledWith('session','agents',{threadId:'chat',details:false})
+  await fireEvent.click(screen.getByText('Previous agents'))
+  expect(call).toHaveBeenLastCalledWith('session','agents',{threadId:'chat',details:true})
+  expect(screen.queryByText('Worker 9')).toBeNull()
+  await fireEvent.click(screen.getByText('Show 12 more'))
+  await fireEvent.click(screen.getByText('Show 3 more'))
+  const last=screen.getByText('Worker 20').closest('button')!
+  await fireEvent.mouseEnter(last)
+  expect(screen.getByRole('tooltip').textContent).toContain('Output 20')
+  await fireEvent.click(last)
+  expect(openAgents).toHaveBeenCalledWith('20')
+  await fireEvent.click(screen.getByText('Previous agents'))
+  expect(screen.queryByText('Worker 20')).toBeNull()
 })

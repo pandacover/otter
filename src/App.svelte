@@ -3,6 +3,7 @@
   import { onMount, setContext, tick, untrack } from 'svelte'
   import {
     Activity,
+    Bot,
     Box,
     CalendarClock,
     ChevronDown,
@@ -35,6 +36,7 @@
   import Rewind from './timeline/Rewind.svelte'
   import { positions } from './timeline/history'
   import type { RewindMode } from './session'
+  import Agents from './Agents.svelte'
   import ThreadCard from './ThreadCard.svelte'
   import Panorama from './Panorama.svelte'
   import { isTauri } from '@tauri-apps/api/core'
@@ -52,13 +54,15 @@
   import ActivityPanel from './ActivityPanel.svelte'
 
   type Overlay = 'search' | 'settings' | 'scratch' | 'manage' | 'close' | 'acknowledge'
-  type Panel = 'studio' | 'activity' | 'changes' | 'visual' | 'automation'
+  type Panel = 'agents' | 'studio' | 'activity' | 'changes' | 'visual' | 'automation'
   import type { Proposal } from './studio/scene'
   import { Workflow } from './studio/workflow.svelte'
   const proposals = new SvelteMap<string, Proposal[]>()
   let studioOwner = $state(''), closingStudio = $state(false)
   type WindowEvent = { studio?:boolean; kind: 'focus' | 'close'; threadId?: string; busy?: boolean }
+  let selectedAgent = $state<string>()
   const panels = [
+    { id: 'agents', name: 'Subagents', icon: Bot },
     { id: 'activity', name: 'Activity', icon: Activity },
     { id: 'changes', name: 'Changes and files', icon: GitCompare },
     { id: 'studio', name: 'Studio', icon: Box },
@@ -136,7 +140,7 @@
   }
   const project = $derived(data.projects.find((p) => p.id === thread?.projectId))
   const busy = $derived(!!thread && isBusy(thread.status))
-  let checkpoint = $state<{threadId:string; cwd:string; id?:number; file?:{path:string; line?:number}}>()
+  let checkpoint = $state<{threadId:string; cwd:string; id?:number; file?:{path:string; line?:number}; reference?:string}>()
   const activeFolder = $derived(thread?.cwd)
   const canWarm = $derived(thread?.readOnly === false && !thread.archived && !busy)
   const finishedRun = $derived(busy ? undefined : thread?.runId)
@@ -310,11 +314,21 @@
       return
     }
     scriptRequest = undefined
+    if (id==='agents') selectedAgent = undefined
     if (!panel) previousFocus = document.activeElement as HTMLElement
     smallNav = false
     checkpoint = thread && (turn || file) ? {threadId:thread.id,cwd:thread.cwd,id:turn,file} : undefined
     panel = id
     void tick().then(() => drawer?.querySelector('button')?.focus({ preventScroll: true }))
+  }
+  function compareBranch(reference:string) {
+    if (!thread) return
+    revealPanel('changes')
+    checkpoint = {threadId:thread.id,cwd:thread.cwd,reference}
+  }
+  function openAgents(id?:string) {
+    revealPanel('agents')
+    selectedAgent = id
   }
   function addScript() {
     if (!thread) return
@@ -648,6 +662,7 @@
       {/if}
       {#key thread.id}
         <ThreadCard {thread} threads={data.threads} {origin} {panels} {panel} {togglePanel} {addScript} {notify}
+          {openAgents} {compareBranch} inset={panel&&!floating&&!studio ? panelWidth+5 : 0}
           studioConnected={studioOwner===thread.id} proposals={proposals.get(thread.id)?.length ?? 0}
           manage={anchor=>thread && manage(thread,anchor)} openTask={id=>void open(id)}/>
       {/key}
@@ -702,8 +717,8 @@
       </button>
     {/if}
     {#if studio}<div class="studio-agent z-flex"><img src={logo} width="17" alt=""/>Agent<span class="z-fill"></span><span class="z-clip">{project?.name??'New task'}</span></div>{/if}
-    <div class={['body z-fill',{home,initializing,illustrated:!studio&&prefs.background==='observatory'}]}>
-      {#if !studio&&!initializing}<Panorama scene={prefs.background} muted={!home}/>{/if}
+    <div class={['body z-fill',{home,initializing,illustrated:home&&!studio&&prefs.background==='observatory'}]}>
+      {#if home&&!studio&&!initializing}<Panorama scene={prefs.background}/>{/if}
       {#if studio&&home}
         <div class="studio-hint">
           <strong>{thread?'Work with your scene':'Choose a project to connect Blender'}</strong>
@@ -754,7 +769,9 @@
       </div>
       <div class="content z-fill">
         {#key thread.id + ':' + historyEpoch}
-          {#if panel==='activity'}
+          {#if panel==='agents'}
+            <Agents {thread} panel bind:selected={selectedAgent}/>
+          {:else if panel==='activity'}
             <ActivityPanel {thread} {data} {inspect} {open} {notify} refresh={workspace.refresh} compose={props.compose} showChanges={()=>revealPanel('changes')}/>
           {:else if panel==='changes'}
             {#await import('./GitPanel.svelte') then module}
@@ -835,6 +852,10 @@
   .sidebar + main {margin-left:0}
   main,aside {border:1px solid var(--line); border-radius:11px; overflow:hidden;box-shadow:0 1px 2px #00000006}
   .body {position:relative;isolation:isolate}
+  /* Keep the conversation usable next to the persistent card. */
+  @container (min-width: 760px) {
+    .app:has(:global(.thread-details:not([hidden]))) .body {margin-right:326px}
+  }
   .sidebar {position:relative;width:var(--sidebar-width); flex:none; max-width:92vw}
   .resize.nav-resize {left:auto;right:-4px}
   .top {position:fixed;inset:0 0 auto;height:var(--bar);padding:0 8px;gap:3px;user-select:none;z-index:4}
@@ -871,12 +892,6 @@
     --shade:linear-gradient(180deg,#0c123008 10%,#05071a12 23%,#040716a8 50%,#050612ef 100%);
     background:var(--shade),url('/observatory.webp') center top / cover no-repeat,var(--bg)
   }
-  .illustrated:not(.home) {
-    --shade:linear-gradient(#070911e8,#070911e8);
-    color:var(--text);
-  }
-  .illustrated:not(.home) {--secondary:color-mix(in srgb,var(--text) 30%,var(--muted))}
-  .illustrated:not(.home) :global(.timeline) {--muted:var(--secondary)}
   .home::before,.home::after {content:'';flex:1 0 32px}
   .home.illustrated::before {flex-grow:1.35}
   .home :global(textarea) {min-height:67px}

@@ -50,7 +50,7 @@
     openWorkspace
   }: {
     cwd: string
-    checkpoint?: {threadId:string; cwd:string; id?:number; file?:{path:string; line?:number}}
+    checkpoint?: {threadId:string; cwd:string; id?:number; file?:{path:string; line?:number}; reference?:string}
     threadId: string
     busy: boolean
     compose: (text: string) => void
@@ -242,6 +242,12 @@
     untrack(() => {
       if (writing || confirm) {
         notify('Finish the current Git action before switching turns.')
+        return
+      }
+      if (target.reference) {
+        scope = 'branch'
+        reference = target.reference
+        navigate('Changes')
         return
       }
       if (target.file) {

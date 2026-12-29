@@ -159,7 +159,6 @@
   function acceptSuggestion() {
     if (!ghost) return
     const text = ghost
-    draft.saveSuggestion('')
     draft.change(text)
     focus()
     void tick().then(() => input?.setSelectionRange(text.length,text.length))
@@ -388,11 +387,6 @@
   function keydown(event: KeyboardEvent) {
     if (event.defaultPrevented || event.isComposing || composing) return
     if (ghost && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) {
-      if (event.key==='Escape') {
-        event.preventDefault()
-        draft.saveSuggestion('')
-        return
-      }
       if ((event.key==='Tab' || event.key==='ArrowRight') &&
           input.selectionStart===input.value.length && input.selectionEnd===input.value.length) {
         event.preventDefault()
@@ -523,7 +517,7 @@
     {/if}
     <div class={['entry',{suggesting:!!ghost}]}>
     {#if ghost}
-      <span hidden id={suggestionId}>Suggested follow-up. {ghost}. Press Tab to accept or Escape to dismiss.</span>
+      <span hidden id={suggestionId}>Suggested follow-up. {ghost}. Press Tab to accept.</span>
       <div class="ghost" aria-hidden="true"><span>{draft.text}</span>{ghost.slice(draft.text.length)}</div>
       <button class="accept" type="button" title={'Accept suggestion · ' + ghost}
         aria-label={'Accept suggestion: ' + ghost} onclick={acceptSuggestion}>Tab</button>

@@ -70,7 +70,7 @@ Run `cargo test -p zero session:: --offline` on Windows. The fake app-server use
 
 Settings > Workspace > **Suggest a follow-up** is on by default. The composer waits 320 ms for an empty draft in the foreground after a completed reply. It skips queued work, attachments, active goals and drafts in progress. An eligible turn can use one additional low-effort Codex request, which can count toward usage. Opening saved history from a previous app session does not generate requests.
 
-Press Tab or Right Arrow at the end of a matching prefix, or click the Tab hint, to accept the suggestion for editing. Escape dismisses it. Preview text stays outside the saved draft until accepted. Enter sends only the actual draft.
+Press Tab or Right Arrow at the end of a matching prefix, or click the Tab hint, to accept the suggestion for editing. The suggestion stays with this thread until the next turn. Clearing the draft brings it back, even after acceptance or a restart. Preview text stays outside the saved draft until accepted. Enter sends only the actual draft.
 
 `suggest` and `cancelSuggestion` take the local thread ID and run ID. Zero keeps up to 32 recently completed runs available for five minutes. The backend resolves the native thread and expected turn locally, calls `thread/sample` with MCP disabled and checks the returned source turn. Input, navigation and loss of focus cancel pending work. Unavailable sampling, empty results and timeouts leave the composer usable. Suggestions never start a turn or grant tool access.
 

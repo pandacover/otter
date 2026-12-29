@@ -74,6 +74,8 @@ beforeEach(() => {
     switch (action) {
       case 'ready':
         return { bench }
+      case 'branchRefs':
+        return ['feature','main','origin/main']
       case 'threadSummary':
         return { host:'Windows PC', editors:['zed'], checkout:'Git worktree', branch:'feature', base:'origin/main', added:41, removed:6 }
       case 'agents':
@@ -277,6 +279,8 @@ it('loads thread details on demand, opens the installed editor and keeps delegat
   await fireEvent.click(screen.getByLabelText('Choose editor'))
   expect(screen.getByRole('menuitem',{name:'File Explorer'})).toBeTruthy()
   await fireEvent.keyDown(document,{key:'Escape'})
+  expect(document.activeElement).toBe(screen.getByLabelText('Choose editor'))
+  await fireEvent.keyDown(document,{key:'Escape'})
   expect(document.activeElement).toBe(trigger)
   await fireEvent.click(trigger)
   await fireEvent.click(await screen.findByText('Open in Zed'))
@@ -286,6 +290,42 @@ it('loads thread details on demand, opens the installed editor and keeps delegat
   await fireEvent.click(await screen.findByText('New specialist'))
   expect((screen.getByLabelText('Allow edits') as HTMLInputElement).checked).toBe(false)
   expect(actions('orchestration').every(c=>c[2]?.action==='list')).toBe(true)
+})
+
+it.each(['sunset','observatory'])('shows %s only until the first turn',async background=>{
+  localStorage.setItem('zero.prefs',JSON.stringify({background}))
+  state.threads=[{...sample,status:'idle'}]
+  render(App)
+  const art=()=>document.querySelector('main .landscape,main .illustrated')
+  await waitFor(()=>expect(art()).toBeTruthy())
+  state.threads=[sample]
+  session({kind:'changed',seq:1,threadId:sample.id})
+  await screen.findByText('Original question')
+  expect(art()).toBeNull()
+})
+
+it('keeps thread details open during editing and restores the card after subagent review',async()=>{
+  render(App)
+  await screen.findByText('Original question')
+  expect(document.querySelector('main .landscape,main .illustrated')).toBeNull()
+  const trigger = screen.getByLabelText('Thread details')
+  await fireEvent.click(trigger)
+  await screen.findByText('Git worktree')
+  await fireEvent.pointerDown(field())
+  field().focus()
+  await input('My draft')
+  expect(trigger.getAttribute('aria-expanded')).toBe('true')
+  await fireEvent.click(screen.getByLabelText('Compare branch'))
+  await fireEvent.input(screen.getByLabelText('Search refs'),{target:{value:'origin'}})
+  await screen.findByText('origin/main')
+  expect(screen.queryByText('main')).toBeNull()
+  await fireEvent.keyDown(document,{key:'Escape'})
+  await fireEvent.click(screen.getByLabelText('Open subagents in panel'))
+  await screen.findByLabelText('Refresh subagents')
+  expect(trigger.getAttribute('aria-expanded')).toBe('false')
+  await fireEvent.click(screen.getByLabelText('Close panel'))
+  expect(trigger.getAttribute('aria-expanded')).toBe('true')
+  expect(field().value).toBe('My draft')
 })
 
 it('keeps navigation and thread details available when toggling the changes panel', async () => {

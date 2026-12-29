@@ -1,15 +1,14 @@
 <script lang="ts">
   import type { Preferences } from './session'
 
-  let { scene, thumbnail = false, muted = false }: {
+  let { scene, thumbnail = false }: {
     scene: Preferences['background']
     thumbnail?: boolean
-    muted?: boolean
   } = $props()
 </script>
 
 {#if scene==='sunset' || scene==='alpine' || scene==='meadow'}
-  <span class={['landscape',scene,{thumbnail,muted}]} aria-hidden="true"></span>
+  <span class={['landscape',scene,{thumbnail}]} aria-hidden="true"></span>
 {/if}
 
 <style>
@@ -40,7 +39,6 @@
   .sunset {--position:.35%}
   .alpine {--position:50%}
   .meadow {--position:99.65%}
-  .muted {opacity:.11}
   .thumbnail {--tile:2px;--fade:20px;height:72%}
   @media (forced-colors:active) {
     .landscape {display:none}

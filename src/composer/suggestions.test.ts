@@ -82,15 +82,23 @@ it('restores a cached suggestion alongside a saved draft after restart',async()=
   expect(ipc.mock.calls.filter(x=>x[1]==='suggest')).toHaveLength(1)
 })
 
-it.each(['Escape','Tab'])('clears the stored suggestion on %s',async key=>{
-  mount()
+it.each(['Tab','ArrowRight','click'])('retains the same suggestion after accepting via %s, clearing and restarting',async key=>{
+  const view=mount()
   await settle()
-  await fireEvent.keyDown(field(),{key})
-  cleanup()
-  ipc.mockResolvedValue(null)
-  mount()
-  await settle()
+  if (key==='click') await fireEvent.click(hint()!)
+  else await fireEvent.keyDown(field(),{key})
+  expect(field().value).toBe('Review the changes')
   expect(hint()).toBeNull()
+  await fireEvent.input(field(),{target:{value:''}})
+  expect(hint()?.title).toContain('Review the changes')
+  await fireEvent.keyDown(field(),{key:'Escape'})
+  await view.rerender({thread:{...thread,updated:2}})
+  expect(hint()).toBeTruthy()
+  cleanup()
+  mount()
+  await settle()
+  expect(hint()?.title).toContain('Review the changes')
+  expect(ipc.mock.calls.filter(x=>x[1]==='suggest')).toHaveLength(1)
 })
 
 it('ignores an earlier run after restart',async()=>{
@@ -103,14 +111,16 @@ it('ignores an earlier run after restart',async()=>{
   expect(hint()?.title).toContain('Run tests')
 })
 
-it('dismisses a suggestion once even through snapshot refreshes',async()=>{
+it('retires the previous suggestion as soon as a new turn starts',async()=>{
   const view=mount()
   await settle()
-  await fireEvent.keyDown(field(),{key:'Escape'})
-  await view.rerender({thread:{...thread,updated:2}})
-  await settle()
+  await view.rerender({thread:{...thread,status:'running',runId:'r2'}})
   expect(hint()).toBeNull()
-  expect(ipc).toHaveBeenCalledTimes(1)
+  ipc.mockResolvedValue('Run tests')
+  await view.rerender({thread:{...thread,runId:'r2',turnId:'t2'}})
+  expect(hint()).toBeNull()
+  await settle()
+  expect(hint()?.title).toContain('Run tests')
 })
 it('skips busy threads, drafts, attachments, hidden windows and disabled suggestions',async()=>{
   const view=mount({status:'running'})
