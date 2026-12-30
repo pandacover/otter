@@ -23,12 +23,17 @@ mod assets;
 mod capture;
 mod checkpoints;
 mod collab;
+pub(crate) mod gameplay;
 mod godot;
+mod media;
 pub(crate) mod memory;
 mod recipes;
+pub(crate) mod visuals;
 pub(crate) mod workflow;
 use base64::{engine::general_purpose::STANDARD, Engine};
-pub(crate) use collab::{agent, proposed};
+#[cfg(test)]
+pub(crate) use collab::agent;
+pub(crate) use collab::{agent_in, proposed};
 #[cfg(test)]
 mod tests;
 
@@ -222,6 +227,30 @@ fn start_session(
             include_str!("../../tools/blender/modeling.py"),
         ),
         ("rigging.py", include_str!("../../tools/blender/rigging.py")),
+        (
+            "observer.py",
+            include_str!("../../tools/blender/observer.py"),
+        ),
+        ("stream.py", include_str!("../../tools/blender/stream.py")),
+        ("motion.py", include_str!("../../tools/blender/motion.py")),
+        ("curves.py", include_str!("../../tools/blender/curves.py")),
+        ("physics.py", include_str!("../../tools/blender/physics.py")),
+        (
+            "comparison.py",
+            include_str!("../../tools/blender/comparison.py"),
+        ),
+        (
+            "transfer.py",
+            include_str!("../../tools/blender/transfer.py"),
+        ),
+        (
+            "operations.py",
+            include_str!("../../tools/blender/operations.py"),
+        ),
+        (
+            "python_job.py",
+            include_str!("../../tools/blender/python_job.py"),
+        ),
         ("layers.py", include_str!("../../tools/blender/layers.py")),
         ("shader.py", include_str!("../../tools/blender/shader.py")),
         (
@@ -415,7 +444,7 @@ impl Link {
             let state = &entry.state;
             return Ok(json!({
                 "phase":"online", "file":state["file"], "scene":state["scene"],
-                "ticket":state["ticket"], "source":state["source"], "frame":state["frame"], "snapshot":state["snapshot"], "headless":state["headless"]
+                "ticket":state["ticket"], "source":state["source"], "fps":state["fps"], "start":state["start"], "frame":state["frame"], "snapshot":state["snapshot"], "headless":state["headless"]
             }));
         }
         let revision = format!("{}-{}", entry.revision, policy.revision);
@@ -506,8 +535,13 @@ impl Link {
                     | "mergePlan"
                     | "mergeVersion"
                     | "view"
+                    | "stream"
+                    | "reference"
+                    | "motion"
                     | "diagnose"
-            ) || (op == "checkpoint" && checkpoint.is_some()),
+            ) || (op == "checkpoint" && checkpoint.is_some())
+                || (agent.is_some()
+                    && matches!(op.as_str(), "lock" | "batch" | "python" | "rollback")),
             "Unsupported Blender action."
         );
         let mut pending = self
@@ -522,7 +556,7 @@ impl Link {
         }
         let current = self.preflight(&command)?;
         let activity = agent
-            .map(|actor| self.authorize(actor, &command))
+            .map(|actor| self.authorize(actor, &mut command))
             .transpose()?;
         command["actor"] = json!(agent.unwrap_or("You"));
         // Attribution is display-only. An approved proposal still executes as the owner.
@@ -557,7 +591,7 @@ impl Link {
         command["id"] = json!(id);
         command["until"] = json!(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 16);
         let bytes = serde_json::to_vec(&command)?;
-        ensure!(bytes.len() <= 8192, "Blender command too large.");
+        ensure!(bytes.len() <= 1024 * 1024, "Blender command too large.");
         let temp = self.path("request.part");
         fs::write(&temp, bytes)?;
         fs::rename(temp, self.path("request.json"))?;
@@ -574,7 +608,7 @@ impl Link {
                     assets::save(&self.path("copy.blend"), &path)?;
                     return Ok(json!({"saved":true,"path":path}));
                 }
-                if agent.is_some() && op == "edit" && current["headless"] == true {
+                if agent.is_some() && collab::writes(&op) && current["headless"] == true {
                     self.recovery_due
                         .lock()
                         .unwrap()
@@ -583,40 +617,82 @@ impl Link {
                 drop(activity);
                 if let Some((version, restore)) = checkpoint {
                     let saved = version.publish(self, restore)?;
+                    if reply["result"]["thumbnail"] == true && restore.is_none() {
+                        if let Some(path) = command["checkpointPath"].as_str() {
+                            if let Err(e) = visuals::attach_preview(
+                                Path::new(path),
+                                &self.path("thumbnail.png"),
+                            ) {
+                                tracing::warn!(%e, "Checkpoint saved without thumbnail");
+                            }
+                        }
+                    }
                     *self.recovery_due.lock().unwrap() = None;
                     return Ok(saved);
                 }
                 if matches!(
                     op.as_str(),
-                    "details" | "view" | "diagnose" | "mergePlan" | "study"
+                    "details"
+                        | "view"
+                        | "diagnose"
+                        | "mergePlan"
+                        | "study"
+                        | "motion"
+                        | "stream"
+                        | "reference"
+                        | "lock"
                 ) {
                     let mut result = reply["result"].clone();
                     ensure!(result.is_object(), "Blender returned no inspection data.");
-                    if op == "view" {
-                        let mut image = Vec::new();
-                        File::open(self.path("view.png"))?
-                            .take(4 * 1024 * 1024 + 1)
-                            .read_to_end(&mut image)?;
-                        ensure!(
-                            image.len() <= 4 * 1024 * 1024
-                                && image.starts_with(b"\x89PNG\r\n\x1a\n"),
-                            "Invalid Blender image."
-                        );
-                        result["image"] = json!(STANDARD.encode(image));
+                    if op == "view" || op == "reference" || result["image"] == true {
+                        result["image"] = self.image("view.png")?;
+                        if op == "reference" {
+                            result["png"] = result["image"].take();
+                        }
                     }
                     return Ok(result);
                 }
                 let mut result = self.status(&Value::Null, false)?;
                 result["busy"] = json!(false);
+                if agent.is_some() && collab::writes(&op) {
+                    let mut feedback = reply["result"].clone();
+                    // Never turn a successful mutation into a retryable error if
+                    // its preview failed, or reuse images from an earlier edit.
+                    for (key, path) in [("before", "before.png"), ("after", "after.png")] {
+                        if feedback[key] == true {
+                            match self.image(path) {
+                                Ok(png) => feedback[key] = png,
+                                Err(e) => {
+                                    feedback[key] = Value::Null;
+                                    feedback["previewError"] = json!(e.to_string());
+                                }
+                            }
+                        }
+                    }
+                    result["feedback"] = feedback;
+                }
                 return Ok(result);
             }
             ensure!(
-                start.elapsed() < Duration::from_secs(90)
+                start.elapsed() < Duration::from_secs(300)
                     && !self.exited()?
                     && !self.path("stop").exists(),
                 "No Blender reply. Check the scene before repeating this action."
             );
         }
+    }
+
+    fn image(&self, name: &str) -> Result<Value> {
+        const MAX: u64 = 22 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        File::open(self.path(name))?
+            .take(MAX + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= MAX && bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "Invalid Blender PNG or image larger than 22 MiB. Reduce resolution."
+        );
+        Ok(json!(STANDARD.encode(bytes)))
     }
 
     fn preview(&self, snapshot: &str) -> Result<Vec<u8>> {
@@ -722,6 +798,9 @@ fn dispatch(thread: &str, payload: Value) -> Result<Value> {
     if op == "godot" {
         return godot::dispatch(&link, &payload);
     }
+    if op == "visualVersion" {
+        return visuals::checkpoint(&link, &payload, thread);
+    }
     if op == "captureVideo" {
         return capture::extract(&link, &payload);
     }
@@ -730,7 +809,7 @@ fn dispatch(thread: &str, payload: Value) -> Result<Value> {
         // Save the whole scene first. Blender checks the exact target again
         // after the recovery copy, including the tool's own version token.
         ensure!(
-            serde_json::to_vec(&payload)?.len() <= 7168,
+            serde_json::to_vec(&payload)?.len() <= 512 * 1024,
             "Studio edit too large."
         );
         link.checkpoint(&payload, "Before creation edit", true, None)?;

@@ -18,8 +18,10 @@ use uuid::Uuid;
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 
 const LIMIT: usize = 2 * 1024 * 1024;
+// PNGs in Studio responses are already base64 encoded by the host.
+const REPLY_LIMIT: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
-const CALL_SECONDS: u64 = 180;
+const CALL_SECONDS: u64 = 360;
 static SPECS: LazyLock<Vec<Value>> = LazyLock::new(|| super::specs(true));
 const LOST: &str = "Zero lost the tool reply. Effects unknown. Inspect changes before retrying.";
 
@@ -145,9 +147,9 @@ impl Request {
     }
 }
 
-async fn read_frame(pipe: &mut (impl tokio::io::AsyncRead + Unpin)) -> R<Vec<u8>> {
+async fn read_frame(pipe: &mut (impl tokio::io::AsyncRead + Unpin), limit: usize) -> R<Vec<u8>> {
     let size = pipe.read_u32().await.msg()? as usize;
-    if size == 0 || size > LIMIT {
+    if size == 0 || size > limit {
         return Err("Invalid frame size.".into());
     }
     let mut data = vec![0; size];
@@ -155,8 +157,12 @@ async fn read_frame(pipe: &mut (impl tokio::io::AsyncRead + Unpin)) -> R<Vec<u8>
     Ok(data)
 }
 
-async fn write_frame(pipe: &mut (impl tokio::io::AsyncWrite + Unpin), bytes: &[u8]) -> R<()> {
-    if bytes.len() > LIMIT {
+async fn write_frame(
+    pipe: &mut (impl tokio::io::AsyncWrite + Unpin),
+    bytes: &[u8],
+    limit: usize,
+) -> R<()> {
+    if bytes.len() > limit {
         return Err("Tool message too large.".into());
     }
     pipe.write_u32(bytes.len() as u32).await.msg()?;
@@ -169,7 +175,7 @@ async fn receive(peer: &mut NamedPipeServer, secret: Uuid) -> R<Request> {
     if &token != secret.as_bytes() {
         return Err("Unauthorized.".into());
     }
-    let request: Request = serde_json::from_slice(&read_frame(peer).await?).msg()?;
+    let request: Request = serde_json::from_slice(&read_frame(peer, LIMIT).await?).msg()?;
     if !request.valid() {
         return Err("Invalid tool request.".into());
     }
@@ -177,7 +183,7 @@ async fn receive(peer: &mut NamedPipeServer, secret: Uuid) -> R<Request> {
 }
 
 async fn respond(peer: &mut NamedPipeServer, result: R<Value>) -> R<()> {
-    write_frame(peer, &serde_json::to_vec(&result).msg()?).await?;
+    write_frame(peer, &serde_json::to_vec(&result).msg()?, REPLY_LIMIT).await?;
     // Tokio's Windows named-pipe flush is a no-op. Keep the server alive
     // until the child has consumed even a reply larger than the pipe buffer.
     peer.read_u8().await.msg()?;
@@ -224,8 +230,10 @@ impl Client {
         }
         let frame = serde_json::to_vec(&request).msg()?;
         peer.write_all(self.secret.as_bytes()).await.msg()?;
-        write_frame(&mut peer, &frame).await.map_err(|_| LOST)?;
-        let data = read_frame(&mut peer).await.map_err(|_| LOST)?;
+        write_frame(&mut peer, &frame, LIMIT)
+            .await
+            .map_err(|_| LOST)?;
+        let data = read_frame(&mut peer, REPLY_LIMIT).await.map_err(|_| LOST)?;
         let _ = peer.write_u8(1).await;
         serde_json::from_slice::<R<Value>>(&data).map_err(|_| LOST)?
     }
@@ -479,7 +487,7 @@ mod tests {
             .unwrap();
         assert!(rejected.is_err());
         peer.write_u32(LIMIT as u32 + 1).await.unwrap();
-        assert!(timeout(IO_TIMEOUT, read_frame(&mut server))
+        assert!(timeout(IO_TIMEOUT, read_frame(&mut server, LIMIT))
             .await
             .unwrap()
             .is_err());

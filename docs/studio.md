@@ -208,6 +208,40 @@ The clip must fit inside the timeline. Move any active action into a layer in
 It assumes unmapped parents are at rest. Inspect contacts and correct sliding
 afterward. Root travel, fingers and facial expressions need separate animation.
 
+### Reference playback and retargeting
+
+Open **Reference** on the viewport to pick an image or a muted local video.
+Use the split view to compare complete frames. The overlay mode has adjustable
+opacity. The reference follows the animation frame, speed, play, pause, scrub
+and loop controls. Offset selects the video time in seconds at the start of
+the Blender timeline. The frame buttons and arrow keys step one frame.
+
+A task can work directly with local media through `zero_blender`. The desktop
+picker is independent of this workflow. Paths resolve from the task folder.
+For example, first extract poses, then compare the corresponding animation.
+
+```json
+{"op":"reference","params":{"action":"extract","path":"references/turn.mp4","offset":2.0,"duration":4}}
+```
+
+```json
+{"op":"reference","name":"Body","frame":26,"angle":"front","params":{"action":"compare","path":"references/turn.mp4","offset":2.0,"rig":"Rig","mode":"overlay","opacity":0.4}}
+```
+
+Set `mode` to `side` for a left reference and right preview, or pass an
+explicit `seconds` for a source timestamp. Each task's extraction stays
+in its own session folder. After extraction the same video can return
+per-bone 3D angular error, signed depth difference and visibility. Depth
+uses normalized limb directions and the model's estimated world points.
+Use `heading` to align the character with the recorded subject.
+
+Use `study` on the destination rig with tool `capture` for video or
+`retarget` with `params.source` set to another armature. Inspect the
+suggested mapping and pass the token to `create` with action `retarget`.
+For rig transfer, `mapping` maps source bone names to destination bone
+names. The transfer samples evaluated rotations and compensates for rest
+orientation and bone roll. The result is an editable NLA strip.
+
 ### Evaluate
 
 Select a mesh, then choose another visible mesh in **Create → Evaluate**.
@@ -224,13 +258,161 @@ if the measured gain falls short.
 
 ### Agent access
 
-The `zero_blender` tool accepts `study` with a name and a tool from
-`modeling`, `rigging`, `layers`, `shader`, `capture` or `evaluation`. Provide `params` for selections
-such as a bone and its target or a mesh element. Use the returned action
-guide, object stamp and token for a `create` proposal. Include the token and
-action in `params`. Review the parameters in Studio before applying.
-These operations require human review even when Live edits is on. Reinspect
-after a stale result. Do not retry a failed preview without checking Blender.
+Open a linked task and use `zero_blender` from a fresh turn. With **Live edits**
+enabled, the agent can inspect, change and verify a scene directly. For example,
+an agent correcting an emblem can start a front view of the shirt, move the
+emblem, inspect the returned images and correct its placement in the next call.
+The owner can keep working in a different view.
+
+1. Start with `{"op":"inspect"}`. Read the live flag, permission epoch,
+   assigned objects, project direction, design decisions and surface notes.
+2. Use `study` with a name and one of `modeling`, `rigging`, `layers`, `shader`,
+   `capture`, `evaluation`, `physics`, `curves` or `retarget`. Pass the target
+   element, bone or other settings in `params`. Use the returned token,
+   object stamp and action guide for a `create` request.
+3. For transforms, materials, modifiers and keys, use `edit` with the
+   object's name, stamp and an edit. A plain `edit` or `create` sends a
+   proposal for review. For immediate changes use `apply:true` and the
+   inspected `epoch` in a writable Build task with Live edits enabled.
+4. A completed Live operation returns the changed scene details and two
+   image blocks in order, before then after. Both share the same framing.
+   Start a stream first to choose the lens, frame and shading. If a preview
+   fails, the reply identifies the missing image. Inspect the result before
+   taking any further action.
+
+Batch several changes with the initial stamps in a single call. The bridge
+checks every target first, runs the items in order and updates the GLB once.
+The example below uses placeholder stamps and an epoch from inspection.
+
+```json
+{
+  "op": "batch", "apply": true, "epoch": "current-epoch",
+  "items": [
+    {"op":"edit","name":"Emblem","stamp":"initial-stamp","edit":{"kind":"location","value":[0.04,0,0.12]}},
+    {"op":"edit","name":"Emblem","stamp":"initial-stamp","edit":{"kind":"scale","value":[0.95,0.95,0.95]}}
+  ]
+}
+```
+
+A batch accepts up to 64 edit or create operations. Channel changes unwind
+in reverse order if a step fails. Headless Blender saves an editable copy
+before structural writes and reloads it on failure. A topology change can
+invalidate the next step's indices and token. Study the new mesh before
+using its indices again. For an interrupted structural edit in an attached
+window, check Blender and its recovery checkpoint before continuing.
+
+### Private cameras and playback
+
+Use `view` for a single observation and `stream` for ongoing frames.
+The following examples are independent tool calls.
+
+```json
+{"op":"view","name":"Body","angle":"front","frame":24,"params":{"shading":"lit","resolution":1536,"denoise":true,"samples":16}}
+```
+
+```json
+{"op":"view","name":"Body","params":{"action":"angles","resolution":512,"shading":"textured"}}
+```
+
+```json
+{"op":"stream","name":"Rig","angle":"iso","params":{"action":"start","loop":[1,48],"fps":6,"step":2,"resolution":384}}
+```
+
+```json
+{"op":"stream","params":{"action":"read","count":4}}
+```
+
+The stream samples Blender continuously. Read returns the latest frame or
+a strip of recent frames, sequence number, timestamps and actual frame
+numbers. A slow render skips deadlines. Each task has its own selection,
+camera, buffer and playback cursor. Use `configure` to change them, `snapshot`
+to inspect a specific frame, and `stop` to finish. Use `loop:false` with
+a frame to hold a pose. The ring keeps up to 12 frames within 8 MiB per
+task. Solid previews are the fastest. Textured uses neutral illumination.
+Lit uses Cycles scene lighting. A single preview can be up to 2,048 px
+on its longest side, with streams up to 1,024 px. The camera angle uses
+the scene camera and the full scene.
+
+Set `monitor:true` on a stream to include motion issues with each read.
+Pass a settings object in `monitor` to choose the rig, feet, hips or meshes.
+The checks cover the sampled frames in the recent buffer. Use `motion` to
+inspect a longer range and get a front and top trajectory plot, world XYZ
+joint positions, affected frames, peak, object or bone, and severity.
+
+```json
+{"op":"motion","name":"Rig","params":{"start":1,"end":48,"step":1,"feet":["Foot.L","Foot.R"],"hips":"Hips","meshes":["Body","Coat"]}}
+```
+
+Motion checks sample up to 120 frames. Edge crossings can miss enclosed
+meshes or intentional contact. Sliding uses the foot travel during
+estimated contact. Balance measures the hips projected onto the support
+area. Inspect the flagged poses visually, especially for jumps and leans.
+
+Use `selection` for multiple mesh names, an armature or a parent empty.
+Set `orbit` to yaw and pitch in degrees, `pan` to an XY pair and `zoom`
+to a factor. Pass a returned `lens` to reproduce framing, or use
+`refit:true` to frame the target anew. Attached Blender windows delegate
+private playback, animation measurements and Cycles to a separate background
+observer. It snapshots the editable scene on demand and refreshes after edits.
+Large files may take longer to copy. The user's active camera, selection,
+playback cursor and viewport stay independent.
+
+### Editing geometry, materials and physics
+
+Use `study` for the current element, node sockets or simulation settings.
+Each tool returns supported actions and the token to pass to `create`.
+Mesh edits use local XYZ. Use `vertices` with rows of index, X, Y and Z,
+or use a `brush` operation with a radius, strength and falloff. For topology
+edits, inspect the new indices after applying. Use shader `nodes` to add,
+link, set, unlink or delete nodes in one operation. Socket identifiers
+disambiguate duplicate labels. Use `physics` for cloth, hair, collisions,
+soft bodies and rigid bodies. Inspect subsequent frames with a private
+stream to see the effect of a simulation.
+
+### Checkpoints and design history
+
+`checkpoint` with `params.action` set to `save` takes an editable Blender
+snapshot. Use `list` to find a version and `show` with its `version` ID to
+see the saved image. The owner can use `restore` with the same ID, Live
+edits, `apply:true` and the current epoch in a background session. The
+saved geometry, shaders, armatures and animation replace the working
+scene. Inspect again for a fresh scene ticket. Use **Branch** when opening
+a checkpoint from a different branch.
+
+Use `memory` with `params.action` set to `list` or `show` to retrieve designs
+and their decision notes across sessions. Use `save` with a label, note
+and optional `view` settings for a candidate render. Preserve the difference
+between a suggestion and the user's decision. An owner task recording a
+decision supplies `userDecision:true`, a note and an explicit `approved` or
+`rejected` status. Inspect also reports surface pins with posed world XYZ,
+surface normals when available, triangle indices and barycentric weights.
+
+### Locks and Python
+
+Use `{"op":"lock","epoch":"current-epoch","params":{"action":"acquire","names":["Rig","Cape"],"seconds":180}}`
+to hold a group during several calls. Use `list` to inspect locks and
+`release` with names, or omit names to release all your locks. Locks expire
+automatically. The bridge checks protected objects, assignments and other
+agents' locks, including shared materials, armatures, modifier targets and
+other referenced Blender data. Unrelated work can proceed concurrently.
+Blender serializes the actual writes on its main thread.
+
+The full-access owner can run Blender Python with Live edits enabled.
+Python requires an exclusive scene with no protected objects, other
+assignments or competing locks. Use only trusted code. It has the owner's
+local filesystem and OS access. The separate Blender process isolates
+scene changes. It cannot undo external side effects such as writing files.
+Assign `result` for structured output or use `print`.
+
+```json
+{"op":"python","apply":true,"epoch":"current-epoch","params":{"code":"import bpy\\nresult = [o.name for o in bpy.context.scene.objects]","publish":false}}
+```
+
+Use `publish:false` to inspect a copy. Publishing replaces the editable
+headless scene only after the script succeeds. Use a headless branch to
+publish changes from an attached desktop project. Checkpoint before
+long-running changes and inspect again afterward, since data IDs and
+property undo history can change. The original project file stays in place.
 
 ## Preview in Godot
 
@@ -250,6 +432,24 @@ preview** or enable automatic updates while the panel is open. Updates wait
 With a debug game connected, play or hold a clip at the Studio frame, or use
 **Use game frame** to bring the game position back to Studio. **Unlink**
 stops the relay and keeps the generated scene. A new link gets its own folder.
+
+### Inspect a running scene
+
+In a full-access task rooted at a Godot project, `zero_blender` can inspect
+gameplay even without a Blender connection. A linked task can also specify
+a workspace subfolder in `params.project`. These actions run the project's
+scripts. Use them only with trusted projects. Game scripts can write their
+usual settings and saves. Each request starts a fresh run.
+
+```json
+{"op":"godot","params":{"action":"preview","scene":"res://main.tscn","frames":45,"inputs":[{"frame":2,"action":"move_forward"},{"frame":30,"action":"move_forward","pressed":false}]}}
+```
+
+Omit `scene` to use the main scene. The reply includes the current camera,
+node paths, transforms, animation state, character velocities and a PNG.
+`filter` restricts reported nodes by path. Use `inspect` for headless data
+only. On Windows, `preview` renders on a private desktop. The linked
+relay also accepts `status` and `control` with clip, time and playing.
 
 ## Collaborate with agents
 
@@ -423,23 +623,13 @@ Other changes are described numerically for review.
   single-user actions. Use Blender for locked, driven or NLA channels,
   shared materials and advanced modifier settings. Keep Blender in Object
   Mode with playback paused while writing.
-- Ask the agent to inspect the result and correct it. The `view` operation
-  returns an orthographic 384 × 384 PNG of evaluated mesh geometry from
-  the front, side, top or an isometric angle. It approximates base colors
-  without scene lighting or textures. Requests over 400,000 vertices or
-  600,000 triangles require a smaller target. Agents can also verify
-  numeric values and keys with `details`.
-- Choose **Inspect motion and rendering** in the inspector. **Render camera**
-  uses the active scene camera in headless Blender. Its four-sample CPU
-  Cycles preview uses up to 512 pixels on the longer edge and simplified
-  geometry. Compositing, sequencing and motion blur are disabled. Agents
-  can request this view with `angle: "camera"`.
-- Choose **Analyze** to measure motion and optionally compare with another
-  mesh. In headless Blender, sample a range of up to 24 distinct frames.
-  Desktop sessions inspect the current frame. A bone name measures its tip.
-  Use **Add results to draft** to share the samples. Agents can access the
-  same data through `diagnose`. Check possible intersections visually.
-  Sampled segment hits and endpoint distances can miss clipping.
+- Open **Inspect motion and rendering** to choose the angle, resolution,
+  shading and frame for a single preview or a six-angle contact sheet.
+  **Analyze** measures the motion of an object or bone over up to 24
+  sampled frames. Choose another mesh for contact checks. Use **Add
+  results to draft** to share them. Agents receive the same measurements
+  from `diagnose`. Sampled segment hits and endpoint distances can miss
+  clipping.
 - Agents work concurrently. Blender commits one command at a time and
   checks the target's version before writing. A stale target requires
   inspection again. Polls send changed object rows when the viewer has the
@@ -447,8 +637,8 @@ Other changes are described numerically for review.
   Existing sampled playback supports frame changes without re-exporting.
   Geometry or animation changes can still require a new GLB export. If the
   preview fails after an edit, refresh and inspect before retrying.
-- The tool cannot execute arbitrary Python, launch Blender, save the
-  project or change sharing permissions.
+- The tool uses the owner's existing connection. The owner controls
+  scene sharing and live permissions.
 
 ## Runtime
 

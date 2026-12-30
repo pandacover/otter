@@ -13,6 +13,18 @@ import { motionOverlay } from './motion.mjs'
 import { shaderPreview } from './shader.mjs'
 import { applyMaterials, applyGeometry } from './materials.mjs'
 
+// Calculate a geometric normal on the actual posed triangle in world space.
+// Transforming the three positions also handles nonuniform scale and mirroring.
+function withNormal(group, anchor) {
+  if (!anchor || anchor.normalAtCapture) return anchor
+  const mesh = group?.meshes[anchor.part]
+  if (!mesh) return anchor
+  const [a,b,c] = anchor.face.map(i => mesh.getVertexPosition(i, new Vector3()).applyMatrix4(mesh.matrixWorld))
+  const n = b.sub(a).cross(c.sub(a)).normalize()
+  if (n.lengthSq() > 0) anchor.normalAtCapture = [n.x, -n.z, n.y]
+  return anchor
+}
+
 const COMPARE_BYTES = 96 * 1024 * 1024
 const MAX_PIXELS = 1_600_000
 
@@ -326,7 +338,8 @@ export function viewport(canvas, pick, stats) {
     function project(key, valid) {
       if (valid) point.project(camera)
       const visible = valid && Math.abs(point.z) <= 1 && Math.abs(point.x) <= 1 && Math.abs(point.y) <= 1
-      overlay.position(key, visible, (point.x+1)*width/2, (1-point.y)*height/2)
+      // The reference pane can move the canvas to the right half of the viewport.
+      overlay.position(key, visible, canvas.offsetLeft+(point.x+1)*width/2, canvas.offsetTop+(1-point.y)*height/2)
     }
     overlay.agents.forEach((agent,i) => {
       const box = boxes[i]
@@ -503,7 +516,7 @@ export function viewport(canvas, pick, stats) {
     const hit = ray.intersectObject(model.root).find(h => h.object.isMesh)
     const group = model.owners.get(hit?.object)
     if (overlay?.place && !split) {
-      overlay.place(group && !group.ambiguous && surfaceAnchor(group, hit))
+      overlay.place(group && !group.ambiguous && withNormal(group, surfaceAnchor(group, hit)))
       return
     }
     if (group) {
@@ -706,7 +719,7 @@ export function viewport(canvas, pick, stats) {
       return marks => {
         if (disposed || current !== model || model.frame !== frame)
           throw Error('The viewport changed. Capture the scene again.')
-        return pick(marks)
+        return pick(marks).map(pin => pin && withNormal(model.names.get(pin.name), pin))
       }
     },
     capture() {

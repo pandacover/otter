@@ -122,12 +122,25 @@ impl Collaboration {
             },
         )?;
         fs::rename(temp, link.path("grant"))?;
+        // A revoked guest must also stop consuming background frames.
+        let members = link.path("members.part");
+        fs::write(
+            &members,
+            serde_json::to_vec(&json!({
+                "ticket": self.ticket, "members": grants.guests.iter().chain([&link.owner]).collect::<Vec<_>>()
+            }))?,
+        )?;
+        fs::rename(members, link.path("members.json"))?;
         self.presence
             .retain(|p| p["actor"] == link.owner || grants.guests.iter().any(|g| p["actor"] == *g));
         self.grants = grants;
         self.revision += 1;
         Ok(())
     }
+}
+
+pub(super) fn writes(op: &str) -> bool {
+    matches!(op, "edit" | "batch" | "create" | "python" | "rollback")
 }
 
 impl Link {
@@ -152,31 +165,58 @@ impl Link {
         self.status(&Value::Null, false)
     }
 
-    pub(super) fn authorize(&self, actor: &str, cmd: &Value) -> Result<Activity<'_>> {
+    pub(super) fn authorize(&self, actor: &str, cmd: &mut Value) -> Result<Activity<'_>> {
         let mut state = self.collab.lock().unwrap();
         ensure!(
             actor == self.owner || state.admits(actor),
             "Task no longer has access."
         );
         ensure!(state.ticket == cmd["ticket"], "Blender scene changed.");
-        if cmd["op"] == "edit" {
+        let op = cmd["op"].as_str().unwrap_or_default();
+        if writes(op) || (op == "lock" && cmd["params"]["action"] == "acquire") {
             let grants = &state.grants;
             ensure!(
                 grants.live && cmd["epoch"] == grants.epoch,
                 "Live edits paused or permissions changed. Inspect again."
             );
-            let uid = cmd["uid"].as_u64().context("Missing object ID.")?;
-            ensure!(
-                !grants.protected.contains(&uid),
-                "This object is protected. Propose an edit instead."
-            );
-            ensure!(
-                !grants
-                    .assignments
-                    .iter()
-                    .any(|a| a.task != actor && a.objects.contains(&uid)),
-                "Another specialist owns this object. Propose an edit instead."
-            );
+            let assigned = grants
+                .assignments
+                .iter()
+                .filter(|a| a.task != actor)
+                .flat_map(|a| a.objects.iter().copied())
+                .collect::<std::collections::HashSet<_>>();
+            if matches!(op, "python" | "rollback") {
+                ensure!(actor == self.owner && assigned.is_empty() && grants.protected.is_empty(),
+                    "Whole-scene changes need the owner and an exclusive scene without protected or other assigned objects.");
+            }
+            let targets = if op == "batch" {
+                cmd["items"]
+                    .as_array()
+                    .context("Missing edits.")?
+                    .as_slice()
+            } else {
+                std::slice::from_ref(&*cmd)
+            };
+            for target in targets {
+                if let Some(uid) = target["uid"].as_u64() {
+                    ensure!(
+                        !grants.protected.contains(&uid),
+                        "This object is protected. Propose an edit instead."
+                    );
+                    ensure!(
+                        !assigned.contains(&uid),
+                        "Another specialist owns this object. Propose an edit instead."
+                    );
+                }
+            }
+            // Resolve transitive dependencies against Blender's live data,
+            // including objects not represented in the GLB.
+            cmd["blocked"] = json!(grants
+                .protected
+                .iter()
+                .copied()
+                .chain(assigned)
+                .collect::<Vec<_>>());
         }
         state.active = Some(json!({"actor":actor, "name":cmd["name"].as_str().unwrap_or("Scene")}));
         state.focus(actor, cmd, false);
@@ -210,7 +250,18 @@ pub(crate) fn proposed(actor: &str, cmd: &Value) {
 
 /// Agent callers have no access to the desktop dispatcher. Queue only their
 /// Blender operations. The owner can always pause, revoke or inspect in parallel.
+#[cfg(test)]
 pub(crate) async fn agent(thread: &str, payload: Value) -> Result<Value, String> {
+    agent_in(thread, payload, Path::new("."), false).await
+}
+
+pub(crate) async fn agent_in(
+    thread: &str,
+    mut payload: Value,
+    root: &Path,
+    full: bool,
+) -> Result<Value, String> {
+    let root = root.to_owned();
     let link = ACTIVE
         .lock()
         .unwrap()
@@ -236,14 +287,37 @@ pub(crate) async fn agent(thread: &str, payload: Value) -> Result<Value, String>
             scene
         } else {
             ensure!(payload["session"] == link.id, "Session changed.");
-            ensure!(
-                matches!(
-                    payload["op"].as_str(),
-                    Some("edit" | "view" | "details" | "diagnose" | "study")
-                ),
-                "Unsupported agent operation."
-            );
-            link.command(payload, Some(&actor))?
+            ensure!(link.admits(&actor), "Studio access ended.");
+            match payload["op"].as_str().unwrap_or_default() {
+                "godot" => gameplay::agent(&link, &payload, &root, full)?,
+                "checkpoint" => {
+                    // Restoring can replace the link with a fresh session.
+                    return visuals::checkpoint(&link, &payload, &actor);
+                }
+                "reference" => {
+                    let path = payload["params"]["path"]
+                        .as_str()
+                        .context("Supply a reference path.")?;
+                    let root = root.canonicalize()?;
+                    let media = root.join(path).canonicalize()?;
+                    ensure!(
+                        media.is_file() && (full || media.starts_with(&root)),
+                        "Choose a media file inside the task workspace."
+                    );
+                    payload["actor"] = json!(actor);
+                    media::agent(&link, &payload, &media)?
+                }
+                "python" => {
+                    ensure!(
+                        full && link.owner == actor,
+                        "Python requires the full-access owner."
+                    );
+                    link.command(payload, Some(&actor))?
+                }
+                "edit" | "view" | "details" | "diagnose" | "study" | "stream" | "motion"
+                | "batch" | "create" | "lock" => link.command(payload, Some(&actor))?,
+                _ => bail!("Unsupported agent operation."),
+            }
         };
         ensure!(
             !link.path("stop").exists() && link.admits(&actor),

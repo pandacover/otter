@@ -257,7 +257,26 @@ async fn roundtrip() {
     change["epoch"] = live["collab"]["epoch"].clone();
     change["stamp"] = cube(&live)["stamp"].clone();
     change["edit"] = json!({"kind":"location","value":[2,1,0]});
+    // A lease must protect a real object across calls, but must never
+    // change the user's selection or timeline when the owner is blocked.
+    let mut lease = base.clone();
+    lease["op"] = json!("lock");
+    lease["epoch"] = live["collab"]["epoch"].clone();
+    lease["params"] = json!({"action":"acquire","names":["Cube"]});
+    agent("modeler", lease.clone()).await.unwrap();
+    assert!(agent(owner, change.clone())
+        .await
+        .unwrap_err()
+        .contains("locked"));
+    lease["params"]["action"] = json!("release");
+    agent("modeler", lease).await.unwrap();
+
     let moved = agent("modeler", change.clone()).await.unwrap();
+    let feedback = &moved["feedback"];
+    assert!(feedback["before"].is_string() && feedback["after"].is_string());
+    assert_ne!(feedback["before"], feedback["after"]);
+    assert_eq!(moved["frame"], 22);
+    assert_eq!(moved["selected"], live["selected"]);
     let mut watch = base.clone();
     watch["op"] = json!("canvasActivity");
     let feed = call("modeler", watch.clone()).await.unwrap();
@@ -428,6 +447,35 @@ async fn roundtrip() {
     assert_ne!(moved["snapshot"], merged["snapshot"]);
     sculpt["stamp"] = cube(&moved)["stamp"].clone();
     assert!(call(owner, sculpt).await.unwrap_err().contains("changed"));
+
+    // Roll back the mesh as well as the visible transform. All changes on a
+    // previously issued ticket must expire when the .blend is loaded.
+    let mut grants = context.clone();
+    grants["op"] = json!("collab");
+    grants["epoch"] = moved["collab"]["epoch"].clone();
+    grants["live"] = json!(true);
+    grants["guests"] = json!([]);
+    grants["protected"] = json!([]);
+    let grants = call(owner, grants).await.unwrap();
+    let mut restore = context.clone();
+    restore["op"] = json!("checkpoint");
+    restore["epoch"] = grants["collab"]["epoch"].clone();
+    restore["params"] = json!({"action":"restore","version":incoming["id"]});
+    let restored = agent(owner, restore).await.unwrap();
+    assert_eq!(restored["restored"], true);
+    assert!(restored["png"].as_str().unwrap().starts_with("iVBOR"));
+    let latest = agent(owner, json!({"op":"status"})).await.unwrap();
+    assert_ne!(latest["ticket"], context["ticket"]);
+    assert_eq!(cube(&latest)["location"], cube(&a)["location"]);
+    let restored_mesh = agent(
+        owner,
+        json!({"op":"study","session":latest["session"],"ticket":latest["ticket"],
+        "scene":latest["scene"],"file":latest["file"],"name":"Cube","uid":cube(&latest)["uid"],
+        "tool":"modeling","params":{"index":0}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored_mesh["center"], vertex["center"]);
     call(owner, json!({"op":"disconnect"})).await.unwrap();
     let imported = import(owner, model).await.unwrap();
     assert_eq!(imported["phase"], "starting");
