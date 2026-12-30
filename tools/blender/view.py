@@ -20,15 +20,15 @@ def png(size, pixels, height=None, channels=3):
             chunk(b"IDAT", zlib.compress(pixels, level=3)) + chunk(b"IEND", b""))
 
 
-def publish(folder, pixels):
-    """Only a synchronous request owns view.png. Sampling never publishes it."""
+def publish(folder, pixels, name="view.png"):
+    """Publish a complete preview without overwriting a different observation."""
     height, width, channels = pixels.shape
     rows = np.zeros((height, width * channels + 1), dtype=np.uint8)
     rows[:, 1:] = pixels.reshape(height, -1)
     path = folder / "view.part"
     try:
         path.write_bytes(png(width, rows.tobytes(), height, channels))
-        path.replace(folder / "view.png")
+        path.replace(folder / name)
     finally:
         path.unlink(missing_ok=True)
 
@@ -269,12 +269,23 @@ def projection(points, angle, options):
     return lens, center + eye * depth, right, up, eye, depth
 
 
+def corners(objects):
+    graph = bpy.context.evaluated_depsgraph_get()
+    return np.asarray([current.matrix_world @ Vector(corner) for o in objects
+                       for current in [o.evaluated_get(graph)] for corner in current.bound_box])
+
+
+def comparison_pose(points):
+    """Fit once, including the evaluated world-space bounds of both states."""
+    return projection(np.concatenate(points) if len(points) > 1 else points[0], "iso", {})
+
+
 def solid(surface, pose, size):
     tree, _, colors = surface
     lens, origin, right, up, eye, _ = pose
     step = lens["scale"] / size
     light = (eye + up * .7 - right * .4).normalized()
-    origin += (up - right) * ((size - 1) * step / 2)
+    origin = origin + (up - right) * ((size - 1) * step / 2)
     down, across, ray = -up * step, right * step, -eye
     pixels = np.empty((size, size, 3), dtype=np.uint8)
     pixels[:] = (29, 32, 38)
@@ -473,9 +484,7 @@ def _draw(folder, options, angles):
         points = surface[1]
         info.update(triangles=len(surface[2]), projection="Orthographic evaluated meshes with approximate base colors.")
     else:
-        graph = bpy.context.evaluated_depsgraph_get()
-        points = np.asarray([current.matrix_world @ Vector(corner) for o in objects
-                             for current in [o.evaluated_get(graph)] for corner in current.bound_box])
+        points = corners(objects)
     tiles, lenses = [], []
     for angle in angles:
         pose = projection(points, angle, options)

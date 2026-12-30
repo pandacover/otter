@@ -1,10 +1,12 @@
 """Run with Blender --background --factory-startup --python-exit-code 1 --python ..."""
 import importlib.util
+import math
 import struct
 import tempfile
 from pathlib import Path
 
 import bpy
+import numpy as np
 
 
 def helper(name):
@@ -35,6 +37,60 @@ def workspace():
             layer.objects.active, tuple(o.name for o in layer.objects if o.select_get()),
             scene.render.filepath, scene.render.engine, tuple(cube.location),
             len(bpy.data.scenes), len(bpy.data.objects), len(bpy.data.cameras), len(bpy.data.worlds))
+
+
+def silhouette(path):
+    image = bpy.data.images.load(str(path), check_existing=False)
+    try:
+        w, h = image.size
+        pixels = np.empty((h, w, 4), dtype=np.float32)
+        image.pixels.foreach_get(pixels.ravel())
+        mask = (pixels != pixels[0, 0]).any(axis=2)
+        y, x = np.nonzero(mask)
+        assert x.size and min(x.min(), y.min(), w - 1 - x.max(), h - 1 - y.max()) > 8
+        return mask
+    finally:
+        bpy.data.images.remove(image)
+
+
+def comparison_moves(folder):
+    mesh = bpy.data.meshes.new("Star")
+    vertices = [(0, 0, 0)]
+    for i in range(10):
+        angle = math.pi / 2 + i * math.pi / 5
+        radius = .024 * (.49 if i % 2 else 1)
+        vertices.append((radius * math.cos(angle), 0, radius * math.sin(angle)))
+    mesh.from_pydata(vertices, [], [(0, i, i % 10 + 1) for i in range(1, 11)])
+    star = bpy.data.objects.new("Star", mesh)
+    scene.collection.objects.link(star)
+    layer.update()
+    items = [dict(name=star.name, uid=star.session_uid)]
+    saved = workspace()
+
+    def move(location, camera=None):
+        pair = stream.Comparison(folder, items, camera)
+        report = {}
+        pair.capture("before", report)
+        star.location = location
+        layer.update()
+        pair.capture("after", report)
+        assert report["before"] and report["after"] and workspace() == saved
+        if camera:
+            assert report["lens"] == camera["lens"]
+        return silhouette(folder / "before.png"), silhouette(folder / "after.png")
+
+    def shift(a, b):
+        ax, bx = np.nonzero(a)[1], np.nonzero(b)[1]
+        assert abs(np.ptp(ax) - np.ptp(bx)) <= 2
+        return bx.mean() - ax.mean()
+
+    first, last = move((-.045, -.023, -.011))
+    assert shift(first, last) < -200
+    back, restored = move((0, 0, 0))
+    assert np.array_equal(first, restored) and np.array_equal(last, back)
+    assert shift(*move((-.004, -.002, 0))) < -30
+    lens = dict(angle="front", center=[0, 0, 0], scale=.18, orbit=[0, 0])
+    move((0, 0, 0), dict(angle="front", lens=lens, frame=1, resolution=256))
 
 
 original = workspace()
@@ -87,5 +143,6 @@ with tempfile.TemporaryDirectory() as tmp:
     assert workspace() == original and list(folder.iterdir()) == [path]
     stream.reset()
     assert not stream._streams
+    comparison_moves(folder)
 
 print("Isolated viewport sampling and background rendering verified")

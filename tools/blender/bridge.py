@@ -325,37 +325,8 @@ def workbench_tool(tool):
     return workbench.get(tool)
 
 
-def preview_pair(items, phase, report, camera):
-    # Use a separate, fixed lens. A transform must not reframe itself between
-    # the two images or overwrite the agent's stream cursor.
-    selection = {item["name"]: item["uid"] for item in items if item.get("name")}
-    shade = any(item.get("tool") == "shader" for item in items)
-    options = dict(selection=selection, resolution=512, shading="textured" if shade else "solid",
-                   samples=4, denoise=True)
-    if camera:
-        options.update(camera)
-    angle = options.get("angle", "iso")
-    if report.get("lens"):
-        options["lens"] = report["lens"]
-    for attempt in range(2):
-        try:
-            pixels, meta = view.draw(folder, options, [angle])
-            view.publish(folder, pixels)
-            (folder / "view.png").replace(folder / (phase + ".png"))
-            report[phase] = True
-            report["lens"] = meta.get("lens")
-            report["frame"] = meta["frame"]
-            report["shading"] = meta["shading"]
-            return
-        except Exception as exc:
-            if attempt:
-                report[phase + "Error"] = str(exc)
-            # Deleted targets, armatures without meshes or unavailable lighting.
-            options.update(selection={}, shading="solid")
-            angle = "iso"
-
-
 def live_edit(cmd, current):
+    global observer
     require_idle(bpy.context)
     items = cmd.get("items", [cmd])
     actor = cmd["actor"]
@@ -366,20 +337,27 @@ def live_edit(cmd, current):
                 raise ValueError(f"{obj.name} changed or is read-only. Inspect it again.")
     operations.access(cmd, objects, check_grant)
     report = {}
-    camera = stream.feedback(actor)
-    # A private timeline or material render must stay off the user's UI
-    # thread. Snapshot before the write, then let the observer render both.
-    defer = observer and (actor in observer.streams or any(i.get("tool") == "shader" for i in items))
+    comparison = stream.Comparison(folder, items, stream.feedback(actor))
+    # A batch can change both appearance and position. Keep both scene
+    # states so Cycles can render them after the shared framing is known.
+    private_stream = observer is not None and actor in observer.streams
+    shader = any(i.get("tool") == "shader" for i in items)
+    mixed = shader and any(i.get("tool") != "shader" for i in items)
+    defer = private_stream or (shader and not bpy.app.background) or (mixed and comparison.automatic)
     if defer:
         try:
+            if observer is None:
+                observer = helper("observer").Observer(folder)
             path = folder / "feedback-source.blend"
             path.unlink(missing_ok=True)
             operations.save_copy(path)
+            if not private_stream and comparison.automatic:
+                comparison.measure()
             report["_observe"] = [i["name"] for i in items if i.get("name")]
         except Exception:
             defer = False
     if not defer:
-        preview_pair(items, "before", report, camera)
+        comparison.capture("before", report)
     source = source_path or bpy.data.filepath or "scratch"
     if cmd["op"] == "python":
         report.update(operations.run_python(folder, cmd, check_grant))
@@ -389,8 +367,8 @@ def live_edit(cmd, current):
         # Check all targets against the same input before any write. Later
         # changes to one object may depend on earlier edits in this batch.
         structural = any(item["op"] == "create" for item in items)
-        backup = folder / "batch-start.blend"
-        if structural and bpy.app.background:
+        backup = folder / ("feedback-source.blend" if defer else "batch-start.blend")
+        if structural and bpy.app.background and not defer:
             operations.save_copy(backup)
         saved_history = list(edits.history)
         applied = []
@@ -425,7 +403,15 @@ def live_edit(cmd, current):
         if not bpy.app.background and bpy.ops.ed.undo_push.poll():
             bpy.ops.ed.undo_push(message="Zero • Live edit")
     if not defer:
-        preview_pair(items, "after", report, camera)
+        comparison.capture("after", report)
+    elif not private_stream:
+        try:
+            if comparison.automatic:
+                comparison.measure()
+            report["_feedbackView"] = comparison.observer_view(actor)
+        except Exception as exc:
+            report["previewError"] = str(exc)
+    del comparison  # Release detached mesh data before exporting the scene.
     # Re-use the current GLB when the existing fast channel already tracks
     # every edit. Otherwise export just once, after the complete transaction.
     def incremental_edit(item):
@@ -457,7 +443,7 @@ def execute(cmd):
         if "FINISHED" not in result:
             raise ValueError("Blender could not create a copy.")
         return
-    if observer and observer.needs_copy(cmd):
+    if not bpy.app.background and observer and observer.needs_copy(cmd):
         if cmd.get("name"):
             edits.resolve(cmd)
         if c.window_manager.is_interface_locked:
@@ -695,7 +681,8 @@ def tick():
                 if observer and isinstance(result, dict) and "_observe" in result:
                     names = result.pop("_observe")
                     try:
-                        observer.submit(dict(op="feedback", actor=actor, id=last_id, ticket=ticket,
+                        source = result.pop("_feedbackView", actor)
+                        observer.submit(dict(op="feedback", actor=source, id=last_id, ticket=ticket,
                                              report=result, targets=names), operations.save_copy)
                         return 0.06
                     except Exception as exc:
