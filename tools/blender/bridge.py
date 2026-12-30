@@ -27,7 +27,9 @@ stream = helper("stream")
 stream.view = view
 stream.analyze = lambda folder, cmd: helper("motion").analyze(folder, cmd)
 operations = helper("operations")
-display_file = ""
+operations.python_job = helper("python_job")
+display_file = os.environ.pop("ZERO_STUDIO_FILE", "") if bpy.app.background else ""
+source_id = os.environ.pop("ZERO_STUDIO_SOURCE", "") if bpy.app.background else ""
 merge = helper("merge")
 merge.edits = edits
 incremental = helper("incremental")
@@ -38,6 +40,9 @@ workbench = {name: helper(name) for name in ("modeling", "rigging", "layers", "s
 workbench["layers"].edits = edits
 workbench["evaluation"].view = view
 source_path = os.environ.pop("ZERO_SOURCE_PATH", "") if bpy.app.background else ""
+# Distinct untitled sessions must not inherit each other's surface comments.
+if bpy.app.background and not (source_path or bpy.data.filepath):
+    source_path = uuid.uuid4().hex
 folder = Path(globals().get("ZERO_LINK") or os.environ.pop("ZERO_BLENDER_LINK"))
 workbench["capture"].folder = folder
 observer = None if bpy.app.background else helper("observer").Observer(folder)
@@ -48,13 +53,33 @@ playback = None
 last_report = 0
 last_state = {}
 last_id = None
+last_checkpoint = None
 ticket = uuid.uuid4().hex
+
+
+def retry_io(operation, *args, **kwargs):
+    # On Windows, a concurrent reader or scanner can briefly deny replacement.
+    # Retry only the file operation. Never run the Blender command again.
+    for attempt in range(7):
+        try:
+            return operation(*args, **kwargs)
+        except OSError as exc:
+            if attempt == 6 or (not isinstance(exc, PermissionError) and getattr(exc, "winerror", 0) not in (5, 32, 33)):
+                raise
+            time.sleep(.01 * 2 ** attempt)
 
 
 def publish(name, value):
     temp = folder / (name + ".part")
-    temp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
-    temp.replace(folder / name)
+    retry_io(temp.write_text, json.dumps(value, ensure_ascii=False), encoding="utf-8")
+    retry_io(temp.replace, folder / name)
+
+
+def publish_state(updated):
+    global last_state
+    if updated != last_state:
+        publish("state.json", updated)
+        last_state = updated
 
 
 catalog = []
@@ -168,8 +193,8 @@ def state(refresh=False):
     scene = c.scene
     return dict(version=bpy.app.version_string, headless=bpy.app.background,
                 file=display_file or bpy.path.basename(bpy.data.filepath) or "Untitled.blend",
-                scene=scene.name, ticket=ticket, snapshot=snapshot,
-                source=hashlib.sha256(os.fsencode(source_path or bpy.data.filepath or "scratch")).hexdigest(),
+                scene=scene.name, ticket=ticket, snapshot=snapshot, directorView=stream.director_view, progress=None,
+                source=source_id or hashlib.sha256(os.fsencode(source_path or bpy.data.filepath or "scratch")).hexdigest(),
                 playback=playback if snapshot else None, fps=scene.render.fps / scene.render.fps_base,
                 mode=c.mode, frame=scene.frame_current, start=scene.frame_start, end=scene.frame_end,
                 active=obj.name if obj else "", uid=obj.session_uid if obj else 0,
@@ -195,12 +220,13 @@ def animation_range():
     return None
 
 
-def export_preview(key):
-    global snapshot, playback
+def export_preview(key, *, intermediate=False):
+    global snapshot, playback, catalog_key
     path = folder / "next.glb"
     options = dict(filepath=str(path), check_existing=False, export_format="GLB",
                    use_visible=True, use_active_scene=True, export_extras=False)
-    timing = animation_range()
+    # Intermediate previews show this evaluation. Bake a playable clip only at commit.
+    timing = None if intermediate else animation_range()
     if timing:
         scene = bpy.context.scene
         frame, subframe = scene.frame_current, scene.frame_subframe
@@ -225,7 +251,8 @@ def export_preview(key):
             export_current_frame=True, export_apply=True, export_skins=False, export_morph=False)
     if "FINISHED" not in result or not path.is_file():
         raise ValueError("No preview exported. Check visible meshes in Blender.")
-    path.replace(folder / "preview.glb")
+    retry_io(path.replace, folder / "preview.glb")
+    catalog_key = None
     playback = timing
     snapshot = key
     deltas.clear()
@@ -284,7 +311,7 @@ def require_idle(c):
         raise ValueError("Finish the current Blender operation or pause playback first.")
 
 
-def reset_after_load(source, label, *, new_ticket=False):
+def reset_after_load(source, label, *, new_ticket=False, recover=False):
     # A successful full-scene edit replaces Blender IDs. Keep the source identity
     # for pins and the agent's permissions, invalidate every cached handle.
     global source_path, display_file, catalog_key, layer, snapshot, playback, recorder, ticket
@@ -302,7 +329,10 @@ def reset_after_load(source, label, *, new_ticket=False):
     deltas.clear()
     incremental.reset()
     operations.locks.clear()
-    stream.reset()
+    if recover:
+        stream.invalidate(folder)
+    else:
+        stream.reset()
     if recorder:
         recorder.close()
     recorder = zero_trace.Recorder(folder, ticket)
@@ -310,7 +340,7 @@ def reset_after_load(source, label, *, new_ticket=False):
 
 
 def capture_context(cmd):
-    actor = cmd.get("proposalActor") or cmd.get("actor", "You")
+    actor = cmd.get("actor", "You")
     module = workbench["capture"]
     module.ticket = ticket
     module.folder = folder if actor == "You" else folder / ("media-" + hashlib.sha256(actor.encode()).hexdigest())
@@ -323,6 +353,87 @@ def workbench_tool(tool):
         if tool == "retarget":
             workbench[tool].capture = workbench["capture"]
     return workbench.get(tool)
+
+
+def incremental_edit(item):
+    if item["op"] == "create":
+        return incremental.deformation(item)
+    kind, uid = item["edit"]["kind"], item["uid"]
+    return ((kind in edits.channels and uid in baseline and plain_mesh(edits.resolve(item)))
+            or (kind in ("color", "roughness", "metallic") and uid in incremental.surfaces))
+
+
+class LivePreview:
+    """Publish intermediate evaluations without re-entering the command mailbox."""
+
+    def __init__(self, cmd, report):
+        self.cmd = cmd
+        self.report = report
+        self.changes = incremental.ScriptUpdates()
+        self.full = False
+        self.exported = False
+        self.step = 0
+        self.due = time.monotonic() + .25
+        self.director = stream.director_view
+        self.target = ""
+
+    def collect(self):
+        dirty.update(self.changes.transforms)
+        self.full |= self.changes.rebuild or not self.changes.transforms.issubset(baseline)
+        self.changes.clear()
+
+    def update(self, label="", *, name=None, frame=None, angle=None, full=False, automatic=False):
+        """studio_update() publishes now. Long scripts also yield at statement boundaries."""
+        cmd = self.cmd
+        if automatic and time.monotonic() < self.due:
+            return
+        check_grant(cmd)
+        c = bpy.context
+        if c.mode != "OBJECT" or layer != (c.scene.session_uid, c.view_layer.as_pointer()):
+            return
+        c.view_layer.update()
+        if automatic and not (self.changes.transforms or self.changes.rebuild):
+            return
+        self.collect()
+        self.full |= bool(full) or not snapshot
+        actor = cmd["actor"]
+        camera = stream.feedback(actor) or {}
+        if angle is not None:
+            camera = dict(angle=angle)
+        if frame is not None:
+            camera["frame"] = frame
+        active = c.view_layer.objects.active
+        target = name or cmd.get("name") or (active.name if active else "")
+        self.target = getattr(target, "name", target)
+        self.step += 1
+        try:
+            if self.full:
+                if not bpy.app.background:
+                    return  # Never run an intermediate export in a user's window.
+                with operations.workspace():
+                    export_preview(f"{cmd['id']}-{self.step}", intermediate=True)
+                self.exported = True
+                self.full = False
+            stream.direct(actor, camera, name=self.target)
+            updated = state()
+            updated["progress"] = dict(actor=actor, step=self.step, label=str(label)[:160])
+            publish_state(updated)
+            self.report["updates"] = self.step
+            (folder / "alive").touch()
+        except Exception as exc:
+            # A partially built mesh may not be exportable yet. Keep the last
+            # good snapshot visible and retry the sync at the next complete step.
+            self.full = True
+            self.report["previewError"] = str(exc)
+        finally:
+            self.changes.clear()
+            self.due = time.monotonic() + .25
+
+    def restored(self, source, current):
+        reset_after_load(source, current["file"], new_ticket=self.cmd["op"] != "python", recover=True)
+        stream.director_view = self.director
+        if current["snapshot"] or self.exported:
+            export_preview(self.cmd["id"] + "-recovered")
 
 
 def live_edit(cmd, current):
@@ -343,7 +454,8 @@ def live_edit(cmd, current):
     private_stream = observer is not None and actor in observer.streams
     shader = any(i.get("tool") == "shader" for i in items)
     mixed = shader and any(i.get("tool") != "shader" for i in items)
-    defer = private_stream or (shader and not bpy.app.background) or (mixed and comparison.automatic)
+    off_frame = comparison.options.get("frame") not in (None, bpy.context.scene.frame_current)
+    defer = private_stream or ((shader or off_frame) and not bpy.app.background) or (mixed and comparison.automatic)
     if defer:
         try:
             if observer is None:
@@ -359,10 +471,16 @@ def live_edit(cmd, current):
     if not defer:
         comparison.capture("before", report)
     source = source_path or bpy.data.filepath or "scratch"
+    progress = LivePreview(cmd, report)
     if cmd["op"] == "python":
-        report.update(operations.run_python(folder, cmd, check_grant))
+        with progress.changes:
+            report.update(operations.run_python(folder, cmd, check_grant, progress.update,
+                                                lambda: progress.restored(source, current)))
         if report["published"]:
-            reset_after_load(source, current["file"])
+            progress.collect()
+            # A script may have replaced the entire scene or view layer.
+            state(refresh=True)
+            progress.full |= not snapshot
     else:
         # Check all targets against the same input before any write. Later
         # changes to one object may depend on earlier edits in this batch.
@@ -385,11 +503,15 @@ def live_edit(cmd, current):
                         workbench_tool(item["tool"]).apply(obj, item["params"])
                     dirty.add(obj.session_uid)
                     bpy.context.view_layer.update()
+                    progress.full |= not incremental_edit(item)
+                    if index + 1 < len(items) and (time.monotonic() >= progress.due
+                                                  or (not index and not progress.full)):
+                        progress.update(name=item["name"], frame=stream.target_frame([item]))
         except Exception as exc:
             if structural and bpy.app.background:
                 if "FINISHED" not in bpy.ops.wm.open_mainfile(filepath=str(backup), load_ui=False, use_scripts=False):
                     raise RuntimeError("Batch failed. Restore the last checkpoint before continuing.") from exc
-                reset_after_load(source, current["file"], new_ticket=True)
+                progress.restored(source, current)
                 raise ValueError(f"Structural change reverted. Refresh the session. {exc}") from exc
             if structural:
                 raise RuntimeError(f"Stopped during a structural change. Inspect the scene before retrying. {exc}") from exc
@@ -398,10 +520,23 @@ def live_edit(cmd, current):
                 bpy.context.view_layer.update()
             edits.history.clear()
             edits.history.extend(saved_history)
+            stream.director_view = progress.director
+            if progress.exported:
+                export_preview(cmd["id"] + "-reverted")
             raise
         report["count"] = len(items)
         if not bpy.app.background and bpy.ops.ed.undo_push.poll():
             bpy.ops.ed.undo_push(message="Zero • Live edit")
+    # Publish cheap edits before ray casting the comparison. A complex edit
+    # gets a new preview and matching state after its export succeeds.
+    same_scene = cmd.get("ticket") == ticket
+    if same_scene and not private_stream and report.get("published") is not False:
+        stream.direct(actor, comparison.options, report, name=progress.target, follow=not comparison.automatic)
+        if not progress.full and not progress.exported:
+            try:
+                publish_state(state())
+            except Exception as exc:
+                report["previewError"] = str(exc)
     if not defer:
         comparison.capture("after", report)
     elif not private_stream:
@@ -411,17 +546,10 @@ def live_edit(cmd, current):
             report["_feedbackView"] = comparison.observer_view(actor)
         except Exception as exc:
             report["previewError"] = str(exc)
+    if same_scene and not private_stream:
+        stream.direct(actor, comparison.options, report, name=progress.target, follow=not comparison.automatic)
     del comparison  # Release detached mesh data before exporting the scene.
-    # Re-use the current GLB when the existing fast channel already tracks
-    # every edit. Otherwise export just once, after the complete transaction.
-    def incremental_edit(item):
-        if item["op"] != "edit":
-            return False
-        kind, uid = item["edit"]["kind"], item["uid"]
-        return ((kind in edits.channels and uid in baseline and plain_mesh(edits.resolve(item)))
-                or (kind in ("color", "roughness", "metallic") and uid in incremental.surfaces))
-
-    if report.get("published") is not False and not all(map(incremental_edit, items)):
+    if report.get("published") is not False and (progress.full or (progress.exported and animation_range())):
         try:
             with operations.workspace():
                 export_preview(cmd["id"])
@@ -430,7 +558,8 @@ def live_edit(cmd, current):
     return report
 
 
-def execute(cmd):
+def execute(cmd, previous=None):
+    global source_id
     c = bpy.context
     op = cmd["op"]
     current = state()
@@ -465,11 +594,16 @@ def execute(cmd):
             require_idle(c)
             operations.access(cmd, [], check_grant)
             path = Path(cmd["restorePath"])
-            if not path.is_file() or path.name != "scene.blend":
-                raise ValueError("Checkpoint unavailable.")
+            if cmd.get("after") is not None and cmd["after"] != previous:
+                raise ValueError("Another command ran after the recovery save. Refresh before restoring.")
+            if (not path.is_file() or path.name != "scene.blend"
+                    or ("restoreBytes" in cmd and path.stat().st_size != cmd["restoreBytes"])):
+                raise ValueError("Checkpoint unavailable or incomplete.")
+            source = (source_path or bpy.data.filepath or "scratch") if cmd.get("sameSource") else str(path)
             if "FINISHED" not in bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False, use_scripts=False):
                 raise RuntimeError("Could not restore the checkpoint.")
-            reset_after_load(str(path), cmd["sourceFile"], new_ticket=True)
+            source_id = cmd.get("sourceId") or (current["source"] if cmd.get("sameSource") else "")
+            reset_after_load(source, cmd["sourceFile"], new_ticket=True)
             try:
                 export_preview(cmd["id"])
             except Exception as exc:
@@ -554,6 +688,8 @@ def execute(cmd):
         c.view_layer.update()
         if not bpy.app.background and bpy.ops.ed.undo_push.poll():
             bpy.ops.ed.undo_push(message="Zero • " + cmd["tool"].title())
+        if incremental.deformation(cmd):
+            return
     elif op in ("edit", "undoEdit"):
         require_idle(c)
         entry = edits.apply(cmd, check_grant) if op == "edit" else edits.undo(cmd)
@@ -614,8 +750,28 @@ def detach():
             handlers.remove(fn)
 
 
+def observed(cmd, result):
+    """The desktop observer returns framing asynchronously in a separate process."""
+    actor = cmd.get("actor", "You")
+    if isinstance(actor, dict):
+        actor, options = actor["id"], actor["view"]
+    elif cmd["op"] == "feedback":
+        options = stream.director_view or {}
+        if options.get("actor") != actor:
+            options = {}
+    else:
+        options = dict(cmd.get("params") or {})
+        if cmd.get("angle"):
+            options["angle"] = cmd["angle"]
+    name = cmd.get("name") or next(iter(cmd.get("targets", [])), "")
+    if cmd["op"] in ("stream", "view", "reference", "feedback"):
+        stream.direct(actor, options, result, name=name)
+    elif name:
+        stream.direct(actor, dict(frame=cmd.get("frame")), name=name)
+
+
 def tick():
-    global last_id, last_report, last_state
+    global last_id, last_report, last_checkpoint
     try:
         if not folder.exists() or (folder / "stop").exists() or time.time() - (folder / "lease").stat().st_mtime > 90:
             detach()
@@ -628,6 +784,9 @@ def tick():
             if reply:
                 if command["ticket"] != ticket:
                     reply = dict(id=command["id"], error="Scene changed during observation.")
+                if not reply.get("error"):
+                    observed(command, reply.get("result"))
+                    publish_state(state())
                 if command["op"] == "feedback" and reply.get("error"):
                     reply = dict(id=command["id"], error="", result=dict(command["report"], previewError=reply["error"]))
                 publish("reply.json", reply)
@@ -639,11 +798,12 @@ def tick():
             cmd = json.loads(request.read_text(encoding="utf-8"))
             request.unlink()
             if cmd["id"] != last_id:
+                previous, last_checkpoint = last_checkpoint, None
                 last_id = cmd["id"]
                 error = ""
                 result = None
                 targets = []
-                actor = cmd.get("proposalActor") or cmd.get("actor", "You")
+                actor = cmd.get("actor", "You")
                 try:
                     if time.time() > cmd["until"]:
                         raise ValueError("Request expired before Blender received it.")
@@ -655,11 +815,20 @@ def tick():
                             targets.append((item, before))
                             if before and item["op"] in ("create", "edit"):
                                 recorder.emit(actor, item["name"], "working", before)
-                    result = execute(cmd)
+                    result = execute(cmd, previous)
                     if observer and observer.pending:
                         return 0.06
-                    if observer and cmd["op"] in ("edit", "create", "batch", "undoEdit", "frame", "color"):
-                        observer.dirty = True
+                    op = cmd["op"]
+                    if op == "checkpoint":
+                        last_checkpoint = last_id
+                    if op in ("edit", "create", "batch", "undoEdit", "frame", "color", "mergeVersion") or (
+                            op == "python" and result.get("published")):
+                        stream.invalidate(folder)
+                        if observer:
+                            observer.dirty = True
+                    if cmd.get("name") and op in ("details", "study", "diagnose", "motion"):
+                        stream.direct(actor, dict(angle=cmd.get("angle"), frame=stream.target_frame([cmd])),
+                                      name=cmd["name"])
                 except Exception as exc:
                     error = str(exc)
                 updated = state(refresh=bool(error) or snapshot == last_id)
@@ -675,9 +844,7 @@ def tick():
                         recorder.emit(actor, item["name"], phase, sample, before if phase == "applied" else None)
                 # Inspection requests usually leave the catalog untouched. Keep
                 # its revision stable so viewers don't reload it for each query.
-                if updated != last_state:
-                    publish("state.json", updated)
-                    last_state = updated
+                publish_state(updated)
                 if observer and isinstance(result, dict) and "_observe" in result:
                     names = result.pop("_observe")
                     try:
@@ -702,12 +869,12 @@ def tick():
                 operations.locks = {uid: entry for uid, entry in operations.locks.items() if entry[0] in keep}
         if not request.exists():
             stream.tick(folder)
+        if last_state and last_state.get("directorView") != stream.director_view:
+            publish_state(dict(last_state, directorView=stream.director_view))
         if time.monotonic() - last_report > (5 if bpy.app.background and last_state else 0.25):
             last_report = time.monotonic()
             updated = last_state if bpy.app.background and last_state else state()
-            if updated != last_state:
-                publish("state.json", updated)
-                last_state = updated
+            publish_state(updated)
             (folder / "alive").touch()
     except FileNotFoundError:
         if not folder.exists():

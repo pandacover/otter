@@ -9,6 +9,7 @@ import time
 
 
 locks = {}
+python_job = None  # Bundled helper supplied by the bridge.
 
 
 def _resources(objects):
@@ -99,8 +100,6 @@ def workspace():
     try:
         yield
     finally:
-        # The only whole-file operation runs in background Blender. Its saved
-        # workspace is restored in the disposable worker before publication.
         if scene == c.scene and layer == c.view_layer:
             if c.mode != 'OBJECT' and bpy.ops.object.mode_set.poll():
                 bpy.ops.object.mode_set(mode='OBJECT')
@@ -133,21 +132,42 @@ def save_copy(path):
         raise RuntimeError("Could not preserve the source scene.")
 
 
-def run_python(folder, cmd, check_grant):
-    # Python has full OS privileges. Only Zero's trusted full-access owner can
-    # request it. Isolate Blender state so a script exception/exit cannot leave
-    # a half-updated live scene. No automatic retry.
+def run_python(folder, cmd, check_grant, studio_update, recovered):
+    """Zero authorizes exclusive access before this main-thread transaction."""
     params = cmd["params"]
     publish = params.get("publish", True)
-    if publish and not bpy.app.background:
-        raise ValueError("Use a headless checkpoint branch to publish Python changes. Set publish=false to inspect a copy.")
+    request = {"code": params["code"], "name": cmd.get("name"), "frame": cmd.get("frame")}
+    if publish:
+        if not bpy.app.background:
+            raise ValueError("Use a headless checkpoint branch to publish Python changes. Set publish=false to inspect a copy.")
+        # Never write through the source file, even when the last job recovered
+        # from one of our own backups. Keep a readable .blend on failed reload.
+        backup = folder / "python-start.blend"
+        if Path(bpy.data.filepath) == backup:
+            backup = folder / "python-retry.blend"
+        save_copy(backup)
+        check_grant(cmd)
+        try:
+            reply = python_job.execute(request, studio_update)
+            if "error" in reply:
+                raise ValueError(reply["error"] + reply.get("output", ""))
+            check_grant(cmd)
+        except BaseException as exc:
+            try:
+                result = bpy.ops.wm.open_mainfile(filepath=str(backup), load_ui=False, use_scripts=False)
+                if "FINISHED" not in result:
+                    raise RuntimeError("Blender could not reopen the backup.")
+            except Exception as recovery_error:
+                raise RuntimeError(f"Python failed. Restore {backup} before continuing. {recovery_error}") from exc
+            recovered()
+            raise ValueError(f"Python failed. Restored the previous scene. {exc}") from exc
+        return dict(reply, published=True)
+
+    # Explicit unpublished requests still run in an isolated Blender process.
     with tempfile.TemporaryDirectory(dir=folder, prefix="job-") as tmp:
         directory = Path(tmp)
         source = directory / "input.blend"
         save_copy(source)
-        dest = folder / ("python-" + cmd["id"] + ".blend")
-        request = {"destination": str(dest), "code": params["code"], "publish": publish,
-                   "name": cmd.get("name"), "frame": cmd.get("frame")}
         (directory / "request.json").write_text(json.dumps(request), encoding="utf-8")
         check_grant(cmd)
         try:
@@ -164,11 +184,4 @@ def run_python(folder, cmd, check_grant):
         reply = json.loads(path.read_text(encoding="utf-8"))
         if "error" in reply:
             raise ValueError(reply["error"] + reply.get("output", ""))
-        if publish:
-            check_grant(cmd)
-            previous = Path(bpy.data.filepath)
-            if "FINISHED" not in bpy.ops.wm.open_mainfile(filepath=str(dest), load_ui=False, use_scripts=False):
-                raise RuntimeError("Could not open the completed Python scene.")
-            if previous.parent == folder and previous.name.startswith("python-"):
-                previous.unlink(missing_ok=True)
-        return dict(reply, published=publish)
+        return dict(reply, published=False)

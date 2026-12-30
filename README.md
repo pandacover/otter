@@ -18,7 +18,7 @@ A Windows desktop workspace for Codex. Keep tasks organized by project, steer ac
 - Local projects, drafts, attachments and logs use your Windows account's filesystem permissions. They may contain sensitive content. Codex processes prompts through your configured account. Removing local history does not remove Git data or Codex history.
 - [Git and review](docs/git.md) explains worktrees, checkpoint coverage and selective restoration. GitHub operations require the authenticated GitHub CLI. Back up important files separately.
 - [Automation](docs/automation.md) covers project instructions, executable trust, schedules and PR watches. Approved Windows actions run as your Windows user outside the Codex sandbox.
-- [Blender Studio](docs/studio.md) connects 3D assets to the current task. Inspect meshes, share viewport captures with the agent and review proposed edits. Save headless changes before disconnecting.
+- [Blender Studio](docs/studio.md) lets you direct 3D work from the conversation. Watch the agent edit a live scene, mark what you want changed, and revisit earlier versions and design decisions.
 - [Visual workspace](docs/visual.md) covers browser previews, restricted HTML, element selection and capture. Review anything you attach before sending.
 
 ## Build on Windows

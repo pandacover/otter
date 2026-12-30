@@ -101,7 +101,10 @@ with tempfile.TemporaryDirectory() as tmp:
     def observe(actor, action, **params):
         result = stream.observe(folder, dict(op="stream", actor=actor, params=dict(action=action, **params)))
         assert workspace() == original
-        assert struct.unpack(">II", path.read_bytes()[16:24]) == (result["width"], result["height"])
+        if result["image"]:
+            assert struct.unpack(">II", path.read_bytes()[16:24]) == (result["width"], result["height"])
+        else:
+            assert action == "stop" and not result["active"]
         return result
 
     a = observe("A", "start", selection=[cube.name], resolution=96, angle="front", loop=[1, 3])
@@ -119,6 +122,23 @@ with tempfile.TemporaryDirectory() as tmp:
     contact = observe("A", "angles")
     assert len(contact["angles"]) == 6 and contact["width"] == 288
     assert observe("A", "configure", pan=[.25, 0])["lens"] != a["lens"]
+    # A script can replace an object while retaining its logical name. A read
+    # immediately after the edit must not return any old pixels or advance time.
+    name = other.name
+    replacement = other.copy()
+    scene.collection.objects.link(replacement)
+    other.name = "Old target"
+    replacement.name = name
+    layer.update()
+    stream.invalidate(folder)
+    fresh = stream.observe(folder, dict(op="stream", actor="B", params=dict(action="read", strip=True)))
+    assert fresh["frames"] == [5] and fresh["sequence"] > 4 and fresh["lens"] == b["lens"]
+    assert stream.feedback("B")["selection"] == {name: replacement.session_uid}
+    assert stream.director_view["actor"] == "B" and stream.director_view["frame"] == 5
+    bpy.data.objects.remove(replacement, do_unlink=True)
+    other.name = name
+    layer.update()
+    stream.invalidate(folder)
     assert not observe("B", "stop")["active"]
 
     def fail(*args):
@@ -142,7 +162,20 @@ with tempfile.TemporaryDirectory() as tmp:
     assert lit["denoise"] and lit["width"] == 640 and lit["lens"] == a["lens"]
     assert workspace() == original and list(folder.iterdir()) == [path]
     stream.reset()
-    assert not stream._streams
+    assert not stream._streams and stream.director_view is None
+
+    # The playhead is at 9.25. Editing the middle key changes frame 2 only.
+    pair = stream.Comparison(folder, [dict(name=cube.name, uid=cube.session_uid,
+                                          edit=dict(kind="key", frame=2))], None)
+    report = {}
+    pair.capture("before", report)
+    with view.at_frame(2):
+        cube.location.x += 3
+        cube.keyframe_insert(data_path="location", frame=2)
+    pair.capture("after", report)
+    assert report["frame"] == 2 and report["before"] and report["after"]
+    assert (folder / "before.png").read_bytes() != (folder / "after.png").read_bytes()
+    assert workspace() == original
     comparison_moves(folder)
 
 print("Isolated viewport sampling and background rendering verified")

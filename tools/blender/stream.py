@@ -10,6 +10,8 @@ view = None  # Injected by bridge.helper, never imported from the user's Python 
 _streams = OrderedDict()
 _session = None
 _generation = 0
+director_view = None
+_following = None
 MAX_ACTORS = 16
 MAX_FRAMES = 12
 RING_BYTES = 8 * 1024 * 1024
@@ -17,9 +19,105 @@ ANGLES = ["front", "right", "back", "left", "top", "iso"]
 
 
 def reset():
-    global _session
+    global _session, director_view, _following
     _streams.clear()
-    _session = None
+    _session = director_view = _following = None
+
+
+def direct(actor, options, info=None, *, name="", follow=False):
+    """Expose only the framing of the last agent action, never its private ring."""
+    global director_view, _following
+    if not actor or actor == "You":
+        return
+    info = info or {}
+    selection = info.get("selection") or options.get("selection") or ()
+    if isinstance(selection, str):
+        selection = [selection]
+    target = info.get("name") or next(iter(selection), name)
+    if target and target not in bpy.context.view_layer.objects:
+        target = ""
+    lens = info.get("lens", options.get("lens"))
+    if info.get("lenses"):
+        lens = info["lenses"][0]
+    angle = (lens or {}).get("angle") or info.get("angle") or options.get("angle") or "iso"
+    frame = info.get("frame", options.get("frame"))
+    current = dict(actor=actor, name=target or "", angle=angle,
+                   frame=bpy.context.scene.frame_current if frame is None else frame)
+    for key in ("orbit", "pan", "zoom"):
+        value = info.get(key, options.get(key))
+        if value is not None:
+            current[key] = value
+    if lens:
+        current.update(lens=lens, orbit=lens["orbit"])
+    director_view = current
+    _following = actor if follow else None
+
+
+def target_frame(items):
+    """Choose one affected time for both sides of an automatic comparison."""
+    for item in reversed(items):
+        edit = item.get("edit") or {}
+        if edit.get("kind") == "moveKey":
+            return edit.get("to")
+        if edit.get("kind") == "keys" and edit.get("points"):
+            points = edit["points"]
+            return points[len(points) // 2].get("frame")
+        if "frame" in edit or "frame" in item:
+            return edit.get("frame", item.get("frame"))
+    return None
+
+
+def identity(obj):
+    return (obj.type, bpy.path.abspath(obj.library.filepath) if obj.library else None)
+
+
+def identities(selection):
+    objects = bpy.context.view_layer.objects
+    return {name: identity(objects[name]) for name in selection}
+
+
+def rebind(expected, previous):
+    """Only scan for ambiguous names when an object's identity has changed."""
+    objects = bpy.context.view_layer.objects
+    if all((obj := objects.get(name)) and obj.session_uid == previous[name]
+           and identity(obj) == expected[name] for name in expected):
+        return previous
+    found = {}
+    for obj in objects:
+        if obj.name in expected:
+            if obj.name in found or expected[obj.name] != identity(obj):
+                raise ValueError("Inspection target changed. Reconfigure the selection.")
+            found[obj.name] = obj.session_uid
+    if len(found) != len(expected):
+        raise ValueError("Inspection target removed. Reconfigure the selection.")
+    return {name: found[name] for name in expected}
+
+
+def invalidate(folder):
+    """Keep private framing across a logical edit. No sample predates the edit."""
+    global _session
+    scene = bpy.context.scene
+    _session = (str(folder), scene.session_uid, bpy.context.view_layer.as_pointer())
+    for current in _streams.values():
+        current.buffer.clear()
+        current.due = 0.
+        if not current.active:
+            continue
+        options = current.options
+        try:
+            options["selection"] = rebind(current.targets, options["selection"])
+        except ValueError as exc:
+            current.active = False
+            current.error = str(exc)
+            continue
+        first = max(scene.frame_start, options["start"])
+        end = min(scene.frame_end, options["end"])
+        if first > end:
+            first, end = scene.frame_start, scene.frame_end
+        options.update(start=first, end=end)
+        if options["frame"] is not None:
+            lo, hi = (first, end) if options["loop"] else (scene.frame_start, scene.frame_end)
+            options["frame"] = min(hi, max(lo, options["frame"]))
 
 
 def feedback(actor):
@@ -41,13 +139,23 @@ class Comparison:
                             shading="textured" if any(i.get("tool") == "shader" for i in items) else "solid")
         if camera:
             self.options.update(camera)
+        else:
+            self.options["frame"] = target_frame(items)
+            angle = items[-1].get("angle")
+            if angle in view.DIRECTIONS:
+                self.options["angle"] = angle
+        self.targets = identities(self.options["selection"])
         self.automatic = not camera
         self.surfaces = {}
         self.bounds = []
 
     def measure(self):
         """Save only world-space corners when Cycles renders the materials."""
-        points = view.corners(view.meshes(self.options["selection"]))
+        frame = self.options.get("frame")
+        if not bpy.app.background and frame not in (None, bpy.context.scene.frame_current):
+            return  # The observer will evaluate both copies on its private frame.
+        with view.at_frame(frame):
+            points = view.corners(view.meshes(self.options["selection"]))
         if len(points):
             self.bounds.append(points)
 
@@ -55,10 +163,16 @@ class Comparison:
         # The worker will rebind selections to each copy by name.
         options = self.options.copy()
         if self.automatic and self.bounds:
-            options["lens"] = view.comparison_pose(self.bounds)[0]
+            options["lens"] = view.comparison_pose(self.bounds, options["angle"])[0]
         return dict(id=actor, view=options)
 
     def capture(self, phase, report):
+        if phase == "after":
+            try:
+                self.options["selection"] = rebind(self.targets, self.options["selection"])
+            except ValueError as exc:
+                report["afterError"] = str(exc)
+                return
         options = self.options.copy()
         if report.get("lens"):
             options["lens"] = report["lens"]
@@ -67,7 +181,8 @@ class Comparison:
                 if self.automatic and self.options["shading"] == "solid":
                     # BVH, world vertices and colors are detached from Blender
                     # IDs. Keep them across geometry changes or file reloads.
-                    self.surfaces[phase] = view.geometry(view.meshes(options["selection"]))
+                    with view.at_frame(options.get("frame")):
+                        self.surfaces[phase] = view.geometry(view.meshes(options["selection"]))
                     break
                 pixels, meta = view.draw(self.folder, options, [options["angle"]])
                 view.publish(self.folder, pixels, phase + ".png")
@@ -84,8 +199,10 @@ class Comparison:
 
     def render_pair(self, report):
         try:
-            pose = view.comparison_pose([surface[1] for surface in self.surfaces.values()])
-            report.update(lens=pose[0], frame=bpy.context.scene.frame_current, shading="solid")
+            pose = view.comparison_pose([surface[1] for surface in self.surfaces.values()], self.options["angle"])
+            frame = self.options.get("frame")
+            report.update(lens=pose[0], frame=bpy.context.scene.frame_current if frame is None else frame,
+                          shading="solid")
         except Exception as exc:
             report["previewError"] = str(exc)
             return
@@ -113,9 +230,12 @@ def transfer(cmd):
 
 def prune(actors):
     """Drop cached images as soon as their actors leave this session."""
+    global director_view, _following
     for actor in list(_streams):
         if actor != "You" and actor not in actors:
             del _streams[actor]
+    if director_view and director_view["actor"] not in actors:
+        director_view = _following = None
 
 
 def session(folder):
@@ -240,6 +360,7 @@ class Stream:
         _generation += 1
         self.generation = _generation
         self.options = options
+        self.targets = identities(options["selection"])
         self.buffer = deque()
         self.active = True
         self.error = None
@@ -293,6 +414,8 @@ def tick(folder):
         _streams.move_to_end(actor)
         try:
             current.sample(folder)
+            if _following == actor:
+                direct(actor, current.options, current.buffer[-1][1], follow=True)
         except Exception as exc:
             # The last good frame stays readable, explicitly marked stale.
             current.active = False
@@ -319,6 +442,13 @@ def observe(folder, cmd):
             if action == "stop":
                 return dict(actor=actor, action=action, active=False, image=False)
             raise ValueError("Start your viewport stream before reading it.")
+        if not current.buffer:
+            if action == "stop":
+                current.active = False
+                return dict(actor=actor, action=action, active=False, image=False)
+            if not current.active:
+                raise ValueError(current.error or "Start your viewport stream before reading it.")
+            current.sample(folder)
         count = params.get("count", params.get("strip", 1))
         if type(count) == bool:
             count = MAX_FRAMES if count else 1
@@ -350,6 +480,7 @@ def observe(folder, cmd):
         view.publish(folder, pixels)
         _streams[actor] = candidate
         _streams.move_to_end(actor)
+        direct(actor, candidate.options, info, follow=True)
         return dict(info, actor=actor, action=action, image=True, width=pixels.shape[1], height=pixels.shape[0])
     elif action in ("view", "snapshot", "angles"):
         multi = action == "angles" or bool(params.get("angles"))
@@ -368,4 +499,6 @@ def observe(folder, cmd):
     else:
         raise ValueError("Choose stream start, configure, read, stop, snapshot or angles.")
     view.publish(folder, pixels)
+    direct(actor, current.options if action in ("read", "stop") else options, info,
+           follow=action == "read" and current.active)
     return dict(info, actor=actor, action=action, image=True, width=pixels.shape[1], height=pixels.shape[0])

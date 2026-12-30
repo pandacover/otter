@@ -10,9 +10,9 @@ node tools/smoke/native.mjs --exe target/debug/zero.exe
 ~~~
 
 Add `--studio` to run the Studio journey alone. It requires Blender in the
-standard Windows install location. It opens the sample in background Blender,
-saves a surface note and project direction, reloads both, previews and applies a procedural material, and verifies a
-specialist turn against the local fixture.
+standard Windows install location. A local fixture starts Studio through
+the native agent tool, edits the cube and saves a checkpoint. The test sends
+a comment to the running turn and checks that the canvas stays connected.
 
 The harness refuses a binary without the test-only profile setting. It checks the runtime profile before issuing task commands. Never distribute a build with the smoke-test feature enabled.
 

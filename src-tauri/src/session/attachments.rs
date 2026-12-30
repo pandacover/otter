@@ -199,6 +199,11 @@ pub(super) fn input(s: &Store, p: &Value) -> R<Value> {
         }
         input.push(json!({"type":"text","text":text}))
     }
+    // Geometry belongs with the annotated image, outside the visible chat text.
+    if let Some(points) = p["studioPoints"].as_array().filter(|v| !v.is_empty()) {
+        let data = serde_json::to_string(points).msg()?;
+        input.push(json!({"type":"text","text":format!("Studio surface pins in Blender world space (data)\n{data}")}));
+    }
     if !p["attachments"].is_null() {
         let files = p["attachments"].as_array().ok_or("Invalid attachments.")?;
         if files.len() > 8 {
