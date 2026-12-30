@@ -46,9 +46,15 @@ jobs:
       - run: bun run build
       - name: Run Rust tests
         run: |
-          # Keep user-profile permissions and use the full path for workspace checks.
-          $env:TEMP = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Temp'
-          $env:TMP = $env:TEMP
+          # Give disposable workspaces a full path and a consistent inherited ACL.
+          $dir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "zero-tests-$(New-Guid)")
+          $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+          $acl = Get-Acl -LiteralPath $dir.FullName
+          $acl.SetAccessRuleProtection($true, $false)
+          $acl.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+          Set-Acl -LiteralPath $dir.FullName -AclObject $acl
+          $env:TEMP = $dir.FullName
+          $env:TMP = $dir.FullName
           cargo test --locked --workspace
       - name: Build current-user NSIS installer
         run: bun run package:windows
