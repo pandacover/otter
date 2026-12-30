@@ -44,12 +44,12 @@ jobs:
       - run: bun run check
       - run: bun run test
       - run: bun run build
-      # The Windows user temp path can use an 8.3 alias. Workspace tests
-      # compare paths to their canonical forms, as the desktop host does.
-      - run: cargo test --locked --workspace
-        env:
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
+      - name: Run Rust tests
+        run: |
+          # Keep user-profile permissions and use the full path for workspace checks.
+          $env:TEMP = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Temp'
+          $env:TMP = $env:TEMP
+          cargo test --locked --workspace
       - name: Build current-user NSIS installer
         run: bun run package:windows
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
