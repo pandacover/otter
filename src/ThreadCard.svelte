@@ -16,7 +16,7 @@
     branch:string|null; base:string|null; added:number|null; removed:number|null
   }
   type Panel = 'agents' | 'changes' | 'studio' | 'activity' | 'visual' | 'automation'
-  let { thread, threads, origin, panels, panel, studioConnected, proposals,
+  let { thread, threads, origin, panels, panel, studioConnected,
     openTask, openAgents, compareBranch, inset, togglePanel, addScript, manage, notify }:{
     thread:Thread
     threads:Thread[]
@@ -24,7 +24,6 @@
     panels:readonly {id:Panel; name:string; icon:typeof Monitor}[]
     panel?:Panel
     studioConnected:boolean
-    proposals:number
     openTask:(id:string)=>void
     openAgents:(id?:string)=>void
     compareBranch:(ref:string)=>void
@@ -64,7 +63,7 @@
   const busy = $derived(isBusy(thread.status))
   const active = $derived(busy ? agents.running : 0)
   const hint = $derived(['Thread details', active && active+' subagents running',
-    proposals && proposals+' Studio changes to review', studioConnected && 'Studio connected'].filter(Boolean).join(' · '))
+    studioConnected && 'Studio connected'].filter(Boolean).join(' · '))
   const explorer = {value:'explorer',label:'File Explorer'}
   const installed = $derived(editors.filter(e=>e.value!=='notepad' && summary?.editors?.includes(e.value)))
   const preferred = $derived(installed.find(e=>e.value===editor.current.value) ?? installed[0] ?? explorer)
@@ -136,8 +135,8 @@
   onclick={e=>toggle(e.detail===0 && !visible)}
   onkeydown={e=>{if (e.key==='ArrowDown') {e.preventDefault();toggle(true)}}}>
   <SquareMenu size={18}/>
-  {#if proposals || active}
-    <b>{proposals || active}</b>
+  {#if active}
+    <b>{active}</b>
   {:else if studioConnected || panel}
     <i class={{connected:studioConnected}}></i>
   {/if}
@@ -224,7 +223,7 @@
             class={{current:panel===p.id}} aria-current={panel===p.id} onclick={()=>run(()=>togglePanel(p.id))}>
             <p.icon size={16}/>
             {#if p.id==='studio'}
-              {#if proposals}<small class="live">{proposals}</small>{:else if studioConnected}<i class="connected"></i>{/if}
+              {#if studioConnected}<i class="connected"></i>{/if}
             {/if}
           </button>
         {/if}
@@ -279,7 +278,7 @@
   .card button[role],.host,.caption {display:flex;align-items:center;gap:12px;width:100%;padding:0 11px;min-width:0;min-height:35px;text-align:left;font-weight:520;border-radius:7px}
   .card button[role]:enabled:hover {background:var(--hover)}
   .card button[role]:focus-visible {box-shadow:inset 0 0 0 1px var(--edge)}
-  .card button.current,.live {color:var(--accent)}
+  .card button.current {color:var(--accent)}
   .caption,.host,.muted,small,.card :global(svg) {color:var(--muted)}
   .caption {padding-right:0;font-size:12px}
   .caption button[role] {width:36px;justify-content:center;padding:0}

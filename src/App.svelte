@@ -1,6 +1,6 @@
 <script lang="ts">
   import './zero.css'
-  import { onMount, setContext, tick, untrack } from 'svelte'
+  import { onMount, tick, untrack } from 'svelte'
   import {
     Activity,
     Bot,
@@ -33,6 +33,7 @@
   import { Workspace } from './workspace.svelte'
   import Composer from './Composer.svelte'
   import Timeline from './Timeline.svelte'
+  import type { Pin } from './studio/scene'
   import Rewind from './timeline/Rewind.svelte'
   import { positions } from './timeline/history'
   import type { RewindMode } from './session'
@@ -55,9 +56,7 @@
 
   type Overlay = 'search' | 'settings' | 'scratch' | 'manage' | 'close' | 'acknowledge'
   type Panel = 'agents' | 'studio' | 'activity' | 'changes' | 'visual' | 'automation'
-  import type { Proposal } from './studio/scene'
-  import { Workflow } from './studio/workflow.svelte'
-  const proposals = new SvelteMap<string, Proposal[]>()
+  import { permissionMode } from './permissions'
   let studioOwner = $state(''), closingStudio = $state(false)
   type WindowEvent = { studio?:boolean; kind: 'focus' | 'close'; threadId?: string; busy?: boolean }
   let selectedAgent = $state<string>()
@@ -102,12 +101,6 @@
     notify,
   )
   const data = $derived(workspace.data)
-  // Keep following accepted turns when opening a specialist or hiding Studio.
-  const workflow = setContext(Workflow, new Workflow(workspace, notify))
-  $effect(() => {
-    const snapshot = data
-    untrack(() => workflow.observe(snapshot))
-  })
   const thread = $derived(workspace.thread)
   // Draft saves are debounced. Include the live draft even before the next snapshot.
   const localDrafts = new SvelteMap<string,string>()
@@ -378,26 +371,25 @@
     await open(t.id)
     await workspace.refresh()
   }
-  async function createStudioTask(title:string,brief:string,reviewer=false) {
-    if(!thread||thread.archived)throw Error('Choose an active Studio task.')
-    const created=await call<Thread>('session','create',{
-      projectId:thread.projectId,title,activate:false,permission:reviewer?'readOnly':thread.permission,
-      readOnly:reviewer||thread.readOnly,plan:thread.plan,model:thread.model,effort:thread.effort,
+  // Studio comments belong to the scene's turn. They never consume the composer draft.
+  async function directorFeedback(threadId:string, text:string, image?:string, operationId=crypto.randomUUID() as string, points?:Pin[]) {
+    const target = thread
+    if (!target || target.id !== threadId || target.archived || target.status === 'needsReview')
+      throw Error('Return to the active Studio conversation to send feedback.')
+    const active = isBusy(target.status)
+    if (active && (!target.turnId || target.status === 'stopping'))
+      throw Error('The turn is changing. Your comment is still open.')
+    const attachments = image ? [(await call<{path:string}>('session','attach',{data:image})).path] : []
+    if (threadId !== workspace.active) throw Error('The active conversation changed.')
+    const result = await call<{queued?:boolean}>('session', 'send', {
+      threadId, operationId, text, attachments,
+      studioPoints:points?.map(({name,marker,scene,file,frame,worldAtCapture,normalAtCapture})=>
+        ({name,marker,scene,file,frame,worldAtCapture,normalAtCapture})),
+      ...(active ? {mode:'steer',turnId:target.turnId}
+        : {mode:'send',permission:permissionMode(target),plan:!!target.plan}),
     })
-    if(!brief){
-      workspace.append([created])
-      return created.id
-    }
-    try {
-      const draft=await call<Thread>('session','draft',{
-        threadId:created.id,revision:created.revision,text:brief,attachments:[],
-      })
-      workspace.append([draft])
-      return draft.id
-    } catch (e) {
-      workspace.append([created])
-      throw Error('Task created, but the brief was not saved. '+reason(e))
-    }
+    if (result?.queued) notify('Feedback queued while Zero saves the previous turn.')
+    void workspace.refresh().catch(report)
   }
   async function create(p?: Project, path?: string, name?: string) {
     if (creating) return
@@ -572,10 +564,9 @@
         void composer.dropFiles(payload.paths)
       }
     }).catch(report)
-    const reviewStudio = on<Proposal>('studio-proposal', p => {
-      const queue = proposals.get(p.threadId) ?? []
-      proposals.set(p.threadId, [...queue.slice(-15), p])
-      notify('Blender change ready for review in Studio.')
+    const studioStarted = on<{threadId:string}>('studio-started', ({threadId}) => {
+      studioOwner = threadId
+      if (workspace.active === threadId && !panel && !overlay) revealPanel('studio')
     }).catch(report)
     const session = on<SessionEvent>('session', workspace.receive).catch(report)
     let disposed = false
@@ -610,7 +601,7 @@
       theme.removeEventListener('change', updateTheme)
       void shell.then((off) => off?.())
       if (drop) void drop.then(off=>off?.())
-      void reviewStudio.then(off=>off?.())
+      void studioStarted.then(off=>off?.())
       void session.then((off) => off?.())
     }
   })
@@ -663,7 +654,7 @@
       {#key thread.id}
         <ThreadCard {thread} threads={data.threads} {origin} {panels} {panel} {togglePanel} {addScript} {notify}
           {openAgents} {compareBranch} inset={panel&&!floating&&!studio ? panelWidth+5 : 0}
-          studioConnected={studioOwner===thread.id} proposals={proposals.get(thread.id)?.length ?? 0}
+          studioConnected={studioOwner===thread.id}
           manage={anchor=>thread && manage(thread,anchor)} openTask={id=>void open(id)}/>
       {/key}
     {:else}
@@ -693,15 +684,8 @@
         {#key thread?.id}
           <module.default {...props} project={project?.name} archived={!!thread?.archived}
             close={closePanel} choose={()=>composer.chooseProject()}
-            createTask={createStudioTask}
-            tasks={navigation.threads.filter(t=>t.id!==thread?.id && t.projectId===thread?.projectId && !t.archived && !t.placeholder)
-              .map(({id,title})=>({id,title}))}
-            owner={id=>studioOwner=id} follow={async id=>{await open(id);revealPanel('studio')}}
-            proposals={proposals.get(props.threadId)??[]}
-            remove={proposal=>{
-              const q=proposals.get(proposal.threadId)
-              if(q)proposals.set(proposal.threadId,q.filter(p=>p!==proposal))
-            }}/>
+            feedback={(text:string,image?:string,id?:string,points?:Pin[])=>directorFeedback(props.threadId,text,image,id,points)}
+            owner={id=>studioOwner=id} follow={async id=>{await open(id);revealPanel('studio')}}/>
         {/key}
       {:catch err}<p role="alert">{reason(err)}</p>{/await}
     </section>
@@ -721,8 +705,8 @@
       {#if home&&!studio&&!initializing}<Panorama scene={prefs.background}/>{/if}
       {#if studio&&home}
         <div class="studio-hint">
-          <strong>{thread?'Work with your scene':'Choose a project to connect Blender'}</strong>
-          <p>{thread?'Add a selection or viewport capture to your draft. Agents can suggest changes for review or edit directly when you enable live edits.':'The task that connects Blender controls sharing and live edits. Choose a project below or start a scratch task.'}</p>
+          <strong>{thread?'What would you like to create?':'Choose a project to start Studio'}</strong>
+          <p>{thread?'Describe your scene in the conversation. Watch it take shape and point out changes on the canvas.':'Choose a project below or start a scratch task.'}</p>
           {#if !thread}<button class="z-btn" onclick={()=>show('scratch')}>Start a scratch task</button>{/if}
         </div>
       {/if}
@@ -815,7 +799,7 @@
 {:else if overlay==='close'}
   <Modal title={workRunning?'Tasks are still running':'Close Zero?'} close={()=>finish('cancel')}>
     {#if workRunning}<p>Keep Zero in the system tray to let tasks finish. Quitting will stop them.</p>{/if}
-    {#if closingStudio}<p class="z-danger">Quitting disconnects Blender and discards unsaved headless edits. Save a copy in Studio first.</p>{/if}
+    {#if closingStudio}<p class="z-danger">Quitting closes the live Blender session. You can resume from the last saved version.</p>{/if}
     {#if unbound}<p class="z-danger">You have a draft without a folder. Closing will discard it. Cancel and choose a folder to save it.</p>{/if}
     {#if dialogError}<p role="alert">{dialogError}</p>{/if}
     <div class="z-flex">

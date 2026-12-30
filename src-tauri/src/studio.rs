@@ -1,5 +1,4 @@
-//! A single task owns the local Blender link. No listeners, timers or Blender
-//! processes are started until the user explicitly connects from Studio.
+//! Persistent Blender worker and shared viewport for the active Studio task.
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -27,13 +26,13 @@ pub(crate) mod gameplay;
 mod godot;
 mod media;
 pub(crate) mod memory;
-mod recipes;
+mod session;
+pub(crate) use session::ensure_agent_session;
 pub(crate) mod visuals;
-pub(crate) mod workflow;
 use base64::{engine::general_purpose::STANDARD, Engine};
 #[cfg(test)]
 pub(crate) use collab::agent;
-pub(crate) use collab::{agent_in, proposed};
+pub(crate) use collab::agent_in;
 #[cfg(test)]
 mod tests;
 
@@ -59,8 +58,12 @@ pub(crate) fn linked(thread: &str) -> bool {
 
 pub(crate) fn shutdown() {
     QUITTING.store(true, Ordering::Release);
-    let link = ACTIVE.lock().unwrap().take();
+    let link = ACTIVE.lock().unwrap().clone();
     if let Some(s) = link {
+        if let Err(error) = s.save_pending() {
+            tracing::warn!(%error, "Could not save the closing Studio scene");
+        }
+        ACTIVE.lock().unwrap().take();
         s.stop();
     }
 }
@@ -186,7 +189,7 @@ fn start_session(
     op: &str,
     source: Option<PathBuf>,
     upload: Option<Vec<u8>>,
-    parent: Option<Uuid>,
+    parent: Option<&checkpoints::Version>,
     previous: Option<&Link>,
 ) -> Result<Value> {
     ensure!(
@@ -281,10 +284,14 @@ fn start_session(
         ));
     } else {
         let mut cmd = Command::new(blender()?);
-        if op != "launch" {
-            cmd.args(["--background", "--factory-startup", "--threads", "2"]);
-        }
+        cmd.args(["--background", "--factory-startup", "--threads", "2"]);
         cmd.arg("--disable-autoexec");
+        if let Some(version) = parent {
+            cmd.env("ZERO_STUDIO_FILE", &version.file);
+            if let Some(source) = version.source_id() {
+                cmd.env("ZERO_STUDIO_SOURCE", source);
+            }
+        }
         if let Some(bytes) = upload {
             assets::receive(&bytes, &file("asset.glb"))?;
         }
@@ -330,7 +337,7 @@ fn start_session(
         .context("Could not start Blender")?;
     let link = Arc::new(Link {
         owner: thread.to_owned(),
-        parent,
+        parent: parent.map(|version| version.id),
         id,
         folder,
         started: Instant::now(),
@@ -347,12 +354,25 @@ fn start_session(
     // The bridge also checks lease expiry so an app crash won't strand a worker.
     let weak = Arc::downgrade(&link);
     tokio::spawn(async move {
+        let mut last_lease = Instant::now();
         loop {
-            tokio::time::sleep(Duration::from_secs(15)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
             let Some(link) = weak.upgrade() else { break };
-            if let Err(error) = link.renew_lease().await {
-                // Retry on the next tick while Zero still owns this session.
-                tracing::warn!(%error, "Could not renew the Blender link");
+            if link.path("stop").exists() || QUITTING.load(Ordering::Acquire) {
+                break;
+            }
+            if link.exited().unwrap_or(false) {
+                if link.path("state.json").is_file() && APP.get().is_some() {
+                    session::recover(link).await;
+                }
+                break;
+            }
+            if last_lease.elapsed() >= Duration::from_secs(15) {
+                if let Err(error) = link.renew_lease().await {
+                    tracing::warn!(%error, "Could not renew the Blender link");
+                } else {
+                    last_lease = Instant::now();
+                }
             }
             link.schedule_recovery();
         }
@@ -373,6 +393,17 @@ impl Link {
 
     fn path(&self, file: &str) -> PathBuf {
         self.folder.path().join(file)
+    }
+
+    fn save_pending(&self) -> Result<()> {
+        if self.exited()? || self.recovery_due.lock().unwrap().is_none() {
+            return Ok(());
+        }
+        let state = self.status(&Value::Null, true)?;
+        if state["phase"] == "online" && state["headless"] == true {
+            self.checkpoint(&state, "Before closing", true, None)?;
+        }
+        Ok(())
     }
 
     fn stop(&self) {
@@ -438,7 +469,7 @@ impl Link {
         }
         let entry = cache.as_ref().unwrap();
         let mut policy = self.collab.lock().unwrap();
-        policy.scene(&entry.state["ticket"]);
+        policy.scene(&entry.state["ticket"], self)?;
         if header_only {
             // Preflight checks should never clone a scene's entire object catalog.
             let state = &entry.state;
@@ -559,20 +590,16 @@ impl Link {
             .map(|actor| self.authorize(actor, &mut command))
             .transpose()?;
         command["actor"] = json!(agent.unwrap_or("You"));
-        // Attribution is display-only. An approved proposal still executes as the owner.
-        if agent.is_some()
-            || !command["proposalActor"]
-                .as_str()
-                .is_some_and(|id| self.admits(id))
-        {
-            command.as_object_mut().unwrap().remove("proposalActor");
-        }
         if agent.is_none() {
             command.as_object_mut().unwrap().remove("epoch");
         }
         let destination = if op == "copy" {
             ensure!(current["headless"] == true, "Use Save As in Blender.");
-            let Some(path) = pick(true)? else {
+            let path = if let Some(destination) = command.get_mut("destination").map(Value::take) {
+                serde_json::from_value(destination)?
+            } else if let Some(path) = pick(true)? {
+                path
+            } else {
                 return Ok(json!({"canceled":true}));
             };
             ensure!(
@@ -608,25 +635,28 @@ impl Link {
                     assets::save(&self.path("copy.blend"), &path)?;
                     return Ok(json!({"saved":true,"path":path}));
                 }
-                if agent.is_some() && collab::writes(&op) && current["headless"] == true {
+                if agent.is_some()
+                    && (collab::writes(&op)
+                        || matches!(
+                            op.as_str(),
+                            "select" | "frame" | "color" | "view" | "stream"
+                        ))
+                {
+                    session::changed(self);
+                }
+                if agent.is_some()
+                    && (collab::writes(&op) || op == "color")
+                    && current["headless"] == true
+                    && reply["result"]["published"] != false
+                {
                     self.recovery_due
                         .lock()
                         .unwrap()
-                        .get_or_insert_with(|| Instant::now() + Duration::from_secs(60));
+                        .get_or_insert_with(Instant::now);
                 }
                 drop(activity);
                 if let Some((version, restore)) = checkpoint {
                     let saved = version.publish(self, restore)?;
-                    if reply["result"]["thumbnail"] == true && restore.is_none() {
-                        if let Some(path) = command["checkpointPath"].as_str() {
-                            if let Err(e) = visuals::attach_preview(
-                                Path::new(path),
-                                &self.path("thumbnail.png"),
-                            ) {
-                                tracing::warn!(%e, "Checkpoint saved without thumbnail");
-                            }
-                        }
-                    }
                     *self.recovery_due.lock().unwrap() = None;
                     return Ok(saved);
                 }
@@ -696,15 +726,18 @@ impl Link {
     }
 
     fn preview(&self, snapshot: &str) -> Result<Vec<u8>> {
-        let _guard = self
-            .pending
-            .try_lock()
-            .map_err(|_| anyhow!("Blender is busy."))?;
+        // The worker atomically replaces the GLB during Python and batch edits.
+        // Do not block intermediate frames on the command's final reply.
         ensure!(
             !snapshot.is_empty() && self.status(&Value::Null, true)?["snapshot"] == snapshot,
             "The preview changed. Refresh the Blender scene."
         );
-        assets::preview(self.path("preview.glb"))
+        let bytes = assets::preview(self.path("preview.glb"))?;
+        ensure!(
+            self.status(&Value::Null, true)?["snapshot"] == snapshot,
+            "The preview changed. Refresh the Blender scene."
+        );
+        Ok(bytes)
     }
 }
 
@@ -726,7 +759,10 @@ fn dispatch(thread: &str, payload: Value) -> Result<Value> {
         "Choose a task before connecting Blender."
     );
     let op = payload["op"].as_str().context("Missing Blender action.")?;
-    if matches!(op, "background" | "launch" | "open" | "attach") {
+    if op == "attach" {
+        return start(thread, op, None, None);
+    }
+    if matches!(op, "background" | "open") {
         let source = if op == "open" {
             let Some(path) = pick(false)? else {
                 return Ok(json!({"canceled":true}));
@@ -735,7 +771,7 @@ fn dispatch(thread: &str, payload: Value) -> Result<Value> {
         } else {
             None
         };
-        return start(thread, op, source, None);
+        return session::begin(thread, op, None, source);
     }
     let link = ACTIVE.lock().unwrap().clone();
     match op {
@@ -783,6 +819,7 @@ fn dispatch(thread: &str, payload: Value) -> Result<Value> {
     }
     if op == "disconnect" {
         link.check(thread, payload["session"].as_str().unwrap_or(&link.id))?;
+        link.save_pending()?;
         let _guard = link
             .pending
             .try_lock()
@@ -803,6 +840,11 @@ fn dispatch(thread: &str, payload: Value) -> Result<Value> {
     }
     if op == "captureVideo" {
         return capture::extract(&link, &payload);
+    }
+    if op == "copy" {
+        let mut command = payload;
+        command.as_object_mut().unwrap().remove("destination");
+        return link.command(command, None);
     }
     if op == "create" {
         // Structural edits cannot be reversed by restoring a single channel.
@@ -834,14 +876,6 @@ fn dispatch(thread: &str, payload: Value) -> Result<Value> {
 pub(crate) async fn call(thread: &str, payload: Value) -> Result<Value, String> {
     let thread = thread.to_owned();
     tokio::task::spawn_blocking(move || dispatch(&thread, payload))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("{e:#}"))
-}
-
-pub(crate) async fn import(thread: &str, bytes: Vec<u8>) -> Result<Value, String> {
-    let thread = thread.to_owned();
-    tokio::task::spawn_blocking(move || start(&thread, "background", None, Some(bytes)))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("{e:#}"))

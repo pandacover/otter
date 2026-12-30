@@ -38,29 +38,6 @@ async fn studio_preview(
 }
 
 #[tauri::command]
-async fn studio_sample(
-    window: tauri::WebviewWindow,
-    request: tauri::ipc::Request<'_>,
-) -> Result<Value, String> {
-    if window.label() != "main" || window.state::<Desktop>().quitting.load(Ordering::SeqCst) {
-        return Err("Studio is unavailable.".into());
-    }
-    let id = request
-        .headers()
-        .get("x-zero-thread")
-        .and_then(|s| s.to_str().ok())
-        .ok_or("Missing task.")?;
-    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
-        return Err("Expected a binary model.".into());
-    };
-    if bytes.len() > 16 * 1024 * 1024 {
-        return Err("Sample too large.".into());
-    }
-    session::studio_task(id, None).await?;
-    studio::import(id, bytes.clone()).await
-}
-
-#[tauri::command]
 async fn dispatch(
     window: tauri::WebviewWindow,
     app: AppHandle,
@@ -102,10 +79,7 @@ async fn dispatch(
                 ) {
                     return studio::visuals::designs(project, &id, &action, payload).await;
                 }
-                if matches!(
-                    action.as_str(),
-                    "memory" | "saveMemory" | "savePins" | "templates" | "saveTemplates"
-                ) {
+                if matches!(action.as_str(), "memory" | "saveMemory" | "savePins") {
                     return studio::memory::call(project, &id, &action, payload).await;
                 }
             }
@@ -220,7 +194,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![dispatch, studio_preview, studio_sample])
+        .invoke_handler(tauri::generate_handler![dispatch, studio_preview])
         .on_page_load(|webview, payload| {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
                 && std::env::var("ZERO_BENCH").as_deref() == Ok("B")

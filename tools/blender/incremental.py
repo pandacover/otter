@@ -21,6 +21,50 @@ def reset():
     changed.clear()
 
 
+class ScriptUpdates:
+    """Recognize simple transforms during trusted Python. Keep no RNA references."""
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.transforms = set()
+        self.rebuild = False
+
+    def __call__(self, scene, graph):
+        for change in graph.updates:
+            data = change.id
+            if isinstance(data, bpy.types.Object):
+                uid = data.original.session_uid
+                if change.is_updated_transform and not change.is_updated_geometry and not change.is_updated_shading:
+                    self.transforms.add(uid)
+                    continue
+                if change.is_updated_geometry and uid in geometry:
+                    changed.add(uid)
+            # Blender tags the scene alone for active-object changes.
+            elif isinstance(data, bpy.types.Scene) and not (change.is_updated_geometry
+                    or change.is_updated_transform or change.is_updated_shading):
+                continue
+            self.rebuild = True
+
+    def __enter__(self):
+        bpy.app.handlers.depsgraph_update_post.append(self)
+        return self
+
+    def __exit__(self, *exc):
+        handlers = bpy.app.handlers.depsgraph_update_post
+        if self in handlers:
+            handlers.remove(self)
+
+
+def deformation(item):
+    if (item.get("tool") == "modeling" and item["uid"] in geometry
+            and item["params"].get("action") in ("move", "sculpt", "vertices", "brush", "proportional")):
+        changed.add(item["uid"])
+        return True
+    return False
+
+
 def topology(mesh):
     if len(mesh.loops) > 12 * len(mesh.vertices):
         return None
@@ -47,7 +91,7 @@ def remember(obj, edits, counts):
         values = edits.surface(obj, counts)
         if mat and mat["uid"] and mat["editable"] and len(values) == 2:
             surfaces[uid] = (mat["uid"], dict(color=mat["color"], **values))
-    if (not bpy.app.background and 0 < len(mesh.vertices) <= min(4096, remaining)
+    if (0 < len(mesh.vertices) <= min(4096, remaining)
             and not mesh.shape_keys and len(obj.material_slots) <= 1):
         signature = topology(mesh)
         if signature is None:

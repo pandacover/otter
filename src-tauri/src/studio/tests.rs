@@ -1,6 +1,6 @@
 use super::*;
 
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn glb(data: &str) -> Vec<u8> {
     let mut bytes = b"glTF\x02\0\0\0".to_vec();
@@ -100,39 +100,39 @@ async fn task_binding_and_status_cache() {
         .is_err());
     let link = ACTIVE.lock().unwrap().clone().unwrap();
     let state = link.path("state.json");
-    fs::write(&state, br#"{"snapshot":"1","objects":[]}"#).unwrap();
+    fs::write(&state, br#"{"ticket":"a","snapshot":"1","objects":[]}"#).unwrap();
     let first = call("one", json!({"op":"status"})).await.unwrap();
+    assert_eq!(first["collab"]["live"], true);
+    assert_eq!(
+        first["collab"]["epoch"],
+        fs::read_to_string(link.path("grant")).unwrap()
+    );
     let poll = json!({"op":"status","revision":first["revision"]});
     assert_eq!(
         call("one", poll.clone()).await.unwrap()["phase"],
         "unchanged"
     );
-    fs::write(&state, br#"{"snapshot":"2","objects":[{}]}"#).unwrap();
+    fs::write(&state, br#"{"ticket":"a","snapshot":"2","objects":[{}]}"#).unwrap();
     assert_eq!(call("one", poll).await.unwrap()["snapshot"], "2");
-    let share = json!({"op":"collab", "session":link.id, "live":true,
-        "guests":["two"], "protected":[7], "epoch":first["collab"]["epoch"]});
-    // This mock link has no Blender process. Supply a preexisting live grant.
-    let mut share = share;
-    share["assignments"] = json!([{"task":"one","role":"Animator","objects":[9]}]);
-    link.collab
-        .lock()
-        .unwrap()
-        .update(&link, share.clone())
-        .unwrap();
-    let shared = call("one", json!({"op":"status"})).await.unwrap();
+    let share = json!({"op":"collab","session":link.id,"ticket":"a","live":true,
+        "guests":["two"],"protected":[7],"epoch":first["collab"]["epoch"],
+        "assignments":[{"task":"two","role":"Animator","objects":[9]}]});
+    let shared = call("one", share.clone()).await.unwrap();
     // Polling clients may miss notifications or join late. A patch is valid
     // against its exact base only, and presence never resends the catalog.
-    proposed(
-        "two",
-        &json!({"op":"select","session":link.id,"name":"Cube","uid":7}),
-    );
+    let mut details = json!({"op":"details","ticket":"a","name":"Cube","uid":7});
+    drop(link.authorize("two", &mut details).unwrap());
     let delta = call("one", json!({"op":"status","revision":shared["revision"]}))
         .await
         .unwrap();
     assert_eq!(delta["phase"], "patch");
     assert!(delta.get("objects").is_none());
     assert_eq!(delta["collab"]["presence"][0]["actor"], "two");
-    fs::write(&state, br#"{"snapshot":"2","objects":[{}],"frame":4}"#).unwrap();
+    fs::write(
+        &state,
+        br#"{"ticket":"a","snapshot":"2","objects":[{}],"frame":4}"#,
+    )
+    .unwrap();
     let frame = call("two", json!({"op":"status","revision":delta["revision"]}))
         .await
         .unwrap();
@@ -151,25 +151,31 @@ async fn task_binding_and_status_cache() {
     assert!(call("two", json!({"op":"edit","session":link.id}))
         .await
         .is_err());
-    let mut edit =
-        json!({"op":"edit", "session":link.id, "epoch":shared["collab"]["epoch"], "uid":7});
+    let mut edit = json!({"op":"edit","session":link.id,"ticket":"a",
+        "epoch":shared["collab"]["epoch"],"uid":7});
     assert!(agent("two", edit.clone())
         .await
         .unwrap_err()
         .contains("protected"));
-    edit["uid"] = json!(9);
-    assert!(agent("two", edit.clone())
+    // Legacy guest scopes do not block the owner or whole-scene Python.
+    drop(link.authorize("one", &mut edit).unwrap());
+    let mut python = json!({"op":"python","session":link.id,"ticket":"a",
+        "epoch":shared["collab"]["epoch"]});
+    drop(link.authorize("one", &mut python).unwrap());
+    assert!(agent("one", python)
         .await
         .unwrap_err()
-        .contains("specialist"));
+        .contains("full-access owner"));
     assert!(call("two", share.clone()).await.is_err());
     assert!(call("one", share.clone()).await.is_err()); // stale owner controls
     let mut paused = share;
     paused["live"] = json!(false);
     paused["epoch"] = shared["collab"]["epoch"].clone();
     let hold = link.pending.lock().unwrap();
-    link.configure(paused).unwrap(); // pause even during an in-flight request
+    let paused = link.configure(paused).unwrap(); // also while a request is in flight
     drop(hold);
+    assert_eq!(paused["collab"]["live"], false);
+    assert_eq!(fs::read_to_string(link.path("grant")).unwrap(), "");
     edit["uid"] = json!(8);
     assert!(agent("two", edit).await.unwrap_err().contains("paused"));
     fs::write(
@@ -179,6 +185,21 @@ async fn task_binding_and_status_cache() {
     .unwrap();
     assert!(agent("two", json!({"op":"status"})).await.is_err());
     assert!(!linked("two"));
+    let next = agent("one", json!({"op":"status"})).await.unwrap();
+    assert_eq!(next["collab"]["live"], true);
+    assert_ne!(next["collab"]["epoch"], shared["collab"]["epoch"]);
+    assert_eq!(
+        next["collab"]["epoch"],
+        fs::read_to_string(link.path("grant")).unwrap()
+    );
+    assert_eq!(
+        read_json(&link.path("members.json")).unwrap(),
+        json!({"ticket":next["ticket"],"members":["one"]})
+    );
+    assert!(next["collab"]["presence"].as_array().unwrap().is_empty());
+    let mut stale = json!({"op":"frame","frame":10,"ticket":next["ticket"],
+        "epoch":shared["collab"]["epoch"]});
+    assert!(link.authorize("one", &mut stale).is_err());
     assert!(preview("two", &link.id, "2").await.is_err());
     assert!(preview("one", &link.id, "1").await.is_err());
     call("one", json!({"op":"disconnect","session":link.id}))
@@ -218,27 +239,41 @@ async fn roundtrip() {
     .await
     .unwrap();
     assert_eq!(&model[..4], b"glTF");
+    assert_eq!(synced["collab"]["live"], true);
+    let mut select = payload.clone();
+    select["op"] = json!("select");
+    select["name"] = synced["active"].clone();
+    select["uid"] = synced["uid"].clone();
+    let selected = agent(owner, select).await.unwrap();
+    assert_eq!(selected["active"], synced["active"]);
+    assert_eq!(selected["collab"]["presence"][0]["op"], "select");
     payload["op"] = json!("frame");
+    payload["epoch"] = selected["collab"]["epoch"].clone();
     payload["frame"] = json!(22);
-    let framed = call(owner, payload.clone()).await.unwrap();
+    let framed = agent(owner, payload.clone()).await.unwrap();
     assert_eq!(framed["frame"], 22);
     payload["op"] = json!("color");
+    payload.as_object_mut().unwrap().remove("epoch");
     payload["color"] = json!("#2255aa");
-    payload["uid"] = s["uid"].clone();
-    payload["material"] = s["material"].clone();
-    let material = call(owner, payload.clone()).await.unwrap();
+    payload["name"] = framed["active"].clone();
+    payload["uid"] = framed["uid"].clone();
+    payload["material"] = framed["material"].clone();
+    let material = agent(owner, payload.clone()).await.unwrap();
     assert_eq!(material["material"]["color"], "#2255aa");
     assert_eq!(material["snapshot"], framed["snapshot"]);
-    assert!(call(owner, payload).await.is_err());
+    assert!(agent(owner, payload).await.is_err());
 
     // The same object can have an agent transform and a separate human edit.
     let base =
         json!({"session":s["session"],"ticket":s["ticket"],"file":s["file"],"scene":s["scene"]});
+    let mut checkpoint = base.clone();
+    checkpoint["op"] = json!("checkpoint");
+    checkpoint["params"] = json!({"action":"save","name":"Before move"});
+    let saved = agent(owner, checkpoint).await.unwrap();
     let mut grants = base.clone();
     grants["op"] = json!("collab");
     grants["live"] = json!(true);
     grants["guests"] = json!(["modeler"]);
-    grants["protected"] = json!([]);
     grants["epoch"] = material["collab"]["epoch"].clone();
     let live = call(owner, grants).await.unwrap();
     let cube = |scene: &Value| {
@@ -342,19 +377,9 @@ async fn roundtrip() {
         .as_str()
         .unwrap()
         .starts_with("iVBORw0KGgo"));
-    // A branch starts from the pre-live state. The outgoing scene must be
-    // recoverable and guests must not inherit access to the replacement.
-    let saved = call(owner, json!({"op":"versions"})).await.unwrap();
-    // Advance only the recovery deadline. Exercise the same background save
-    // the lease tick uses without sleeping for a full minute in this test.
+    // Let the actual recovery timer publish. It can save more than once while
+    // the test is running, so open the named baseline by its stable ID.
     let link = ACTIVE.lock().unwrap().clone().unwrap();
-    assert!(link
-        .recovery_due
-        .lock()
-        .unwrap()
-        .replace(Instant::now())
-        .is_some());
-    link.schedule_recovery();
     let until = Instant::now() + Duration::from_secs(15);
     while link.recovery_due.lock().unwrap().is_some() {
         assert!(Instant::now() < until, "No recovery copy published");
@@ -363,7 +388,7 @@ async fn roundtrip() {
     drop(link);
     let mut open = base;
     open["op"] = json!("openVersion");
-    open["version"] = saved[0]["id"].clone();
+    open["version"] = saved["id"].clone();
     assert!(call("modeler", open.clone()).await.is_err());
     let next = call(owner, open).await.unwrap();
     assert_ne!(next["session"], s["session"]);
@@ -372,23 +397,18 @@ async fn roundtrip() {
     let branch = loop {
         let state = call(owner, json!({"op":"status"})).await.unwrap();
         if state["phase"] == "online" {
-            assert_eq!(state["parentVersion"], saved[0]["id"]);
+            assert_eq!(state["parentVersion"], saved["id"]);
             assert_eq!(cube(&state)["scale"], cube(&live)["scale"]);
-            assert_eq!(state["collab"]["live"], false);
+            assert_eq!(state["collab"]["live"], true);
             break state;
         }
         assert!(state["phase"] == "starting" && started.elapsed() < Duration::from_secs(40));
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
-    assert_eq!(
-        call(owner, json!({"op":"versions"}))
-            .await
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .len(),
-        3
-    );
+    let versions = call(owner, json!({"op":"versions"})).await.unwrap();
+    let versions = versions.as_array().unwrap();
+    assert!(versions.iter().any(|v| v["id"] == saved["id"]));
+    assert!(versions.iter().any(|v| v["id"] == next["recovery"]));
     // Two branches change location differently. Scale changed only on the
     // saved branch. A live change while reviewing must invalidate the plan.
     let context = json!({"session":branch["session"],"ticket":branch["ticket"],
@@ -442,30 +462,34 @@ async fn roundtrip() {
     sculpt["op"] = json!("create");
     sculpt["stamp"] = vertex["stamp"].clone();
     sculpt["params"] = json!({"token":vertex["token"],"action":"move","element":"vertex","index":0,"delta":[0.2,0,0]});
-    assert!(agent(owner, sculpt.clone()).await.is_err());
-    let moved = call(owner, sculpt.clone()).await.unwrap();
-    assert_ne!(moved["snapshot"], merged["snapshot"]);
+    sculpt["epoch"] = merged["collab"]["epoch"].clone();
+    let moved = agent(owner, sculpt.clone()).await.unwrap();
+    // The cube keeps its existing GLB. Check the actual geometry delivered to the canvas.
+    assert_eq!(moved["snapshot"], merged["snapshot"]);
+    let patch = &moved["deltas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "Cube")
+        .unwrap()["geometry"];
+    let x = |key: &str| patch[key][0][0].as_f64().unwrap();
+    assert!((x("after") - x("before") - 0.2).abs() < 1e-5);
     sculpt["stamp"] = cube(&moved)["stamp"].clone();
     assert!(call(owner, sculpt).await.unwrap_err().contains("changed"));
 
     // Roll back the mesh as well as the visible transform. All changes on a
     // previously issued ticket must expire when the .blend is loaded.
-    let mut grants = context.clone();
-    grants["op"] = json!("collab");
-    grants["epoch"] = moved["collab"]["epoch"].clone();
-    grants["live"] = json!(true);
-    grants["guests"] = json!([]);
-    grants["protected"] = json!([]);
-    let grants = call(owner, grants).await.unwrap();
     let mut restore = context.clone();
     restore["op"] = json!("checkpoint");
-    restore["epoch"] = grants["collab"]["epoch"].clone();
+    restore["epoch"] = moved["collab"]["epoch"].clone();
     restore["params"] = json!({"action":"restore","version":incoming["id"]});
     let restored = agent(owner, restore).await.unwrap();
     assert_eq!(restored["restored"], true);
     assert!(restored["png"].as_str().unwrap().starts_with("iVBOR"));
     let latest = agent(owner, json!({"op":"status"})).await.unwrap();
     assert_ne!(latest["ticket"], context["ticket"]);
+    assert_eq!(latest["collab"]["live"], true);
+    assert_ne!(latest["collab"]["epoch"], moved["collab"]["epoch"]);
     assert_eq!(cube(&latest)["location"], cube(&a)["location"]);
     let restored_mesh = agent(
         owner,
@@ -477,7 +501,7 @@ async fn roundtrip() {
     .unwrap();
     assert_eq!(restored_mesh["center"], vertex["center"]);
     call(owner, json!({"op":"disconnect"})).await.unwrap();
-    let imported = import(owner, model).await.unwrap();
+    let imported = super::start(owner, "background", None, Some(model)).unwrap();
     assert_eq!(imported["phase"], "starting");
     for _ in 0..200 {
         tokio::time::sleep(Duration::from_millis(200)).await;

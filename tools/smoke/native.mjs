@@ -166,64 +166,38 @@ async function pasteVideo(page) {
   await page.keyboard.press('Escape')
 }
 
-// Exercise the real WebView, headless Blender and a fixture-backed specialist.
-// Reopening the panel checks that a saved marker replaces its draft cleanly.
+// The fixture drives the native agent tool. A marked-up capture should steer
+// that same turn, without a proposal dialog, a new session or a lost draft.
 async function studioJourney(page,threadId) {
-  page.setDefaultTimeout(25000)
-  const toggleStudio = async () => {
-    await page.getByRole('button',{name:'Thread details', exact:true}).click()
-    await page.getByRole('menuitem',{name:'Studio', exact:true}).click()
-  }
-  await toggleStudio()
-  await page.getByText('Edit sample in Blender',{exact:true}).click()
-  const book=page.getByTitle('Project memory')
-  await book.click()
-  await page.getByLabel('Project direction').fill('Amber lighting')
-  await page.getByText('Save memory',{exact:true}).click()
-  await expect(page.getByLabel('Project direction')).toBeHidden({timeout:10000})
-  const state=await dispatch(page,'studio','status',{threadId})
-  const {session,ticket,file,scene}=state
-  const payload={threadId,session,ticket,file,scene}
-  const pins=page.getByTitle('Surface pins and agent activity')
-  await pins.click()
-  await page.getByText('Place surface pin').click()
-  const canvas=page.locator('.sw-viewport canvas')
-  await canvas.click()
-  await page.getByLabel('Surface note').fill('Check this seam')
-  await page.getByText('Save pin',{exact:true}).click()
+  page.setDefaultTimeout(30000)
+  await pick(page,'Permission scope','Full access')
+  await send(page,'Open the Studio fixture')
+  await expect(page.getByText('Ready for feedback on the cube.',{exact:false}).first()).toBeVisible({timeout:45000})
+  const status = () => dispatch(page,'studio','status',{threadId})
+  const scene = await status()
+  assert.equal(scene.phase,'online')
+  assert.equal(scene.collab.live,true)
+  assert(Math.abs(scene.objects.find(x=>x.name==='Cube').location[0]-.12)<.0001)
+  const canvas = page.locator('.sw-viewport canvas').first()
+  await expect(canvas).toBeVisible()
+  await expect(page.getByTitle('Creation tools')).toHaveCount(0)
+  const input = page.getByRole('textbox',{name:'Message Codex'})
+  await input.fill('Leave this draft intact')
+  await page.getByLabel('Annotate viewport',{exact:true}).click()
+  const sheet = page.getByLabel('Mark the captured viewport')
+  await expect.poll(()=>sheet.evaluate(c=>c.width)).toBeGreaterThan(300)
+  await sheet.click()
+  await page.getByLabel('Annotation instructions').fill('Keep this angle')
+  await page.getByRole('button',{name:'Send feedback'}).click()
+  await expect.poll(()=>state(page),{timeout:20000}).toBe('completed')
+  await expect(input).toHaveValue('Leave this draft intact')
+  assert.equal((await status()).session,scene.session)
+  const payload={threadId,session:scene.session,ticket:scene.ticket,file:scene.file,scene:scene.scene}
   await expect.poll(async()=> (await dispatch(page,'studio','memory',payload)).pins.length).toBe(1)
-  await toggleStudio()
-  await toggleStudio()
-  await expect(pins).toContainText('1',{timeout:15000})
-  await book.click()
-  assert.equal(await page.getByLabel('Project direction').inputValue(),'Amber lighting')
-  await page.keyboard.press('Escape')
-  // Use a multi-material sample mesh. Check that the preview is local and
-  // that applying builds a persistent shader in the linked Blender worker.
-  const mesh=state.objects.find(item=>item.type==='MESH'&&item.materials.length>1)
-  assert(mesh,'Sample needs a multi-material mesh')
-  await page.locator('.sw-tree .sw-item').filter({hasText:mesh.name}).first().click()
-  await page.getByTitle('Creation tools',{exact:true}).click()
-  const panel=page.getByRole('complementary',{name:'Creation tools'})
-  await expect(panel.getByText('Move vertex',{exact:true})).toBeVisible({timeout:12000})
-  await panel.getByText('Shader',{exact:true}).click()
-  await panel.getByLabel('Texture node').selectOption('noise')
-  const current=async()=> (await dispatch(page,'studio','status',{threadId})).objects.find(o=>o.uid===mesh.uid)
-  assert(!(await current()).shader)
-  await panel.getByText('Apply shader').click()
-  await expect.poll(async()=> (await current()).shader?.[0]?.graph.source,{timeout:20000}).toBe('noise')
-  assert.deepEqual((await current()).materials.slice(1),mesh.materials.slice(1))
-  await panel.getByTitle('Close creation tools').click()
-  await page.getByTitle('Collaboration and history').click()
-  await page.getByText('New specialist',{exact:true}).click()
-  await page.getByLabel('Specialist brief').fill('Resume work')
-  await page.getByText('Create for workflow').click()
-  await page.getByText('Start workflow',{exact:true}).click()
-  await expect.poll(async()=> (await dispatch(page,'session','snapshot')).threads.find(t=>t.id!==threadId)?.status,{timeout:25000}).toBe('completed')
-  await expect(page.getByText('Clear workflow')).toBeVisible({timeout:10000})
-
+  assert((await dispatch(page,'studio','versions',payload)).some(v=>v.name==='First position'))
+  await page.screenshot({path:join(root,'director.png')})
   await dispatch(page,'studio','disconnect',payload)
-  console.log('Passed Studio pin persistence, shared project direction and dispatch')
+  console.log('Passed autonomous Blender start, live edit, history and in-turn visual feedback')
 }
 
 async function journey() {

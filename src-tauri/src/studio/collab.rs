@@ -1,10 +1,11 @@
-//! Session-local grants. Neither task prompts nor Blender state can grant access.
+//! The linked task owns each new scene. Guest access lasts for one scene only.
 use super::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
 struct Assignment {
     task: String,
+    #[serde(default)]
     role: String,
     objects: Vec<u64>,
 }
@@ -12,11 +13,50 @@ struct Assignment {
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Grants {
     pub live: bool,
+    #[serde(default)]
     guests: Vec<String>,
+    // Legacy sharing limits only apply to explicitly invited guests.
+    #[serde(default)]
     protected: Vec<u64>,
     #[serde(default)]
     assignments: Vec<Assignment>,
     epoch: String,
+}
+
+impl Grants {
+    fn check_guest(&self, actor: &str, cmd: &mut Value) -> Result<()> {
+        let op = cmd["op"].as_str().unwrap_or_default();
+        ensure!(
+            !matches!(op, "python" | "rollback"),
+            "Only the owner can change the whole scene."
+        );
+        let blocked = self
+            .assignments
+            .iter()
+            .filter(|a| a.task != actor)
+            .flat_map(|a| &a.objects)
+            .chain(&self.protected)
+            .copied()
+            .collect::<std::collections::HashSet<_>>();
+        let targets = if op == "batch" {
+            cmd["items"]
+                .as_array()
+                .context("Missing edits.")?
+                .as_slice()
+        } else {
+            std::slice::from_ref(&*cmd)
+        };
+        ensure!(
+            !targets
+                .iter()
+                .filter_map(|t| t["uid"].as_u64())
+                .any(|uid| blocked.contains(&uid)),
+            "This object is protected or assigned to another task."
+        );
+        // Blender also checks shared resources outside the preview.
+        cmd["blocked"] = json!(blocked);
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -37,23 +77,30 @@ impl Collaboration {
         &self.grants.epoch
     }
 
-    pub fn scene(&mut self, ticket: &Value) {
-        if self.ticket != *ticket || self.grants.epoch.is_empty() {
-            self.ticket = ticket.clone();
-            self.presence.clear();
-            self.active = None;
-            self.grants = Grants {
-                epoch: Uuid::new_v4().to_string(),
-                ..Default::default()
-            };
-            self.revision += 1;
+    pub fn scene(&mut self, ticket: &Value, link: &Link) -> Result<()> {
+        if self.ticket == *ticket && !self.grants.epoch.is_empty() {
+            return Ok(());
         }
+        // Status also runs inside preflight. Publish directly without entering
+        // the command queue, and leave the epoch empty on failure for a retry.
+        self.ticket = ticket.clone();
+        self.presence.clear();
+        self.active = None;
+        self.grants = Grants::default();
+        ensure!(ticket.is_string(), "Missing Blender scene ticket.");
+        ensure!(!link.path("stop").exists(), "Blender disconnected.");
+        self.publish(
+            link,
+            Grants {
+                live: true,
+                ..Default::default()
+            },
+        )
     }
 
-    fn focus(&mut self, actor: &str, cmd: &Value, proposed: bool) {
+    fn focus(&mut self, actor: &str, cmd: &Value) {
         self.presence.retain(|p| p["actor"] != actor);
         self.presence.push(json!({
-            "proposed":proposed,
             "detail":cmd["params"]["action"].as_str().or(cmd["edit"]["kind"].as_str()).or(cmd["tool"].as_str()),
             "actor":actor, "op":cmd["op"], "uid":cmd["uid"].as_u64().unwrap_or(0),
             "name":cmd["name"].as_str().unwrap_or("Scene"), "angle":cmd["angle"],
@@ -72,7 +119,7 @@ impl Collaboration {
     }
 
     pub(super) fn update(&mut self, link: &Link, payload: Value) -> Result<()> {
-        let mut grants: Grants = serde_json::from_value(payload)?;
+        let grants: Grants = serde_json::from_value(payload)?;
         ensure!(
             self.grants.epoch == grants.epoch,
             "Studio permissions changed. Refresh first."
@@ -85,29 +132,20 @@ impl Collaboration {
                     .all(|id| !id.is_empty() && id.len() <= 128 && id != &link.owner),
             "Invalid guest list."
         );
-        ensure!(
-            grants.protected.len() <= 4096,
-            "Too many protected objects."
-        );
-        let mut tasks = std::collections::HashSet::new();
-        let mut claimed = std::collections::HashSet::new();
-        for assignment in &grants.assignments {
-            ensure!(
-                (assignment.task == link.owner || grants.guests.contains(&assignment.task))
-                    && tasks.insert(&assignment.task)
-                    && !assignment.role.trim().is_empty()
-                    && assignment.role.len() <= 96
-                    && !assignment.role.chars().any(char::is_control),
-                "Choose one role per linked task."
-            );
-            ensure!(
-                assignment
-                    .objects
-                    .iter()
-                    .all(|id| *id > 0 && claimed.insert(*id))
-                    && claimed.len() <= 4096,
-                "Each object can be assigned to one task."
-            );
+        self.publish(link, grants)
+    }
+
+    fn publish(&mut self, link: &Link, mut grants: Grants) -> Result<()> {
+        if self.grants.epoch.is_empty() || self.grants.guests != grants.guests {
+            // Blender consumes this file to prune background streams and locks.
+            let members = link.path("members.part");
+            fs::write(
+                &members,
+                serde_json::to_vec(&json!({
+                    "ticket": self.ticket, "members": grants.guests.iter().chain([&link.owner]).collect::<Vec<_>>()
+                }))?,
+            )?;
+            fs::rename(members, link.path("members.json"))?;
         }
         grants.epoch = Uuid::new_v4().to_string();
         // The Blender main thread checks this just before mutation. Revocation
@@ -122,15 +160,6 @@ impl Collaboration {
             },
         )?;
         fs::rename(temp, link.path("grant"))?;
-        // A revoked guest must also stop consuming background frames.
-        let members = link.path("members.part");
-        fs::write(
-            &members,
-            serde_json::to_vec(&json!({
-                "ticket": self.ticket, "members": grants.guests.iter().chain([&link.owner]).collect::<Vec<_>>()
-            }))?,
-        )?;
-        fs::rename(members, link.path("members.json"))?;
         self.presence
             .retain(|p| p["actor"] == link.owner || grants.guests.iter().any(|g| p["actor"] == *g));
         self.grants = grants;
@@ -143,6 +172,10 @@ pub(super) fn writes(op: &str) -> bool {
     matches!(op, "edit" | "batch" | "create" | "python" | "rollback")
 }
 
+fn direct_control(op: &str) -> bool {
+    matches!(op, "select" | "frame" | "color")
+}
+
 impl Link {
     pub(super) fn admits(&self, thread: &str) -> bool {
         self.owner == thread || self.collab.lock().unwrap().admits(thread)
@@ -150,17 +183,6 @@ impl Link {
 
     pub(super) fn configure(&self, payload: Value) -> Result<Value> {
         self.preflight(&payload)?;
-        let start_live = {
-            let state = self.collab.lock().unwrap();
-            ensure!(
-                payload["epoch"] == state.grants.epoch,
-                "Studio permissions changed. Refresh first."
-            );
-            payload["live"] == true && !state.grants.live
-        };
-        if start_live {
-            self.checkpoint(&payload, "Before live edits", true, None)?;
-        }
         self.collab.lock().unwrap().update(self, payload)?;
         self.status(&Value::Null, false)
     }
@@ -173,53 +195,21 @@ impl Link {
         );
         ensure!(state.ticket == cmd["ticket"], "Blender scene changed.");
         let op = cmd["op"].as_str().unwrap_or_default();
-        if writes(op) || (op == "lock" && cmd["params"]["action"] == "acquire") {
+        if writes(op)
+            || direct_control(op)
+            || (op == "lock" && cmd["params"]["action"] == "acquire")
+        {
             let grants = &state.grants;
             ensure!(
                 grants.live && cmd["epoch"] == grants.epoch,
                 "Live edits paused or permissions changed. Inspect again."
             );
-            let assigned = grants
-                .assignments
-                .iter()
-                .filter(|a| a.task != actor)
-                .flat_map(|a| a.objects.iter().copied())
-                .collect::<std::collections::HashSet<_>>();
-            if matches!(op, "python" | "rollback") {
-                ensure!(actor == self.owner && assigned.is_empty() && grants.protected.is_empty(),
-                    "Whole-scene changes need the owner and an exclusive scene without protected or other assigned objects.");
+            if actor != self.owner {
+                grants.check_guest(actor, cmd)?;
             }
-            let targets = if op == "batch" {
-                cmd["items"]
-                    .as_array()
-                    .context("Missing edits.")?
-                    .as_slice()
-            } else {
-                std::slice::from_ref(&*cmd)
-            };
-            for target in targets {
-                if let Some(uid) = target["uid"].as_u64() {
-                    ensure!(
-                        !grants.protected.contains(&uid),
-                        "This object is protected. Propose an edit instead."
-                    );
-                    ensure!(
-                        !assigned.contains(&uid),
-                        "Another specialist owns this object. Propose an edit instead."
-                    );
-                }
-            }
-            // Resolve transitive dependencies against Blender's live data,
-            // including objects not represented in the GLB.
-            cmd["blocked"] = json!(grants
-                .protected
-                .iter()
-                .copied()
-                .chain(assigned)
-                .collect::<Vec<_>>());
         }
         state.active = Some(json!({"actor":actor, "name":cmd["name"].as_str().unwrap_or("Scene")}));
-        state.focus(actor, cmd, false);
+        state.focus(actor, cmd);
         Ok(Activity(self))
     }
 }
@@ -231,20 +221,6 @@ impl Drop for Activity<'_> {
         let mut state = self.0.collab.lock().unwrap();
         state.active = None;
         state.revision += 1;
-    }
-}
-
-// Proposed actions also have a real target even though they do not execute.
-pub(crate) fn proposed(actor: &str, cmd: &Value) {
-    let Some(link) = ACTIVE.lock().unwrap().clone() else {
-        return;
-    };
-    let mut state = link.collab.lock().unwrap();
-    if cmd["session"] == link.id
-        && cmd["ticket"] == state.ticket
-        && (actor == link.owner || state.admits(actor))
-    {
-        state.focus(actor, cmd, true);
     }
 }
 
@@ -272,6 +248,11 @@ pub(crate) async fn agent_in(
     }
     let actor = thread.to_string();
     let read = payload["op"] == "status";
+    // Pin direct controls before they wait in the queue. A pause or scene
+    // switch must still invalidate commands that arrived without an epoch.
+    if payload["epoch"].is_null() && payload["op"].as_str().is_some_and(direct_control) {
+        payload["epoch"] = json!(link.collab.lock().unwrap().epoch());
+    }
     let permit = if read {
         None
     } else {
@@ -314,8 +295,10 @@ pub(crate) async fn agent_in(
                     );
                     link.command(payload, Some(&actor))?
                 }
-                "edit" | "view" | "details" | "diagnose" | "study" | "stream" | "motion"
-                | "batch" | "create" | "lock" => link.command(payload, Some(&actor))?,
+                "select" | "frame" | "color" | "edit" | "view" | "details" | "diagnose"
+                | "study" | "stream" | "motion" | "batch" | "create" | "lock" => {
+                    link.command(payload, Some(&actor))?
+                }
                 _ => bail!("Unsupported agent operation."),
             }
         };

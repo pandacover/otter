@@ -2,7 +2,7 @@
 import math
 import struct
 import zlib
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 
 import bpy
 import numpy as np
@@ -275,9 +275,9 @@ def corners(objects):
                        for current in [o.evaluated_get(graph)] for corner in current.bound_box])
 
 
-def comparison_pose(points):
+def comparison_pose(points, angle="iso"):
     """Fit once, including the evaluated world-space bounds of both states."""
-    return projection(np.concatenate(points) if len(points) > 1 else points[0], "iso", {})
+    return projection(np.concatenate(points) if len(points) > 1 else points[0], angle, {})
 
 
 def solid(surface, pose, size):
@@ -427,20 +427,22 @@ def cycles(folder, objects, pose, options):
         return pixels, info
 
 
-def draw(folder, options, angles):
-    """Temporarily evaluate a private frame. Desktop views are read-only."""
+@contextmanager
+def at_frame(frame, rendering=False):
+    """Evaluate a private frame for either a render or a detached comparison."""
     scene, layer = bpy.context.scene, bpy.context.view_layer
     original = scene.frame_current, scene.frame_subframe
-    frame = options.get("frame")
     if frame is not None and not scene.frame_start <= frame <= scene.frame_end:
         raise ValueError("Frame outside this scene. Reconfigure the viewport.")
     if not bpy.app.background:
         if frame not in (None, original[0]):
             raise ValueError("Sample other frames in a background Blender session.")
-        return _draw(folder, options, angles)
+        yield
+        return
     change = frame is not None and (frame, 0) != original
-    if not change and options["shading"] == "solid" and angles != ["camera"]:
-        return _draw(folder, options, angles)
+    if not change and not rendering:
+        yield
+        return
     # Frame changes can trigger a bound timeline camera. Preserve it along
     # with selection, even if a frame handler or the renderer raises.
     camera, active = scene.camera, layer.objects.active
@@ -448,7 +450,7 @@ def draw(folder, options, angles):
     try:
         if change:
             scene.frame_set(frame)
-        return _draw(folder, options, angles)
+        yield
     finally:
         try:
             if (scene.frame_current, scene.frame_subframe) != original:
@@ -461,6 +463,12 @@ def draw(folder, options, angles):
                     obj.select_set(obj in selected, view_layer=layer)
             if layer.objects.active != active:
                 layer.objects.active = active
+
+
+def draw(folder, options, angles):
+    """Desktop views are read-only. Rendering may also mutate selection."""
+    with at_frame(options.get("frame"), options["shading"] != "solid" or angles == ["camera"]):
+        return _draw(folder, options, angles)
 
 
 def _draw(folder, options, angles):

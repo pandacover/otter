@@ -19,7 +19,6 @@ export function annotationPicker(model, camera, split) {
     return marks.map(({x,y,marker}) => {
       // Only the current side can carry an anchor into the live scene.
       if (split === 'previous') x = 2*x - 1
-      if (split === 'proposal') x *= 2
       if (x < 0 || x > 1) return
       ray.setFromCamera({x:2*x - 1, y:1 - 2*y}, view)
       const hit = ray.intersectObject(model.root).find(h => h.object.isMesh)

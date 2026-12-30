@@ -35,8 +35,24 @@ export type Trace = {
   phase:'inspect'|'working'|'applied'|'failed'|'external'
 }
 export type Presence = {proposed?:boolean;detail?:string;actor:string;uid:number;name:string;op:string;angle?:string;at:number}
-export type Pin = {id:string;author:string;marker?:number;worldAtCapture?:Vector;scene:string;file:string;name:string;uid:number;part:number;triangle:number;face:Vector;weights:Vector;vertices:number;frame:number;text:string}
-export type Notes = {revision:string;memory:string;pinRevision:string;pins:Pin[]}
+export type SurfaceAnchor = {
+  name:string;part:number;triangle:number;face:Vector;weights:Vector;vertices:number
+  // Older pins can have only a position, or only triangle coordinates.
+  worldAtCapture?:Vector;normalAtCapture?:Vector
+}
+export type Pin = SurfaceAnchor & {
+  id:string;author:string;marker?:number;scene:string;file:string;uid:number;frame:number;text:string
+}
+export type DesignStatus = 'candidate'|'approved'|'rejected'
+export type Design = {
+  id:string;label:string;status:DesignStatus;note:string;recordedBy:'agent'|'owner'
+  file:string;scene:string;frame:number;created:number
+}
+export type DesignCatalog = {revision?:string;items:Design[]}
+export type Notes = {
+  revision:string;memory:string;pinRevision:string;pins:Pin[]
+  designs?:Design[];designRevision?:string;designCounts?:Record<DesignStatus,number>;designsUnavailable?:boolean
+}
 export type Collab = {presence?:Presence[];assignments?:Assignment[];live:boolean;guests:string[];protected:number[];epoch:string;active?:{actor:string;name:string}}
 export type Change = {id:string;actor:string;name:string;uid:number;edit:Edit;undone?:boolean}
 export type Identity = {session:string; ticket:string; file:string; scene:string}
@@ -46,7 +62,12 @@ export type Delta = Transform & {
   surface?:{color:string;metallic:number;roughness:number}
   geometry?:{before:Vector[];after:Vector[]}
 }
+export type DirectorView = {
+  actor:string;angle:string;frame:number;name:string
+  orbit?:number[];pan?:number[];zoom?:number;lens?:any
+}
 export type Scene = Identity & {
+  directorView?:DirectorView
   source?:string;guest?:boolean;owner?:string;parentVersion?:string|null
   playback?:Playback|null
   collab?:Collab;history?:Change[];deltas?:Delta[]
@@ -78,7 +99,7 @@ export function matches(op:Proposal['operation'], s:Scene|null){
 export function sceneContext(s:Scene|null, part:Mesh|undefined, object:Item|undefined, comparison:boolean){
   // Keep user-entered names quoted and keep the handoff small, even for big rigs.
   const name=(value:string)=>JSON.stringify(value.slice(0,140))
-  const lines=[s?('Blender · '+name(s.file)+' · '+name(s.scene)+' · frame '+s.frame):'Studio · Kiko sample (local preview)']
+  const lines=[s?('Blender · '+name(s.file)+' · '+name(s.scene)+' · frame '+s.frame):'Studio viewport']
   if(comparison)lines.push('Left is the previous sync. Right is current.')
   if(object)lines.push('Active '+object.type.toLowerCase()+' '+name(object.name)+
     (object.bones?' · '+object.bones+' bones':'')+(object.vertices?' · '+object.vertices+' vertices':''))

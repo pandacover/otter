@@ -26,6 +26,12 @@ const model = {
 const threadId = 'smoke-native-thread'
 let turnId, cwd, itemId, requestId, readOnly
 const turns = []
+let studio
+function invokeStudio(args) {
+  const callId = randomUUID()
+  studio = { id:callId, op:args.op }
+  send({ method:'item/tool/call', id:callId, params:{threadId,turnId,callId,tool:'zero_blender',arguments:args} })
+}
 const item = (method, props) => event(method, { threadId, turnId, ...props })
 const turn = status => ({ threadId, turn: { id: turnId, items: [], status, error: null } })
 const agent = text => ({ id: itemId, type: 'agentMessage', text })
@@ -37,6 +43,22 @@ function conclude(text) {
 createInterface({ input: process.stdin }).on('line', line => {
   const { id, method, params, result } = JSON.parse(line)
   log({ method: method || 'decision', id, threadId: params?.threadId, decision: result?.decision })
+  if (studio && id === studio.id && !method) {
+    const output = result?.contentItems?.[0]?.text
+    if (!result?.success) return conclude('Studio failed ' + output)
+    const state = JSON.parse(output)
+    if (studio.op === 'inspect') {
+      const cube = state.objects.find(o=>o.name==='Cube')
+      assert(cube && state.live)
+      return invokeStudio({op:'edit',name:cube.name,edit:{kind:'location',value:[0.12,0,0]}})
+    }
+    if (studio.op === 'edit') {
+      assert(state.applied && result.contentItems.length >= 3)
+      return invokeStudio({op:'checkpoint',params:{action:'save',name:'First position'}})
+    }
+    studio = {op:'comment',id:null}
+    return item('item/agentMessage/delta', {itemId,delta:'Ready for feedback on the cube.'})
+  }
   if (requestId && id === requestId && !method) {
     assert.equal(result.decision, readOnly ? 'decline' : 'accept')
     event('serverRequest/resolved', { threadId, requestId })
@@ -95,6 +117,7 @@ createInterface({ input: process.stdin }).on('line', line => {
         }
       }
       item('item/started', { item: agent('') })
+      if (text === 'Open the Studio fixture') return invokeStudio({op:'inspect'})
       if (text.includes('Hold until stopped')) {
         return item('item/agentMessage/delta', { itemId, delta: 'Ready for interruption.' })
       }
@@ -122,6 +145,13 @@ createInterface({ input: process.stdin }).on('line', line => {
       return event('turn/completed', turn('interrupted'))
     case 'turn/steer':
       assert.equal(params.expectedTurnId, turnId)
+      if (studio?.op === 'comment') {
+        assert(params.input.some(x=>x.text?.includes('Keep this angle')))
+      assert(params.input.some(x=>x.text?.includes('worldAtCapture') && x.text.includes('normalAtCapture')))
+        reply(id, {turnId})
+        studio=undefined
+        return conclude('Received the direction for this view.')
+      }
       return reply(id, { turnId })
     default:
       if (id !== undefined) send({ id, error: { code: -32601, message: 'Fixture method not supported.' } })

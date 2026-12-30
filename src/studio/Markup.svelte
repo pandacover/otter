@@ -152,7 +152,7 @@
   {#if error}<p role="alert">{error}</p>{/if}
   <div class="tools bottom">
     <input class="z-fill" aria-label="Annotation instructions" placeholder="What should change?" bind:value={note} maxlength="1000"/>
-    <button class="sw-primary" disabled={!ready||saving||!marks.length} onclick={submit}>Add to draft</button>
+    <button class="sw-primary" disabled={!ready||saving||!marks.length} onclick={submit}>{saving?'Sending…':'Send feedback'}</button>
   </div>
 </div>
 

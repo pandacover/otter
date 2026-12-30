@@ -8,13 +8,10 @@ pub(super) struct Request {
     angle: Option<String>,
     frame: Option<i32>,
     #[serde(default)]
-    apply: bool,
-    epoch: Option<String>,
-    #[serde(default)]
     pub(super) params: serde_json::Map<String, Value>,
 }
 
-fn writable(call: &Call) -> R<()> {
+pub(super) fn writable(call: &Call) -> R<()> {
     if call
         .policy
         .as_ref()
@@ -25,26 +22,6 @@ fn writable(call: &Call) -> R<()> {
     Ok(())
 }
 
-fn live(scene: &Value, epoch: Option<&str>) -> R<()> {
-    if scene["collab"]["live"] != true
-        || epoch.is_none()
-        || epoch != scene["collab"]["epoch"].as_str()
-    {
-        return Err("Live edits paused or permissions changed. Stop and inspect again.".into());
-    }
-    Ok(())
-}
-
-pub(super) fn mutation(scene: &Value, action: Action) -> R<(Value, String)> {
-    match action {
-        Action::Edit {
-            name, stamp, edit, ..
-        } => edit_command(scene, &name, &stamp, edit),
-        Action::Create { .. } => proposal(action, scene),
-        _ => Err("Batch items must be edit or create actions.".into()),
-    }
-}
-
 pub(super) fn batch(scene: &Value, items: Vec<Action>) -> R<(Value, String)> {
     if !(1..=64).contains(&items.len()) {
         return Err("Use 1 to 64 edits per batch.".into());
@@ -53,12 +30,22 @@ pub(super) fn batch(scene: &Value, items: Vec<Action>) -> R<(Value, String)> {
     let mut edits = Vec::with_capacity(items.len());
     let mut descriptions = vec![];
     for item in items {
+        if !matches!(item, Action::Edit { .. } | Action::Create { .. }) {
+            return Err("Batch items must be edit or create actions.".into());
+        }
         let (edit, description) = mutation(scene, item)?;
         edits.push(edit);
         descriptions.push(description);
     }
     cmd["items"] = Value::Array(edits);
     Ok((cmd, descriptions.join(" · ")))
+}
+
+fn check_png(png: &str) -> R<()> {
+    if !png.starts_with("iVBORw0KGgo") || png.len() > 32 * 1024 * 1024 {
+        return Err("Invalid Studio preview.".into());
+    }
+    Ok(())
 }
 
 pub(super) fn image(mut data: Value) -> R<Value> {
@@ -68,31 +55,56 @@ pub(super) fn image(mut data: Value) -> R<Value> {
     obj.remove("actor");
     let bytes = obj.remove("png").or_else(|| obj.remove("image"));
     if let Some(Value::String(png)) = bytes {
-        if !png.starts_with("iVBORw0KGgo") || png.len() > 32 * 1024 * 1024 {
-            return Err("Invalid Studio preview.".into());
-        }
+        check_png(&png)?;
         data["_studioPng"] = Value::String(png);
     }
     Ok(data)
 }
 
-pub(super) async fn apply(
-    call: &Call,
-    scene: &Value,
-    mut cmd: Value,
-    description: String,
-    apply: bool,
-    epoch: Option<&str>,
-) -> R<Value> {
-    writable(call)?;
-    live(scene, epoch)?;
-    if !apply {
-        return Err("Set apply=true to execute this Live operation.".into());
+// Evaluation returns one pair of masks per view. Keep them out of the
+// textual report and in the same order as the measurements.
+pub(super) fn study(mut data: Value, tool: &Tool) -> R<Value> {
+    let mut images = vec![];
+    if matches!(tool, Tool::Evaluation) {
+        let mut labels = vec![];
+        for view in data
+            .get_mut("views")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object_mut)
+        {
+            for phase in ["original", "candidate"] {
+                if let Some(Value::String(png)) = view.remove(phase) {
+                    check_png(&png)?;
+                    let angle = view
+                        .get("angle")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    labels.push(format!("{angle} {phase}"));
+                    images.push(Value::String(png));
+                }
+            }
+        }
+        if !labels.is_empty() {
+            data["images"] = json!(labels);
+        }
     }
-    cmd["epoch"] = scene["collab"]["epoch"].clone();
+    if data.to_string().len() > 64 * 1024 {
+        return Err("Inspection is too large. Choose a smaller target.".into());
+    }
+    if !images.is_empty() {
+        data["_studioPng"] = Value::Array(images);
+    }
+    Ok(data)
+}
+
+pub(super) async fn apply(call: &Call, cmd: Value, description: String) -> R<Value> {
     let name = cmd["name"].as_str().unwrap_or_default().to_owned();
     let mut updated = send(call, cmd).await?;
-    let mut data = inspect(&updated, &call.thread, &name, false, false, 0)?;
+    // The write has succeeded even if the refreshed catalog is unavailable.
+    let mut data = inspect(&updated, &call.thread, &name, false, false, 0)
+        .unwrap_or_else(|error| json!({"inspectionError":error}));
     let mut feedback = updated["feedback"].take();
     let mut images = vec![];
     let mut labels = vec![];
@@ -124,6 +136,8 @@ async fn memory(call: &Call, mut cmd: Value) -> R<Value> {
     };
     for key in [
         "id",
+        "query",
+        "checkpoint",
         "label",
         "note",
         "decision",
@@ -158,45 +172,29 @@ pub(super) async fn execute(call: &Call, scene: &Value, op: &str, req: Request) 
         cmd["frame"] = json!(frame);
     }
     let action = cmd["params"]["action"].as_str().unwrap_or_default();
-    match op {
-        "python" => {
-            if call.policy.is_some() || scene["owner"] != call.thread {
-                return Err("Python requires the full-access Studio owner.".into());
-            }
-            if !cmd["params"]["code"].is_string() {
-                return Err(
-                    "Provide Blender Python in params.code. Assign result for structured output."
-                        .into(),
-                );
-            }
-            return apply(
-                call,
-                scene,
-                cmd,
-                "Blender Python".into(),
-                req.apply,
-                req.epoch.as_deref(),
-            )
-            .await;
-        }
-        "memory" => return memory(call, cmd).await,
-        "godot" if !matches!(action, "status" | "inspect") => writable(call)?,
-        "reference" if action == "extract" => writable(call)?,
-        "checkpoint" if action == "save" => writable(call)?,
-        "checkpoint" if action == "restore" => {
+    match (op, action) {
+        ("memory", _) => return memory(call, cmd).await,
+        ("python", _) | ("checkpoint", "restore") | ("lock", "acquire") => {
             writable(call)?;
-            live(scene, req.epoch.as_deref())?;
-            if !req.apply {
-                return Err("Set apply=true to restore this scene.".into());
-            }
-            cmd["epoch"] = json!(req.epoch);
+            cmd["epoch"] = json!(key(&scene["collab"], "epoch")?);
         }
-        "lock" if action == "acquire" => {
+        ("checkpoint", "save") => {
             writable(call)?;
-            live(scene, req.epoch.as_deref())?;
-            cmd["epoch"] = json!(req.epoch);
+            let params = &mut cmd["params"];
+            if params["name"].is_null() && params["label"].is_null() && params["query"].is_string()
+            {
+                params["name"] = params["query"].clone();
+            }
         }
+        ("godot", action) if !matches!(action, "" | "status" | "inspect") => writable(call)?,
+        ("reference", "extract") => writable(call)?,
         _ => (),
+    }
+    if op == "python" {
+        if !cmd["params"]["code"].is_string() {
+            return Err("Provide Blender Python in params.code. Assign result for structured output and call studio_update() for intermediate live views.".into());
+        }
+        return apply(call, cmd, "Blender Python".into()).await;
     }
     image(send(call, cmd).await?)
 }

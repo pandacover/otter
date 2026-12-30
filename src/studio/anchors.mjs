@@ -1,22 +1,29 @@
 // @ts-nocheck
 import { Triangle, Vector3 } from 'three'
 
-// Keep a capture-time XYZ for agent handoff. Moving markers always use
-// triangle coordinates. GLB is Y-up, Blender is Z-up.
-// getVertexPosition accounts for morph targets and skinning at the current frame.
+// GLB is Y-up, Blender is Z-up. Both points and directions use this rotation.
+const blenderXYZ = v => [v.x, -v.z, v.y]
 const a = new Vector3(), b = new Vector3(), c = new Vector3()
 export function surfaceAnchor(group, hit) {
   const mesh = hit.object
   if (!hit.face || mesh.isInstancedMesh || !Number.isInteger(hit.faceIndex)) return
   const {a:i, b:j, c:k} = hit.face
-  const point = mesh.worldToLocal(hit.point.clone())
-  const weights = Triangle.getBarycoord(point, mesh.getVertexPosition(i, a),
-    mesh.getVertexPosition(j, b), mesh.getVertexPosition(k, c), new Vector3())
+  const part = group.meshes.indexOf(mesh)
+  if (part < 0 || hit.faceIndex < 0) return
+
+  // Sample the posed triangle once. World edges preserve its winding through
+  // nonuniform and mirrored transforms, even with no exported vertex normals.
+  mesh.getVertexPosition(i, a).applyMatrix4(mesh.matrixWorld)
+  mesh.getVertexPosition(j, b).applyMatrix4(mesh.matrixWorld)
+  mesh.getVertexPosition(k, c).applyMatrix4(mesh.matrixWorld)
+  const weights = Triangle.getBarycoord(hit.point, a, b, c, new Vector3())
   if (!weights || !Number.isFinite(weights.lengthSq())) return
+  const normal = Triangle.getNormal(a, b, c, new Vector3())
+  if (!(normal.lengthSq() > 0)) return
   return {
-    name:group.name, part:group.meshes.indexOf(mesh), vertices:mesh.geometry.attributes.position.count,
+    name:group.name, part, vertices:mesh.geometry.attributes.position.count,
     triangle:hit.faceIndex, face:[i,j,k], weights:weights.toArray(),
-    worldAtCapture:[hit.point.x,-hit.point.z,hit.point.y],
+    worldAtCapture:blenderXYZ(hit.point), normalAtCapture:blenderXYZ(normal),
   }
 }
 
