@@ -16,6 +16,9 @@
   import Godot from './Godot.svelte'
   import Checkpoints from './Checkpoints.svelte'
   import Inspection from './Inspection.svelte'
+  import ReferenceLayer from './ReferenceLayer.svelte'
+  import VisualLibrary from './VisualLibrary.svelte'
+  import JointMotion from './JointMotion.svelte'
   import CurveEditor from './CurveEditor.svelte'
   import Collaboration from './Collaboration.svelte'
   import Transform from './Transform.svelte'
@@ -332,6 +335,11 @@
       return accept({...live,...fields,objects,busy,revision,collab})
     }
     const old=live
+    // A live agent export changes the GLB even while the user is reviewing
+    // a different local frame. Only an explicit Blender frame change follows it.
+    const keepCursor=result.phase==='online'&&old?.session===result.session&&old.ticket===result.ticket
+      &&lastFrame===result.frame&&animated&&!!result.playback
+    const resume=keepCursor&&playing
     if(result.phase!=='online'||result.snapshot!==snapshot)pause()
     const firstPair=result.phase==='starting'&&connection.phase!=='starting'
     connection=result
@@ -376,7 +384,9 @@
         return
       }
       if(disposed)return
-      await renderer.load(data,ticket===result.ticket,result.playback,result.frame)
+      const cursor=keepCursor&&result.playback
+        ?Math.min(result.playback.end,Math.max(result.playback.start,previewFrame)):result.frame
+      await renderer.load(data,ticket===result.ticket,result.playback,cursor)
       if(disposed)return
       animated=!!result.playback&&renderer.canPlay()
       pause();pose=undefined;sampleMaterial=undefined;sample=false
@@ -396,7 +406,10 @@
     if(changed||result.frame!==lastFrame||!old){
       pause()
       frame=lastFrame=result.frame
-      if(timeline)seek(Math.min(timeline.end,Math.max(timeline.start,result.frame)))
+      if(timeline){
+        seek(Math.min(timeline.end,Math.max(timeline.start,keepCursor?previewFrame:result.frame)))
+        if(resume)animate()
+      }
     }
     const key=JSON.stringify([result.ticket,result.uid,result.material])
     if(key!==materialKey){materialKey=key;color=result.material?.color??'#cccccc'}
@@ -513,6 +526,10 @@
       {#if notes}
         <button class="sw-icon" title="Project memory" onclick={()=>{direction=notes?.memory??'';editingMemory=true}}><BookOpen/></button>
       {/if}
+      {#if live&&renderer}
+        <VisualLibrary {threadId} scene={live} {notify} frame={timeline?previewFrame:live.frame}
+          refresh={poll} capture={()=>renderer!.capture()}/>
+      {/if}
       <Checkpoints {threadId} scene={live} {archived} {notify} {pending} refresh={poll}/>
     {/if}
     {#if live?.headless&&!live.guest}
@@ -573,6 +590,7 @@
       <div class="sw-line sw-title"><SlidersHorizontal/>Inspector
         {#if live&&!live.guest}
           <span class="z-fill"></span>
+          <JointMotion {threadId} scene={live} {pending} {compose}/>
           <Inspection {threadId} scene={live} {pending} {compose}/>
         {/if}
       </div>
@@ -648,6 +666,11 @@
     <div class={['sw-viewport',{grid}]}>
       <canvas bind:this={canvas} tabindex={timeline?0:undefined} onkeydown={viewportKey}
         aria-label={timeline?'Animation viewport. Space to play or pause, arrow keys to step.':'Drag to orbit, Shift-drag to pan and scroll to zoom'}></canvas>
+      {#if live||sample}
+        <ReferenceLayer frame={sample?idleFrame:timeline?previewFrame:live?.frame??0} start={timeline?.start??live?.start??0}
+          hidden={compare||showing||!!markup}
+          fps={timeline?.fps??30} {playing} speed={sample?1:speed} {notify}/>
+      {/if}
       {#if live&&!compare&&!showing&&!markup&&renderer}
         {#key live.ticket}
           <Presence scene={live} viewport={renderer} {pins} {onpins} {threadId} {actor}
@@ -774,6 +797,8 @@
           {#if playing}<Pause fill="currentColor"/>{:else}<Play fill="currentColor"/>{/if}
         </button>
         <button class="sw-icon" disabled={!!pending} title="First frame" onclick={()=>scrub(timeline!.start)}><SkipBack/></button>
+        <button class="sw-icon" disabled={!!pending||previewFrame<=timeline.start} title="Previous frame" onclick={()=>scrub(previewFrame-1)}><ChevronLeft/></button>
+        <button class="sw-icon" disabled={!!pending||previewFrame>=timeline.end} title="Next frame" onclick={()=>scrub(previewFrame+1)}><ChevronRight/></button>
         <input class="sw-track" aria-label="Animation frame" type="range" min={timeline.start} max={timeline.end}
           value={previewFrame} disabled={!!pending} oninput={e=>scrub(e.currentTarget.valueAsNumber)}/>
         <code>{previewFrame} / {timeline.end}</code>

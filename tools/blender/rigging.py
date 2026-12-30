@@ -35,7 +35,9 @@ def rows(mat):
     return tuple(tuple(row) for row in mat)
 
 
-def target_for(obj, name):
+def target_for(obj, name, local_bone=None):
+    if obj.type == "ARMATURE" and local_bone and (not name or name == obj.name):
+        return obj
     if not name:
         return None
     matches = [t for t in bpy.context.view_layer.objects if t.name == name]
@@ -104,11 +106,29 @@ def key_values(curve):
 
 def inspect(obj, params):
     require(obj.type in ("ARMATURE", "MESH"), "Select a rig or mesh.")
-    target = target_for(obj, params.get("target"))
+    target = target_for(obj, params.get("target"), params.get("targetBone"))
+    pole = target_for(obj, params.get("pole"), params.get("poleBone"))
     digest = hashlib.sha256()
     report = dict(bones=bones(obj), targetBones=bones(target))
     state = [bpy.context.scene.frame_current_final, params.get("bone")]
-    for item in (obj, target):
+    if obj.type == "ARMATURE":
+        report["actions"] = {
+            "ik": "bone, target, optional targetBone, pole, poleBone, poleAngle (degrees), chain, "
+                  "strength, useTail, stretch. Omit a bone target's object for this rig.",
+            "fk": "bone to disable Studio IK",
+            "plant": "bone, chain, start, end including current frame",
+        }
+        report["poseTool"] = "Use curves action pose with bone, channel, value and optional frame."
+        if pole and pole.type == "ARMATURE":
+            report["poleBones"] = bones(pole)
+        for item, field in ((target, "targetBone"), (pole, "poleBone")):
+            name = params.get(field)
+            if name:
+                require(item and item.pose and name in item.pose.bones, "Choose an existing IK target bone.")
+                state.append((field, name, item.session_uid, rows(item.pose.bones[name].matrix)))
+    else:
+        report["actions"] = ["grip", "release", "volume", "separate"]
+    for item in (obj, target, pole):
         if not item:
             continue
         state.append((item.session_uid, item.name, rows(item.matrix_world),
@@ -121,14 +141,22 @@ def inspect(obj, params):
     if obj.type == "ARMATURE":
         bone = obj.pose.bones.get(params.get("bone", ""))
         if bone:
+            report["head"] = list(obj.matrix_world @ bone.head)
             report["tip"] = list(obj.matrix_world @ bone.tail)
+            report["maxChain"] = min(8, len(bone.parent_recursive)+1)
             controls = []
             for c in bone.constraints:
                 if c.type == "IK":
                     controls.append(dict(name=c.name, target=c.target.name if c.target else "",
-                                         chain=c.chain_count, strength=c.influence, muted=c.mute))
-                    if c.target:
-                        state.append((c.target.session_uid, rows(c.target.matrix_world)))
+                                         chain=c.chain_count, strength=c.influence, muted=c.mute,
+                                         targetBone=c.subtarget, pole=c.pole_target.name if c.pole_target else "",
+                                         poleBone=c.pole_subtarget, poleAngle=math.degrees(c.pole_angle),
+                                         useTail=c.use_tail, stretch=c.use_stretch))
+                    for item, name in ((c.target, c.subtarget), (c.pole_target, c.pole_subtarget)):
+                        if item:
+                            sub = item.pose and item.pose.bones.get(name)
+                            state.append((item.session_uid, rows(item.matrix_world),
+                                          rows(sub.matrix) if sub else None))
                     if c.name == PLANT and bone.get(OWNED[PLANT]):
                         state.append(key_values(influence_curve(obj, c)))
             report["controls"] = controls
@@ -209,6 +237,23 @@ def key_plant(obj, control, start, end):
         raise
 
 
+def check_ik_target(obj, target, subtarget, chain):
+    require(target and target.visible_get() and target.type in ("EMPTY", "MESH", "CAMERA", "LIGHT", "ARMATURE"),
+            "Choose a visible IK target.")
+    if target != obj:
+        independent(obj, target)
+    if target.type == "ARMATURE":
+        control = target.pose.bones.get(subtarget)
+        require(control, "Choose an IK target bone.")
+        # An independent helper bone is common on a single character rig.
+        # Never drive the chain from itself, a descendant or another solver.
+        for part in [control, *control.parent_recursive]:
+            require((target != obj or part not in chain) and not any(not c.mute for c in part.constraints),
+                    "Choose an independent control bone outside the solved chain.")
+    else:
+        require(not subtarget, "A bone target needs an armature.")
+
+
 def rig(obj, p, target):
     bone = obj.pose.bones.get(p.get("bone", ""))
     require(bone and obj.data.pose_position == 'POSE', "Select a pose bone.")
@@ -221,7 +266,7 @@ def rig(obj, p, target):
             c.mute = True
         return
 
-    chain = p.get("chain", 2)
+    chain = p.get("chain", min(2, len(bone.parent_recursive)+1))
     require(type(chain) is int and 1 <= chain <= min(8, len(bone.parent_recursive)+1),
             "Choose a chain no longer than this bone and its parents (up to eight).")
     planting = p["action"] == "plant"
@@ -232,13 +277,25 @@ def rig(obj, p, target):
                 scene.frame_start <= start <= scene.frame_current <= end <= scene.frame_end
                 and 1 <= end-start < 3600, "Include the current frame in a range of 2 to 3,600 frames.")
     else:
-        require(target and target.type in ("EMPTY", "MESH", "CAMERA", "LIGHT"), "Choose an IK target.")
-        independent(obj, target)
+        pole = target_for(obj, p.get("pole"), p.get("poleBone"))
+        subtarget, pole_bone = p.get("targetBone", ""), p.get("poleBone", "")
+        tail, stretch = p.get("useTail", True), p.get("stretch", False)
+        require(type(tail) is bool and type(stretch) is bool, "Use boolean useTail and stretch.")
+        solved = [bone, *bone.parent_recursive[:chain-1]]
+        check_ik_target(obj, target, subtarget, solved)
+        angle = number(p.get("poleAngle", 0), 180)
+        if pole:
+            require((pole, pole_bone) != (target, subtarget), "Choose a different pole target.")
+            check_ik_target(obj, pole, pole_bone, solved)
+        else:
+            require(not angle, "Choose a pole target before setting the pole angle.")
     strength = number(p.get("strength", 1), 1)
     require(strength >= 0, "Strength must be between 0 and 1.")
     name = PLANT if planting else IK
     control = bone.constraints.get(name)
-    old = [(c, c.mute, c.target, c.chain_count, c.influence, c.use_tail, c.use_stretch) for c in controls]
+    fields = ("target", "subtarget", "pole_target", "pole_subtarget", "pole_angle", "chain_count",
+              "influence", "use_tail", "use_stretch", "mute")
+    old = [(c, {key: getattr(c, key) for key in fields}) for c in controls]
     added = control is None
     anchor = previous_tip = None
     try:
@@ -269,6 +326,11 @@ def rig(obj, p, target):
         if planting:
             key_plant(obj, control, start, end)
         else:
+            control.subtarget = subtarget
+            control.pole_target = pole
+            control.pole_subtarget = pole_bone
+            control.pole_angle = math.radians(angle)
+            control.use_tail, control.use_stretch = tail, stretch
             control.influence = strength
             bpy.context.view_layer.update()
             require(control.is_valid, "Blender rejected this IK target.")
@@ -281,9 +343,10 @@ def rig(obj, p, target):
             bpy.data.objects.remove(anchor, do_unlink=True)
         elif previous_tip is not None:
             target.location = previous_tip
-        for c, mute, previous, length, amount, tail, stretch in old:
-            c.target, c.chain_count, c.influence = previous, length, amount
-            c.use_tail, c.use_stretch, c.mute = tail, stretch, mute
+        for c, values in old:
+            for key, value in values.items():
+                setattr(c, key, value)
+        bpy.context.view_layer.update()
         raise
 
 
@@ -365,7 +428,7 @@ def apply(obj, params):
             "Use a local editable object.")
     report = inspect(obj, params)
     require(params.get("token") == report["token"], "Rig or target changed. Inspect again.")
-    target = target_for(obj, params.get("target"))
+    target = target_for(obj, params.get("target"), params.get("targetBone"))
     action = params.get("action")
     if action in ("ik", "fk", "plant") and obj.type == "ARMATURE":
         rig(obj, params, target)

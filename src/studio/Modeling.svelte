@@ -25,7 +25,12 @@
   let sculpting=$state(false), brushSize=$state(.05), strength=$state(.01), previewing=$state(false)
   let stroke=$state<{index:number;center:Vector}[]>([])
   let preview=$state.raw<{key:string;result:SculptPreview}>()
-  const brush=$derived({stroke:stroke.map(p=>p.index),radius:brushSize,strength})
+  let proportional=$state(false), connected=$state(true), influence=$state(.2), falloff=$state('smooth')
+  let mode=$state('inflate'), axis=$state(2), segments=$state(2)
+  const brush=$derived({stroke:stroke.map(p=>p.index),radius:brushSize,strength,brush:mode,falloff,
+    delta:mode==='grab'?delta:undefined,normal:mode==='flatten'?[0,1,2].map(i=>Number(i===axis)):undefined})
+  const maxStrength=$derived(mode==='inflate'?brushSize:1)
+  const validDelta=$derived(delta.some(Boolean)&&delta.every(v=>valid(v,-100000,100000)))
   const strokeKey=$derived(JSON.stringify([scene.ticket,object.uid,data?.fingerprint,brush]))
   const proposed=$derived(preview?.key===strokeKey?preview.result:undefined)
   const source=$derived([scene.ticket,object.uid,scene.snapshot].join('/'))
@@ -85,7 +90,7 @@
       const next=await inspect({element:target,index,point})
       if(stale)return
       if(data?.fingerprint!==next.fingerprint){stroke=[];preview=undefined}
-      if(clicked&&point&&sculpting&&target==='vertex'&&next.topology)addPoint(next)
+      if(clicked&&point&&sculpting&&target==='vertex')addPoint(next)
       data=next
       index=next.index
       if(!next.groups.includes(group))group=next.groups.find(g=>Object.hasOwn(next.weights,g))??next.groups[0]??''
@@ -101,15 +106,23 @@
     if(!current||!data||inactive)return
     error=''
     try{
-      await apply({action,element,index,fingerprint:data.fingerprint,...options})
+      await apply({action,element,index,token:data.fingerprint,fingerprint:data.fingerprint,...options})
       if(action==='sculpt'){stroke=[];preview=undefined}
       if(action==='move')delta=[0,0,0]
       // Connectivity changes can invalidate an index, even on the same object.
-      if(['repair','subdivide','extrude'].includes(action)){manual=true;index=0}
+      if(['repair','subdivide','extrude','bevel','dissolve'].includes(action)){manual=true;index=0}
       reload++
     }catch(e){error=reason(e)}
   }
 </script>
+
+{#snippet falloffPicker()}
+  <label>Falloff
+    <select bind:value={falloff}>
+      {#each ['smooth','linear','constant','sharp','sphere','root'] as shape}<option value={shape}>{shape}</option>{/each}
+    </select>
+  </label>
+{/snippet}
 
 {#if !mesh}
   <p>Choose an editable mesh.</p>
@@ -137,15 +150,24 @@
           <div>Vertices {data.members.join(', ')}{data.memberCount>data.members.length?'…':''}</div>
         {/if}
       </div>
-      {#if data.topology}
-        {#if data.customNormals}<p>Custom normals detected. Check surface shading after editing.</p>{/if}
+      {#if !data.topology}<p>Moves and brushes preserve shape key offsets. Topology is locked.</p>{/if}
+      {#if data.customNormals}<p>Custom normals detected. Check surface shading after editing.</p>{/if}
         <div class="row">
           {#each ['X','Y','Z'] as axis,i}
             <label>Δ{axis}<input type="number" step="any" bind:value={delta[i]}/></label>
           {/each}
         </div>
-        <button class="sw-primary" disabled={inactive||!delta.some(Boolean)||!delta.every(v=>valid(v,-100000,100000))}
-          onclick={()=>change('move',{delta})}>Move {element}</button>
+        <label class="check"><input type="checkbox" bind:checked={proportional}/>Proportional editing</label>
+        {#if proportional}
+          <div class="row">
+            <label>Radius<input type="number" min=".000001" step="any" bind:value={influence}/></label>
+            {@render falloffPicker()}
+          </div>
+          <label class="check"><input type="checkbox" bind:checked={connected}/>Connected vertices only</label>
+        {/if}
+        <button class="sw-primary" disabled={inactive||!validDelta||(proportional&&!valid(influence,1e-6,100000))}
+          onclick={()=>change('move',proportional?{delta,radius:influence,connected,falloff}:{delta})}>Move {element}</button>
+      {#if data.topology}
         {#if element==='edge'}
           <button class="sw-btn" disabled={inactive} onclick={()=>change('subdivide')}>Split at midpoint</button>
         {:else if element==='face'}
@@ -155,17 +177,27 @@
               onclick={()=>change('extrude',{amount})}>Extrude face</button>
           </div>
         {/if}
-      {:else}
-        <p>Use Blender for geometry edits on meshes with shape keys.</p>
       {/if}
       {#if element==='vertex'}
-        {#if data.topology}
           <details bind:open={sculpting}>
             <summary>Sculpt brush</summary>
-            <p>Click the mesh to extend the stroke. Use positive strength to raise the surface or negative to indent it. Both values use local units.</p>
+            <div class="row">
+              <label>Brush
+                <select bind:value={mode}>
+                  {#each ['inflate','smooth','pinch','flatten','grab'] as option}<option value={option}>{option}</option>{/each}
+                </select>
+              </label>
+              {@render falloffPicker()}
+            </div>
+            {#if mode==='flatten'}
+              <label>Plane normal<select bind:value={axis}>
+                {#each ['X','Y','Z'] as label,i}<option value={i}>{label}</option>{/each}
+              </select></label>
+            {/if}
+            <p>Click the mesh to extend the stroke. {mode==='inflate'?'Use a signed displacement in local units.':mode==='grab'?'Set the XYZ offset above. Strength scales this offset.':'Strength controls the blend from 0 to 1.'}</p>
             <div class="row">
               <label>Radius<input type="number" min="0.000001" max="10000" step="any" bind:value={brushSize}/></label>
-              <label>Strength<input type="number" min={-brushSize} max={brushSize} step="any" bind:value={strength}/></label>
+              <label>Strength<input type="number" min={-maxStrength} max={maxStrength} step="any" bind:value={strength}/></label>
             </div>
             <div class="row">
               <button class="sw-btn" disabled={inactive||stroke.length>=32||stroke.at(-1)?.index===index}
@@ -177,11 +209,10 @@
             {#if proposed}
               <button class="sw-primary" disabled={inactive} onclick={()=>change('sculpt',brush)}>Apply stroke</button>
             {:else}
-              <button class="sw-btn" disabled={inactive||!stroke.length||!strength||!valid(brushSize,1e-6,10000)||!valid(strength,-brushSize,brushSize)}
+              <button class="sw-btn" disabled={inactive||!stroke.length||!strength||!valid(brushSize,1e-6,10000)||!valid(strength,-maxStrength,maxStrength)||(mode==='grab'&&!validDelta)}
                 onclick={previewStroke}>{previewing?'Calculating…':'Preview stroke'}</button>
             {/if}
           </details>
-        {/if}
         <details>
           <summary>Weight paint</summary>
           {#if data.groups.length}
@@ -206,6 +237,14 @@
         <p>{data.vertices} vertices · {data.edges} edges · {data.faces} faces</p>
         <p>{data.boundary} boundary edges · {data.nonmanifold} other non-manifold edges · {data.loose} isolated vertices</p>
         {#if data.topology}
+          {#if element!=='face'}
+            <div class="row">
+              <label>Bevel width<input type="number" step="any" min=".00000001" bind:value={amount}/></label>
+              <label>Segments<input type="number" step="1" min="1" max="16" bind:value={segments}/></label>
+            </div>
+            <button class="sw-btn" disabled={inactive||!valid(amount,1e-8,10000)||!Number.isInteger(segments)||!valid(segments,1,16)}
+              onclick={()=>change('bevel',{indices:[index],amount,segments})}>Bevel {element}</button>
+          {/if}
           <button class="sw-btn" disabled={inactive} onclick={()=>change('normals')}>Recalculate normals</button>
           <label>Merge distance<input type="number" step="any" min="0.00000001" max="1" bind:value={distance}/></label>
           <p>Weld nearby vertices, dissolve degeneracies, remove isolated vertices and recalculate normals across the mesh.</p>
@@ -227,7 +266,8 @@
   p,label,.values,span{font-size:11px;line-height:1.5;color:var(--sw-muted);margin:0;overflow-wrap:anywhere}
   .values{background:#151922;border-radius:6px;padding:7px}
   strong{font:12px var(--mono);color:#e4edfc}
-  input[type=number]{background:#12151b;color:#eaf1ff;font:12px var(--mono);padding:6px 4px;width:100%;border-radius:5px;border:1px solid var(--sw-line)}
+  select{margin-top:3px;text-transform:capitalize}
+  select,input[type=number]{background:#12151b;color:#eaf1ff;font:12px var(--mono);padding:6px 4px;width:100%;border-radius:5px;border:1px solid var(--sw-line)}
   label input[type=number]{margin-top:3px}
   .check{display:flex;gap:6px;align-items:center}
   .issue{color:#ffb7aa}

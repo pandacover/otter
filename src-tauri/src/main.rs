@@ -98,6 +98,12 @@ async fn dispatch(
                 let project = session::studio_task(&id, guests.map(Vec::as_slice)).await?;
                 if matches!(
                     action.as_str(),
+                    "designs" | "design" | "saveDesign" | "setDesign" | "deleteDesign"
+                ) {
+                    return studio::visuals::designs(project, &id, &action, payload).await;
+                }
+                if matches!(
+                    action.as_str(),
                     "memory" | "saveMemory" | "savePins" | "templates" | "saveTemplates"
                 ) {
                     return studio::memory::call(project, &id, &action, payload).await;
