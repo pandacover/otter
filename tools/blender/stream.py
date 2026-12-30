@@ -23,9 +23,79 @@ def reset():
 
 
 def feedback(actor):
-    """Live Edit can reuse the last sampled lens without moving the stream."""
+    """A private stream takes priority over the observer's automatic view."""
+    default = None
+    if isinstance(actor, dict):
+        actor, default = actor["id"], actor["view"].copy()
     current = _streams.get(actor)
-    return current.options.copy() if current and current.active else None
+    return current.options.copy() if current and current.active else default
+
+
+class Comparison:
+    """One Live Edit transaction. Never update the actor's stream or camera."""
+
+    def __init__(self, folder, items, camera):
+        self.folder = folder
+        self.options = dict(selection={i["name"]: i["uid"] for i in items if i.get("name")},
+                            resolution=512, samples=4, denoise=True, angle="iso",
+                            shading="textured" if any(i.get("tool") == "shader" for i in items) else "solid")
+        if camera:
+            self.options.update(camera)
+        self.automatic = not camera
+        self.surfaces = {}
+        self.bounds = []
+
+    def measure(self):
+        """Save only world-space corners when Cycles renders the materials."""
+        points = view.corners(view.meshes(self.options["selection"]))
+        if len(points):
+            self.bounds.append(points)
+
+    def observer_view(self, actor):
+        # The worker will rebind selections to each copy by name.
+        options = self.options.copy()
+        if self.automatic and self.bounds:
+            options["lens"] = view.comparison_pose(self.bounds)[0]
+        return dict(id=actor, view=options)
+
+    def capture(self, phase, report):
+        options = self.options.copy()
+        if report.get("lens"):
+            options["lens"] = report["lens"]
+        for attempt in range(2):
+            try:
+                if self.automatic and self.options["shading"] == "solid":
+                    # BVH, world vertices and colors are detached from Blender
+                    # IDs. Keep them across geometry changes or file reloads.
+                    self.surfaces[phase] = view.geometry(view.meshes(options["selection"]))
+                    break
+                pixels, meta = view.draw(self.folder, options, [options["angle"]])
+                view.publish(self.folder, pixels, phase + ".png")
+                report.update(lens=meta.get("lens"), frame=meta["frame"], shading=meta["shading"])
+                report[phase] = True
+                break
+            except Exception as exc:
+                if attempt:
+                    report[phase + "Error"] = str(exc)
+                # A deleted target, a rig without meshes or unavailable lighting.
+                options.update(selection={}, shading="solid", angle="iso")
+        if phase == "after" and self.surfaces:
+            self.render_pair(report)
+
+    def render_pair(self, report):
+        try:
+            pose = view.comparison_pose([surface[1] for surface in self.surfaces.values()])
+            report.update(lens=pose[0], frame=bpy.context.scene.frame_current, shading="solid")
+        except Exception as exc:
+            report["previewError"] = str(exc)
+            return
+        for phase, surface in self.surfaces.items():
+            try:
+                pixels = view.solid(surface, pose, self.options["resolution"])
+                view.publish(self.folder, pixels, phase + ".png")
+                report[phase] = True
+            except Exception as exc:
+                report[phase + "Error"] = str(exc)
 
 
 def transfer(cmd):
