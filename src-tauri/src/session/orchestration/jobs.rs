@@ -38,6 +38,45 @@ fn available(s: &Store, t: &Value) -> R<()> {
 
 pub(super) fn submit(s: &mut Store, owner: &str, p: &Value, agent: bool) -> R<Value> {
     let request = bounded(p, "requestId", 96)?;
+    // Every child, including its replay key, commits together. The scheduler
+    // cannot see part of a batch if a later instruction fails validation.
+    let tx = s.db.unchecked_transaction().msg()?;
+    let result = if p["action"] == "create_threads" {
+        let threads = p["threads"]
+            .as_array()
+            .filter(|items| (1..=BATCH_SIZE).contains(&items.len()))
+            .ok_or_else(|| format!("Provide 1 to {BATCH_SIZE} threads per batch."))?;
+        let mut jobs = Vec::with_capacity(threads.len());
+        for (index, item) in threads.iter().enumerate() {
+            let mut intent = item.clone();
+            let fields = intent
+                .as_object_mut()
+                .ok_or("Expected a thread description.")?;
+            fields.insert("action".into(), json!("delegate"));
+            // Include the batch size in replay checks to reject shorter or
+            // longer retries even when all overlapping entries match.
+            fields.insert("batchSize".into(), json!(threads.len()));
+            // Share the first key with single submissions so switching actions
+            // on a retry cannot create another set of jobs.
+            let id = if index == 0 {
+                request.clone()
+            } else {
+                format!("batch:{index}:{request}")
+            };
+            let mut job = submit_one(s, owner, &id, &intent, agent)
+                .map_err(|e| format!("Thread {}: {e}", index + 1))?;
+            job.as_object_mut().unwrap().remove("brief");
+            jobs.push(job);
+        }
+        json!({"jobs":jobs})
+    } else {
+        submit_one(s, owner, &request, p, agent)?
+    };
+    tx.commit().msg()?;
+    Ok(result)
+}
+
+fn submit_one(s: &Store, owner: &str, request: &str, p: &Value, agent: bool) -> R<Value> {
     let brief = bounded(p, "brief", 8000)?;
     let create = p["action"] == "delegate";
     let a = s.thread(owner)?;
@@ -60,10 +99,6 @@ pub(super) fn submit(s: &mut Store, owner: &str, p: &Value, agent: bool) -> R<Va
             return Err("This requestId already belongs to another instruction.".into());
         }
         return view(s, owner, &id, false);
-    }
-    let busy:i64=s.db.query_row("SELECT count(*) FROM team_jobs WHERE owner=? AND (state='pending' OR EXISTS(SELECT 1 FROM runs WHERE runs.id=team_jobs.run AND runs.ended IS NULL))",[owner],|r|r.get(0)).msg()?;
-    if busy >= 16 {
-        return Err("Wait for a specialist to finish first.".into());
     }
     if agent
         && s.db
@@ -122,17 +157,15 @@ pub(super) fn submit(s: &mut Store, owner: &str, p: &Value, agent: bool) -> R<Va
     let id = uid();
     let body = json!({"title":title,"brief":brief,"after":after,"paths":paths,"scope":snapshot(&b),
         "ownerMode":a["permission"],"ownerPlan":a["plan"]==true,"intent":p});
-    let tx = s.db.transaction().msg()?;
     if create {
         // Insert the child and work item together without changing the
         // user's active thread, selection, draft or queue.
-        tx.execute("INSERT INTO threads(id,project_id,title,cwd,model,effort,parent_id,read_only,inherited_read_only,updated,extra) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        s.db.execute("INSERT INTO threads(id,project_id,title,cwd,model,effort,parent_id,read_only,inherited_read_only,updated,extra) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             params![target,a["projectId"].as_str(),title,a["cwd"].as_str(),a["model"].as_str(),a["effort"].as_str(),owner,b["readOnly"]==true,a["readOnly"]==true,now(),
                 json!({"permission":b["permission"],"plan":false}).to_string()]).msg()?;
     }
-    tx.execute("INSERT INTO team_jobs(id,owner,target,request,body,state,updated) VALUES(?,?,?,?,?,'pending',?)",
+    s.db.execute("INSERT INTO team_jobs(id,owner,target,request,body,state,updated) VALUES(?,?,?,?,?,'pending',?)",
         params![id,owner,target,request,body.to_string(),now()]).msg()?;
-    tx.commit().msg()?;
     view(s, owner, &id, false)
 }
 

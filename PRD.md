@@ -128,7 +128,7 @@ At narrow widths, panels become overlays. Returning from an overlay restores foc
 
 | ID | Story | Acceptance condition |
 | --- | --- | --- |
-| Z26 | As a developer, I want several independent runs so work can proceed in parallel. | Display live, queued and waiting tasks together. Enforce a configurable concurrency limit and one active writer per checkout. Stop one run without affecting another. |
+| Z26 | As a developer, I want several independent runs so work can proceed in parallel. | Display live, queued and waiting tasks together. Start independent threads without a global cap. Reserve files for writers that share a checkout. Stop one run without affecting another. |
 | Z27 | As a developer, I want to delegate bounded subtasks so I can separate investigation, implementation and review. | Show parent, scope, permissions, result and outstanding requests for each child. A child cannot acquire broader permissions through delegation. |
 | Z28 | As a developer, I want a side conversation or fork so I can explore alternatives. | Preserve the original draft and history. Identify the fork point and inherited context. Side questions default to read-only. |
 | Z29 | As a developer, I want a measurable goal so Codex can continue across turns. | Display objective, budget, state and available controls. Pause on required approval or depleted budget. Show verification evidence separately from a goal completion claim. |

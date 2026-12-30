@@ -30,7 +30,6 @@
   type Pair = {base:string; results:Side[]}
   let comparison = $state<Pair>()
   let original = $state({text:'',modelA:'',modelB:''})
-  const slots = $derived(data.concurrency - data.threads.filter(t=>isBusy(t.status)).length)
   type Skill = { name: string; description: string; path: string; enabled: boolean }
   type Flow = 'fork' | 'child' | 'compare' | 'set' | 'clear' | 'compact'
   const parent = $derived(data.threads.find((t) => t.id === thread.parentId))
@@ -148,7 +147,7 @@
             {#if item.threadId}
               <button class="z-btn" onclick={()=>open(item.threadId!)}>Open approach {item.side}</button>
             {:else if !item.path}
-              <button class="z-btn" disabled={!ready||slots<1} onclick={()=>execute('compare',item.side)}>Retry {item.side} only</button>
+              <button class="z-btn" disabled={!ready} onclick={()=>execute('compare',item.side)}>Retry {item.side} only</button>
             {:else}
               <button class="z-btn" onclick={showChanges}>Inspect worktrees</button>
             {/if}
@@ -177,8 +176,7 @@
             options={data.models.map(m=>({value:m.model,label:m.displayName||m.model}))}/>
         </div>
         <textarea class="z-field" rows="3" required aria-label="Shared instructions" placeholder="Shared instructions" bind:value={text}></textarea>
-        {#if slots<2}<p role="status">Two free slots are required. Finish other tasks or raise Parallel tasks in Settings.</p>{/if}
-        {@render controls('Start both tasks',!ready||slots<2||!text.trim()||!modelA||!modelB||!base.trim())}
+        {@render controls('Start both tasks',!ready||!text.trim()||!modelA||!modelB||!base.trim())}
       </form>
     {/if}
   </section>

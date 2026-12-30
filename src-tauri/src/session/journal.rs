@@ -4,8 +4,6 @@ use rusqlite::{params, Connection, OptionalExtension};
 pub(super) fn init(db: &Connection) -> R<()> {
     db.execute_batch("
         BEGIN IMMEDIATE;
-        CREATE TABLE IF NOT EXISTS session_settings(id INTEGER PRIMARY KEY, concurrency INTEGER NOT NULL);
-        INSERT OR IGNORE INTO session_settings VALUES(1,2);
         CREATE TABLE IF NOT EXISTS runs(
             id TEXT PRIMARY KEY,thread TEXT REFERENCES threads(id) ON DELETE CASCADE,
             started INTEGER,ended INTEGER,status TEXT,turn TEXT,error TEXT,dispatched INTEGER DEFAULT 0);

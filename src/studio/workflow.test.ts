@@ -50,6 +50,7 @@ function plan(){
 
 it('dispatches each step once and gates a read-only review on matching, approved reports',async()=>{
   const {workflow,scene,data,threads}=plan()
+  threads.push({id:'other',status:'waiting'} as Thread)
   workflow.steps[0].hold=true
   workflow.start(scene,'Warm palette')
   workflow.start(scene,'Warm palette')

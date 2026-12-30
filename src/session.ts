@@ -149,7 +149,6 @@ export interface Snapshot extends Identity {
   activeId?: string | null
   requests: PendingRequest[]
   queue: Queued[]
-  concurrency: number
   seq: number
 }
 export type Hit = {
@@ -168,7 +167,6 @@ export const initial: Snapshot = {
   queue: [],
   models: [],
   connected: false,
-  concurrency: 2,
   seq: 0,
 }
 export const labels: Record<ThreadStatus, string> = {
