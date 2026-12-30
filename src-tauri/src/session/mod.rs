@@ -282,14 +282,6 @@ impl Engine {
             .db(|s| {
                 let mut v = s.action("snapshot", &json!({}))?;
                 v["queue"] = journal::list(&s.db, None)?;
-                v["concurrency"] = json!(s
-                    .db
-                    .query_row(
-                        "SELECT concurrency FROM session_settings WHERE id=1",
-                        [],
-                        |r| r.get::<_, i64>(0)
-                    )
-                    .msg()?);
                 Ok(v)
             })
             .await?;
@@ -412,24 +404,6 @@ pub async fn dispatch(app: AppHandle, _dir: PathBuf, action: String, p: Value) -
                 e.changed(&t);
             }
             Ok(v)
-        }
-        "concurrency" => {
-            let live = e.live.lock().await;
-            if e.reserved.load(Ordering::Acquire) != 0 {
-                return Err("Wait for comparison setup before changing parallel tasks.".into());
-            }
-            let n = p["limit"]
-                .as_i64()
-                .filter(|n| (1..=5).contains(n))
-                .ok_or("Choose a limit from 1 to 5.")?;
-            e.db(move |s| {
-                s.db.execute("UPDATE session_settings SET concurrency=?", [n])
-                    .msg()
-            })
-            .await?;
-            drop(live);
-            e.changed("");
-            Ok(json!(n))
         }
         "previewAttachment" => {
             let result = e.db(move |s| attachments::preview(s, &p)).await?;

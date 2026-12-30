@@ -1,6 +1,52 @@
 use super::*;
 
 #[test]
+fn parallel_batches_commit_atomically_and_retries_keep_the_same_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Store::open(dir.path()).unwrap();
+    journal::init(&s.db).unwrap();
+    let project = s.action("project", &json!({"cwd":dir.path()})).unwrap();
+    let parent = s
+        .action("create", &json!({"projectId":project["id"]}))
+        .unwrap();
+    let owner = key(&parent, "id").unwrap();
+    let mut batch = json!({"action":"create_threads","requestId":"study",
+        "threads":(0..20).map(|i|json!({"title":format!("Study {i}"),"brief":"Review changes."})).collect::<Vec<_>>()});
+    batch["threads"][19]["brief"] = json!("");
+    assert!(submit(&mut s, &owner, &batch, true).is_err());
+    assert!(directory(&s, &owner, &json!({})).unwrap().0.is_empty());
+
+    batch["threads"][19]["brief"] = json!("Check the summary.");
+    let first = submit(&mut s, &owner, &batch, true).unwrap();
+    let ids: Vec<_> = first["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| j["id"].clone())
+        .collect();
+    assert_eq!(ids.len(), 20);
+    assert_eq!(submit(&mut s, &owner, &batch, true).unwrap(), first);
+    batch["threads"].as_array_mut().unwrap().pop();
+    assert!(submit(&mut s, &owner, &batch, true).is_err());
+    let review = json!({"action":"create_threads","requestId":"review",
+        "threads":[{"title":"Review","brief":"Combine findings.","after":ids}]});
+    let second = submit(&mut s, &owner, &review, true).unwrap();
+    assert!(prepare(&s, &key(&second["jobs"][0], "id").unwrap())
+        .unwrap()
+        .is_null());
+    assert_eq!(
+        board(&s, &owner, None).unwrap()["jobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        21
+    );
+    batch["threads"] = json!(vec![batch["threads"][0].clone(); 21]);
+    batch["requestId"] = json!("oversized");
+    assert!(submit(&mut s, &owner, &batch, true).is_err());
+}
+
+#[test]
 fn dispatch_survives_restart_without_replaying_or_bypassing_dependencies() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = Store::open(dir.path()).unwrap();

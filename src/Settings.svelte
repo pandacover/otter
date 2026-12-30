@@ -197,14 +197,6 @@
         <b>Usage</b>
         <Usage usage={data.threads.find(t=>t.id===active)?.usage} limits={data.rateLimits}/>
       </section>
-      <div class="z-flex">
-        <div class="z-fill"><b>Parallel tasks</b><div class="z-mute">Tasks can share a checkout. Native edits reserve individual files.</div></div>
-        <div class="limit">
-          <Picker label="Parallel tasks" value={data.concurrency} disabled={!!busy}
-            options={[1,2,3,4,5].map(n=>({value:n,label:String(n)}))}
-            onchange={limit=>run('concurrency',async()=>{await call('session','concurrency',{limit});await refresh()})}/>
-        </div>
-      </div>
     {:else if page==='Workspace'}
       <section class="z-flex">
         <div class="z-fill"><b>Open files in</b>
@@ -326,7 +318,6 @@ Codex {data.version||'version unavailable'}
   .details :global(.z-mute) {margin-top:3px}
   .z-flex {flex-wrap:wrap}
   .details .z-flex:not(.binding) {gap:14px}
-  .limit {width:78px}
   .theme {width:min(156px,100%)}
   .sample {background:var(--panel); padding:18px; margin:15px 0 0; border-radius:10px}
   .details > :is(section,.z-flex):has(+ :is(section,.z-flex)) {margin-bottom:0;border-bottom-left-radius:0;border-bottom-right-radius:0}

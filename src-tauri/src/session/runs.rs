@@ -99,25 +99,16 @@ pub(super) fn verify_scope(session: &Value, thread: &Value) -> R<()> {
 
 impl Engine {
     pub(super) async fn send(&'static self, p: Value, queued: bool) -> R<Value> {
-        self.admit(p, queued, None).await
-    }
-
-    pub(super) async fn admit(
-        &'static self,
-        p: Value,
-        queued: bool,
-        reservation: Option<compare::Slot>,
-    ) -> R<Value> {
-        self.admit_inner(p, queued, reservation, None, None).await
+        self.admit_inner(p, queued, None, None).await
     }
 
     pub(super) async fn resume_turn(&'static self, thread: String, prior: String) -> R<Value> {
-        self.admit_inner(json!({"threadId":thread}), false, None, None, Some(prior))
+        self.admit_inner(json!({"threadId":thread}), false, None, Some(prior))
             .await
     }
 
     pub(super) async fn dispatch_job(&'static self, job: String, target: String) -> R<Value> {
-        self.admit_inner(json!({"threadId":target}), false, None, Some(job), None)
+        self.admit_inner(json!({"threadId":target}), false, Some(job), None)
             .await
     }
 
@@ -125,7 +116,6 @@ impl Engine {
         &'static self,
         mut p: Value,
         queued: bool,
-        reservation: Option<compare::Slot>,
         job: Option<String>,
         resume: Option<String>,
     ) -> R<Value> {
@@ -140,8 +130,6 @@ impl Engine {
                 return Ok(Value::Null);
             }
         }
-        // Convert our reservation to an active run under the same lock.
-        drop(reservation);
         let thread = self.thread(&t).await?;
         if thread["archived"] == true {
             return Err("Restore this task before sending a message.".into());
@@ -248,24 +236,9 @@ impl Engine {
         let run = uid();
         let read_only = thread["readOnly"] == true;
         let cwd = key(&thread, "cwd")?;
-        let (body, r, c, n) = (
-            p.clone(),
-            run.clone(),
-            cwd.clone(),
-            live.len() + self.reserved.load(Ordering::Acquire),
-        );
+        let (body, r, c) = (p.clone(), run.clone(), cwd.clone());
         let (lease, message) = self
             .db(move |s| {
-                let max =
-                    s.db.query_row(
-                        "SELECT concurrency FROM session_settings WHERE id=1",
-                        [],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .msg()?;
-                if n as i64 >= max {
-                    return Err("Concurrency limit reached. Wait for another run to finish.".into());
-                }
                 let path = Path::new(&c);
                 if !path.is_dir() {
                     return Err("Workspace missing. Update the project folder.".into());
@@ -324,7 +297,7 @@ impl Engine {
         self.emit(json!({"kind":"message","threadId":t,"message":message}));
         self.changed(&t);
         // The actual dispatch outlives cancellation of the Tauri command.
-        tauri::async_runtime::spawn(async move {
+        let start = tauri::async_runtime::spawn(async move {
             let result = self.start(&t, &run, thread, p).await;
             if let Err(ref err) = result {
                 let state = {
@@ -346,9 +319,13 @@ impl Engine {
                 self.finish(&t, &run, state, Some(err.clone())).await?;
             }
             result
-        })
-        .await
-        .msg()?
+        });
+        // Team jobs are already bound to a durable run. Preserve admission
+        // order for file reservations while provider startup runs in parallel.
+        if job.is_some() {
+            return Ok(Value::Null);
+        }
+        start.await.msg()?
     }
 
     async fn start(&'static self, t: &str, run: &str, thread: Value, p: Value) -> R<Value> {

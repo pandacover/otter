@@ -19,7 +19,7 @@ for limitations on external tools and undeclared writes.
 ## Plan a review
 
 1. Delegate two independent tasks, such as implementation and a read-only
-   investigation of edge cases. They can work in parallel when slots are free.
+   investigation of edge cases. They can start together.
 2. Create a reviewer and choose both tasks under **Wait for handoffs**.
    The reviewer receives their results once both runs finish successfully.
 3. Expand a task to read the brief, output paths, handoff and blockers. Open
@@ -28,10 +28,14 @@ for limitations on external tools and undeclared writes.
 4. **Pause dispatch** holds future work. Cancel queued jobs individually.
    Stop active work from its own thread.
 
-The dashboard shows up to 64 jobs, with open work first. Existing task
-history remains accessible in its own thread. At most 16 jobs may be open
-per coordinator. The normal concurrency limit includes the coordinator
-itself. With a single slot, end its turn so the children can start.
+The dashboard shows every open job first and fills any remaining space
+up to 64 entries with recent jobs. Full history stays in each thread.
+
+Zero has no global run limit or per-coordinator job limit. A coordinator
+can keep working while its specialists run. Approvals in one thread leave
+other threads free to start. Each thread runs one turn at a time. Dependencies,
+conflicting file reservations and paused dispatch can still delay a job.
+Provider rate limits and available system resources still apply.
 
 ## Access
 
@@ -60,9 +64,10 @@ live provider session. Use the returned IDs when referring to tasks and jobs.
 | `list` | Find threads and current turn IDs, plus your own jobs. Filter by title, project or ID with `query`. Use `limit` (default 40, maximum 100) and pass `nextBefore` as `before` to continue. |
 | `read` | Give a `targetId`, optionally `query`, `limit` and an exclusive `before` sequence. Continue with `nextBefore`. |
 | `delegate` | Give `title`, `brief`, `requestId`, optional prerequisite job IDs in `after`, and `readOnly: false` with `paths` for a writer. |
+| `create_threads` | Give a `requestId` and `threads` with 1–20 entries. Each entry takes the same arguments as `delegate`, except `requestId`. The response lists `jobs` in input order. Submit more batches while earlier jobs are running. |
 | `send` | Give `targetId`, `brief`, `requestId`, optional `after` and a writer's `paths`. The target must be idle with no draft or pending queue. |
 | `steer` | Give `targetId`, current `turnId`, `requestId` and `brief`. Check the thread if delivery is uncertain. |
-| `wait` | Subscribe to state changes for `jobIds` or `targetIds` for up to 25 seconds per request. Check `timedOut` and the returned states. |
+| `wait` | Subscribe to state changes for `jobIds` or `targetIds` for up to 25 seconds per request. Check `timedOut` and the returned states. Wait again only on unfinished jobs. |
 | `result` | Give a `jobId` to retrieve the handoff for the exact run. |
 
 Use a fresh request ID for each intent. Retrying an identical delegation or
@@ -79,7 +84,7 @@ prevents automatic handoff. Inspect the issue and create a revised task.
 
 ## Recovery
 
-The session database records the job and child in one transaction. Dispatch
+Zero saves each submission in one transaction. If any batch entry fails validation, the entire batch rolls back. Dispatch
 links the job to its run in the same transaction as the outgoing message.
 After restart, unsent jobs wait for **Resume**. An interrupted run requiring
 review is never automatically replayed. Check the actual outcome before

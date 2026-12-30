@@ -261,7 +261,7 @@
             {#each jobs as job (job.id)}
               <label class="z-flex">
                 <input type="checkbox" bind:group={after} value={job.id}
-                  disabled={pending || !after.includes(job.id) && (after.length>=16 || byId.get(job.threadId)?.archived || !['pending','running','completed'].includes(job.status))}/>
+                  disabled={pending || !after.includes(job.id) && (byId.get(job.threadId)?.archived || !['pending','running','completed'].includes(job.status))}/>
                 <span class="z-fill">{job.title}</span>
                 <small>{job.status}</small>
               </label>
@@ -269,7 +269,7 @@
           </fieldset>
         {/if}
         <div class="z-flex">
-          <small class="z-fill">{report.paused?'Dispatch paused':after.length?'Runs after selected tasks succeed':'Runs when a slot is available'}</small>
+          <small class="z-fill">{report.paused?'Dispatch paused':after.length?'Runs after selected tasks succeed':'Starts when ready'}</small>
           <button class="z-primary" disabled={locked || !title.trim() || !brief.trim() || (write && canEdit && (!files.length || files.length>16))}
             onclick={delegate}><Send size={14}/>{pending?'Adding…':'Delegate'}</button>
         </div>

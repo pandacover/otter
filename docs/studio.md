@@ -541,8 +541,9 @@ Independent processes must opt in. Zero cannot observe arbitrary Python code.
 In **Collaboration and history**, choose **New specialist** and **Create for
 workflow**, or add an already linked specialist. Each guest gets one step.
 Choose earlier steps as prerequisites and add approval gates as needed.
-**Start workflow** launches independent turns up to the session concurrency
-limit. Each dependent turn receives a bounded handoff from its prerequisites.
+**Start workflow** launches independent turns together, even while unrelated
+tasks are busy or waiting for approval. Each dependent turn receives a bounded
+handoff from its prerequisites.
 A reviewer uses a read-only task and requires approval of its report.
 Approving a report leaves any pending scene proposals for separate review.
 

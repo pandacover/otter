@@ -174,8 +174,7 @@ export class Workflow {
     const occupied=new Set(snapshot.threads.filter(t=>isBusy(t.status)||t.checkpointPending).map(t=>t.id))
     for(const step of this.steps)if(underway(step))occupied.add(step.task)
     for(const s of this.steps){
-      if(occupied.size>=snapshot.concurrency)break
-      if(s.stage!=='planned'||!s.after.every(id=>this.steps.some(p=>p.task===id&&p.stage==='done')))continue
+      if(occupied.has(s.task)||s.stage!=='planned'||!s.after.every(id=>this.steps.some(p=>p.task===id&&p.stage==='done')))continue
       occupied.add(s.task)
       void this.send(s)
     }
