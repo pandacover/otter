@@ -1,13 +1,18 @@
 """One private viewport per Studio actor. Driven only by the Blender bridge timer."""
 import math
 import time
-from collections import OrderedDict, deque
+from collections import OrderedDict, deque, namedtuple
+from copy import deepcopy
+from uuid import uuid4
 
 import bpy
 
 analyze = None
 view = None  # Injected by bridge.helper, never imported from the user's Python path.
 _streams = OrderedDict()
+_cameras = {}  # Per actor, None is the last published view and strings are saved sets.
+_picks = {}    # Only pixels from the actor's most recent published observation.
+_Published = namedtuple("_Published", "pixels tiles")
 _session = None
 _generation = 0
 director_view = None
@@ -21,6 +26,8 @@ ANGLES = ["front", "right", "back", "left", "top", "iso"]
 def reset():
     global _session, director_view, _following
     _streams.clear()
+    _cameras.clear()
+    _picks.clear()
     _session = director_view = _following = None
 
 
@@ -93,11 +100,46 @@ def rebind(expected, previous):
     return {name: found[name] for name in expected}
 
 
+def _views(options):
+    return options.get("views") or [options]
+
+
+def _bindings(options):
+    return [identities(tile["selection"]) for tile in _views(options)]
+
+
+def _rebind(options, bindings):
+    for tile, expected in zip(_views(options), bindings):
+        tile["selection"] = rebind(expected, tile["selection"])
+    if "views" in options:
+        options["selection"] = options["views"][0]["selection"]
+
+
+class _Camera:
+    """Store no Blender references. A missing target can return on rollback."""
+
+    def __init__(self, options):
+        self.options = options
+        self.targets = _bindings(options)
+        self.error = None
+
+    def refresh(self):
+        try:
+            _rebind(self.options, self.targets)
+            self.error = None
+        except ValueError as exc:
+            self.error = str(exc)
+
+
 def invalidate(folder):
     """Keep private framing across a logical edit. No sample predates the edit."""
     global _session
     scene = bpy.context.scene
-    _session = (str(folder), scene.session_uid, bpy.context.view_layer.as_pointer())
+    _session = (str(folder), *_current_scene())
+    _picks.clear()
+    for cameras in _cameras.values():
+        for camera in set(cameras.values()):
+            camera.refresh()
     for current in _streams.values():
         current.buffer.clear()
         current.due = 0.
@@ -120,32 +162,134 @@ def invalidate(folder):
             options["frame"] = min(hi, max(lo, options["frame"]))
 
 
-def feedback(actor):
-    """A private stream takes priority over the observer's automatic view."""
+def feedback(actor, request=None):
+    """Return a detached camera for an edit or the observer's two snapshots."""
     default = None
     if isinstance(actor, dict):
-        actor, default = actor["id"], actor["view"].copy()
-    current = _streams.get(actor)
-    return current.options.copy() if current and current.active else default
+        actor, default = actor["id"], actor["view"]
+    if request is not None and not isinstance(request, dict):
+        raise ValueError("Choose a feedback set or shading.")
+    request = request or {}
+    name = request.get("set")
+    if name is not None and (not isinstance(name, str) or not name):
+        raise ValueError("Choose a named view set.")
+    saved = _cameras.get(actor, {}).get(name)
+    if name is not None and not saved:
+        raise ValueError(f"No private view set named {name!r}.")
+    if name is not None or default is None:
+        if saved and not saved.error:
+            default = saved.options
+        elif name is not None:
+            raise ValueError(saved.error)
+        else:
+            current = _streams.get(actor)
+            if current and current.active:
+                default = current.options
+    options = deepcopy(default)
+    if "shading" in request:
+        shading = request["shading"]
+        if shading not in ("solid", "lit"):
+            raise ValueError("Choose solid or lit feedback.")
+        options = options or {}
+        for tile in _views(options):
+            tile["shading"] = shading
+        options["shading"] = shading
+    return options
+
+
+def _current_scene():
+    return (bpy.context.scene.session_uid, bpy.context.view_layer.as_pointer())
+
+
+def rendered(actor, view_id):
+    """Resolve a published orthographic tile only in the scene that drew it."""
+    batch = _picks.get(actor)
+    if not batch or view_id not in batch.tiles or not _session or _session[1:] != _current_scene():
+        raise ValueError("View is stale or unavailable. Request a fresh private view.")
+    options, pixels = batch.tiles[view_id]
+    return deepcopy(options), pixels.copy()
+
+
+def _freeze(options, info):
+    """Use the evaluated frame and world-space lens, including the actual orbit."""
+    options["frame"] = info["frame"]
+    if info.get("lens"):
+        lens = info["lens"]
+        options.update(lens=lens, angle=lens["angle"], orbit=lens["orbit"])
+    if "lights" in info:
+        options["lights"] = info["lights"]
+    return options
+
+
+def _tile_info(tile, index, columns, size):
+    row, col = divmod(index, columns)
+    width = min(size, tile["resolution"])
+    margin = (size - width) // 2
+    return dict(name=tile.get("name"), angle=tile["angle"], lens=tile["lens"],
+                selection=list(tile["selection"]), lights=tile.get("lights"), frame=tile["frame"],
+                shading=tile["shading"], resolution=tile["resolution"], samples=tile.get("samples"),
+                denoise=tile.get("denoise"), x=col*size + margin, y=row*size + margin,
+                width=width, height=width)
+
+
+def _feedback_info(options):
+    """Describe the cameras alone. Published pixel handles expire at the edit."""
+    info = {k: options[k] for k in ("lens", "frame", "shading", "lights", "set") if k in options}
+    if "views" in options:
+        tiles = options["views"]
+        columns = math.ceil(math.sqrt(len(tiles)))
+        size = max(tile["resolution"] for tile in tiles)
+        info.update(angles=[tile["angle"] for tile in tiles], lenses=[tile["lens"] for tile in tiles],
+                    columns=columns, tileResolution=size,
+                    views=[_tile_info(tile, i, columns, size) for i, tile in enumerate(tiles)])
+    return info
+
+
+def _draw_views(folder, options):
+    """Render each private camera in its own frame and compose one sheet."""
+    if "views" not in options:
+        pixels, info = view.draw(folder, options, [options["angle"]])
+        _freeze(options, info)
+        return pixels, info
+
+    images = []
+    for tile in options["views"]:
+        pixels, meta = view.draw(folder, tile, [tile["angle"]])
+        _freeze(tile, meta)
+        if not images:
+            info = meta.copy()
+        images.append(pixels)
+    options.update(options["views"][0])
+    info.update(_feedback_info(options))
+    return view.sheet(images, info["columns"]), info
+
+
+def draw_feedback(folder, options):
+    """Draw on an observer copy. Only names, not Blender IDs, cross processes."""
+    objects = bpy.context.view_layer.objects
+    for tile in _views(options):
+        tile["selection"] = {name: objects[name].session_uid for name in tile["selection"]}
+    return _draw_views(folder, options)
 
 
 class Comparison:
     """One Live Edit transaction. Never update the actor's stream or camera."""
 
-    def __init__(self, folder, items, camera):
+    def __init__(self, folder, items, camera, actor=None):
         self.folder = folder
+        self.actor = actor
         self.options = dict(selection={i["name"]: i["uid"] for i in items if i.get("name")},
                             resolution=512, samples=4, denoise=True, angle="iso",
                             shading="textured" if any(i.get("tool") == "shader" for i in items) else "solid")
+        self.automatic = not camera or camera.keys() == {"shading"}
         if camera:
             self.options.update(camera)
-        else:
+        if self.automatic:
             self.options["frame"] = target_frame(items)
             angle = items[-1].get("angle")
             if angle in view.DIRECTIONS:
                 self.options["angle"] = angle
-        self.targets = identities(self.options["selection"])
-        self.automatic = not camera
+        self.targets = _bindings(self.options)
         self.surfaces = {}
         self.bounds = []
 
@@ -161,39 +305,36 @@ class Comparison:
 
     def observer_view(self, actor):
         # The worker will rebind selections to each copy by name.
-        options = self.options.copy()
+        options = deepcopy(self.options)
         if self.automatic and self.bounds:
             options["lens"] = view.comparison_pose(self.bounds, options["angle"])[0]
         return dict(id=actor, view=options)
 
+    def _pixels(self, phase):
+        if phase == "before" and bpy.app.background and self.actor in _picks:
+            last = _cameras[self.actor][None]
+            if _session == (str(self.folder), *_current_scene()) and self.options == last.options:
+                return _picks[self.actor].pixels
+        return _draw_views(self.folder, self.options)[0]
+
     def capture(self, phase, report):
-        if phase == "after":
-            try:
-                self.options["selection"] = rebind(self.targets, self.options["selection"])
-            except ValueError as exc:
-                report["afterError"] = str(exc)
-                return
-        options = self.options.copy()
-        if report.get("lens"):
-            options["lens"] = report["lens"]
-        for attempt in range(2):
-            try:
-                if self.automatic and self.options["shading"] == "solid":
-                    # BVH, world vertices and colors are detached from Blender
-                    # IDs. Keep them across geometry changes or file reloads.
-                    with view.at_frame(options.get("frame")):
-                        self.surfaces[phase] = view.geometry(view.meshes(options["selection"]))
-                    break
-                pixels, meta = view.draw(self.folder, options, [options["angle"]])
+        try:
+            if phase == "after":
+                _rebind(self.options, self.targets)
+            if self.automatic and self.options["shading"] == "solid":
+                # Detached data lets both images use the union of the original
+                # and edited geometry without changing the user's timeline.
+                with view.at_frame(self.options.get("frame")):
+                    self.surfaces[phase] = view.geometry(view.meshes(self.options["selection"]))
+            else:
+                pixels = self._pixels(phase)
                 view.publish(self.folder, pixels, phase + ".png")
-                report.update(lens=meta.get("lens"), frame=meta["frame"], shading=meta["shading"])
+                report.update(_feedback_info(self.options))
                 report[phase] = True
-                break
-            except Exception as exc:
-                if attempt:
-                    report[phase + "Error"] = str(exc)
-                # A deleted target, a rig without meshes or unavailable lighting.
-                options.update(selection={}, shading="solid", angle="iso")
+        except Exception as exc:
+            # A failed preview must neither abort the edit nor substitute a
+            # differently framed or lit camera for one side of a comparison.
+            report[phase + "Error"] = str(exc)
         if phase == "after" and self.surfaces:
             self.render_pair(report)
 
@@ -231,16 +372,17 @@ def transfer(cmd):
 def prune(actors):
     """Drop cached images as soon as their actors leave this session."""
     global director_view, _following
-    for actor in list(_streams):
-        if actor != "You" and actor not in actors:
-            del _streams[actor]
+    for cache in (_streams, _cameras, _picks):
+        for actor in list(cache):
+            if actor != "You" and actor not in actors:
+                del cache[actor]
     if director_view and director_view["actor"] not in actors:
         director_view = _following = None
 
 
 def session(folder):
     global _session
-    key = (str(folder), bpy.context.scene.session_uid, bpy.context.view_layer.as_pointer())
+    key = (str(folder), *_current_scene())
     if _session != key:
         reset()
         _session = key
@@ -300,11 +442,12 @@ def settings(cmd, params, previous, streaming, sheet):
     if (sheet or angle != base.get("angle") or selection != base.get("selection")
             or any(k in params for k in ("pan", "orbit", "zoom")) or params.get("refit") is True):
         frozen = None
-    if "lens" in params and params["lens"] is not None:
-        if sheet:
-            raise ValueError("A fixed lens is for a single angle.")
+    if params.get("lens") is not None:
         frozen = lens(params["lens"])
-        angle = frozen["angle"]
+        angle = cmd.get("angle") or params.get("angle") or frozen["angle"]
+        frozen["angle"] = angle
+        if "orbit" in params:
+            frozen["orbit"] = vector(params["orbit"], "orbit", 3600)
     camera = angle == "camera" and not sheet
     shading = params.get("shading", base.get("shading", "solid"))
     if shading == "rendered":
@@ -335,14 +478,20 @@ def settings(cmd, params, previous, streaming, sheet):
         frame = params.get("frame", base.get("frame"))
     if frame is None and loop:
         frame = first
+    elif frame is None and bpy.app.background:
+        # Saved lenses and picks use integer frames even on a fractional playhead.
+        frame = scene.frame_current
     if loop and "frame" not in params and cmd.get("frame") is None and not first <= frame <= end:
         frame = first
     if frame is not None:
         number(frame, "frame", first if loop else scene.frame_start, end if loop else scene.frame_end, True)
     if not bpy.app.background and (loop or frame not in (None, scene.frame_current) or shading != "solid"):
         raise ValueError("Use a background Blender session for playback, independent frame sampling or Cycles.")
+    sources = params.get("lights", base.get("lights"))
+    if sources is not None:
+        sources = [obj.name for obj in view.lights(sources)]
     return dict(angle=angle, selection=selection, lens=frozen, resolution=size, shading=shading,
-                frame=frame, loop=loop, start=first, end=end, denoise=denoise,
+                frame=frame, loop=loop, start=first, end=end, denoise=denoise, lights=sources,
                 monitor=params.get("monitor", base.get("monitor", False)),
                 samples=number(params.get("samples", base.get("samples", 2 if streaming else 12)),
                                "samples", 1, 64, True),
@@ -352,6 +501,82 @@ def settings(cmd, params, previous, streaming, sheet):
                 pan=vector(params.get("pan", base.get("pan", [0, 0])), "pan", 10),
                 orbit=vector(params.get("orbit", base.get("orbit", [0, 0])), "orbit", 3600),
                 zoom=number(params.get("zoom", base.get("zoom", 1)), "zoom", .02, 100))
+
+
+def _named(actor, cmd, params):
+    name = params.get("set")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Give the private view set a name.")
+    if "views" not in params:
+        return feedback(actor, {"set": name})
+    specs = params["views"]
+    if not isinstance(specs, list) or not 1 <= len(specs) <= 8:
+        raise ValueError("Choose 1–8 named orthographic views.")
+    maximum = 2048 // math.ceil(math.sqrt(len(specs)))
+    tiles = []
+    for spec in specs:
+        if not isinstance(spec, dict) or not isinstance(spec.get("name"), str) or not spec["name"].strip():
+            raise ValueError("Give each view a name.")
+        # A tile's name labels the camera. Only the command name is an object.
+        local = dict(cmd, angle=spec.get("angle", cmd.get("angle")), frame=spec.get("frame", cmd.get("frame")))
+        values = dict(params, **spec)
+        if "orbit" in values and not values.get("lens") and not values.get("angle"):
+            values["angle"] = "front"
+        tile = settings(local, values, None, False, True)
+        if tile["angle"] == "camera":
+            raise ValueError("Named sets use orthographic views.")
+        tile.update(name=spec["name"], resolution=min(maximum, tile["resolution"]))
+        tiles.append(tile)
+    return dict(tiles[0], views=tiles, set=name)
+
+
+def _remember(actor, options, pixels, info, source=None):
+    """Commit cameras and pick handles only after a successful publication."""
+    if source:
+        samples = list(source.buffer)[-len(info["frames"]):]
+        tiles = [_freeze(source.options.copy(), sample) for _, sample in samples]
+        options = tiles[-1]  # For a playback strip, compare at the last observed time.
+        columns = len(tiles)
+    elif "views" in options:
+        tiles = options["views"]
+        columns = info["columns"]
+    elif "lenses" in info:
+        tiles = [_freeze(options.copy(), dict(info, lens=lens)) for lens in info["lenses"]]
+        options = dict(tiles[0], views=tiles)
+        columns = info["columns"]
+    else:
+        tiles = [_freeze(options, info)]
+        columns = 1
+
+    cameras = _cameras.setdefault(actor, {})
+    cameras[None] = _Camera(options)
+    if "set" in options:
+        cameras[options["set"]] = cameras[None]
+    if not tiles[0].get("lens"):
+        _picks.pop(actor, None)
+        return  # The scene camera has no orthographic picking lens.
+    picks = {}
+    size = pixels.shape[1] // columns
+    details = []
+    for i, tile in enumerate(tiles):
+        detail = _tile_info(tile, i, columns, size)
+        if source:
+            image = samples[i][0]  # Preserve full resolution even for a reduced strip.
+        else:
+            x, y, side = detail["x"], detail["y"], tile["resolution"]
+            image = pixels[y:y+side, x:x+side, :3 if tile["shading"] == "solid" else 4]
+        handle = uuid4().hex
+        picks[handle] = (tile, image)
+        detail["viewId"] = handle
+        details.append(detail)
+    # Share the original NumPy backing with the tiles. For a playback strip
+    # the comparison camera is only the last observed sample.
+    _picks[actor] = _Published(samples[-1][0] if source else pixels, picks)
+    info["viewIds"] = list(picks)
+    if len(tiles) == 1:
+        info.update(viewId=details[0]["viewId"], resolution=size)
+    if len(tiles) > 1 or "views" in options:
+        info.update(views=details, columns=columns, tileResolution=size)
 
 
 class Stream:
@@ -478,10 +703,14 @@ def observe(folder, cmd):
         candidate.sample(folder)
         pixels, info = candidate.read(1)
         view.publish(folder, pixels)
+        _remember(actor, options, pixels, info, candidate)
         _streams[actor] = candidate
         _streams.move_to_end(actor)
         direct(actor, candidate.options, info, follow=True)
         return dict(info, actor=actor, action=action, image=True, width=pixels.shape[1], height=pixels.shape[0])
+    elif action in ("view", "snapshot", "angles") and ("set" in params or "views" in params):
+        options = _named(actor, cmd, params)
+        pixels, info = _draw_views(folder, options)
     elif action in ("view", "snapshot", "angles"):
         multi = action == "angles" or bool(params.get("angles"))
         options = settings(cmd, params, current, False, multi)
@@ -499,6 +728,10 @@ def observe(folder, cmd):
     else:
         raise ValueError("Choose stream start, configure, read, stop, snapshot or angles.")
     view.publish(folder, pixels)
-    direct(actor, current.options if action in ("read", "stop") else options, info,
-           follow=action == "read" and current.active)
+    source = current if action in ("read", "stop") else None
+    if source:
+        options = source.options
+    if cmd.get("op") != "reference":
+        _remember(actor, options, pixels, info, source)
+    direct(actor, options, info, follow=action == "read" and current.active)
     return dict(info, actor=actor, action=action, image=True, width=pixels.shape[1], height=pixels.shape[0])

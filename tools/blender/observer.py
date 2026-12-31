@@ -21,6 +21,7 @@ class Observer:
         self.process = None
         self.pending = None
         self.streams = set()
+        self.views = set()
         self.dirty = True
         self.generation = 0
 
@@ -30,12 +31,17 @@ class Observer:
             self.process.terminate()
         self.process = self.pending = None
         self.streams.clear()
+        self.views.clear()
         self.dirty = True
 
     def prune(self, actors):
         self.streams.intersection_update(actors | {"You"})
+        self.views.intersection_update(actors | {"You"})
         if self.process:
             write(self.folder / "observer-members.json", list(actors))
+
+    def owns(self, actor):
+        return actor in self.streams or actor in self.views
 
     def needs_copy(self, cmd):
         op, params = cmd["op"], cmd.get("params") or {}
@@ -45,10 +51,12 @@ class Observer:
             return bool(cmd.get("frames"))
         if op not in ("stream", "view"):
             return False
+        if self.owns(cmd["actor"]) or "set" in params or "views" in params:
+            return True
         if op == "stream":
             # Cheap, current-frame streams follow the actual desktop scene
             # directly. Rendering and private playback use the background copy.
-            if (cmd["actor"] in self.streams or params.get("resolution", 256) > 384
+            if (params.get("resolution", 256) > 384
                     or params.get("monitor") or params.get("action") == "configure"):
                 return True
         return (cmd.get("angle", params.get("angle")) == "camera"
@@ -83,6 +91,8 @@ class Observer:
             path.unlink()
             if reply["id"] == cmd["id"]:
                 self.pending = None
+                if cmd["op"] == "view" and not reply.get("error"):
+                    self.views.add(cmd["actor"])
                 if cmd["op"] == "stream" and not reply.get("error"):
                     if reply["result"].get("active"):
                         self.streams.add(cmd["actor"])
@@ -105,20 +115,17 @@ def module(folder, name):
 def feedback(folder, stream, cmd):
     # Both renders run on the observer's private frame. Rebind by name because
     # Blender assigns new session IDs every time a snapshot is opened.
-    options = stream.feedback(cmd["actor"]) or dict(
+    options = stream.feedback(cmd["actor"], cmd.get("feedback")) or dict(
         selection=cmd["targets"], angle="iso", shading="textured", samples=4, resolution=512, denoise=True)
-    targets = list(options["selection"])
     result = cmd["report"]
     for phase, file in (("before", "feedback-source.blend"), ("after", f"observer-{cmd['generation'] % 2}.blend")):
         if "FINISHED" not in bpy.ops.wm.open_mainfile(filepath=str(folder / file), load_ui=False, use_scripts=False):
             raise ValueError("Could not open a comparison snapshot.")
-        objects = bpy.context.view_layer.objects
-        options["selection"] = {name:objects[name].session_uid for name in targets if name in objects}
-        pixels, meta = stream.view.draw(folder, options, [options["angle"]])
-        stream.view.publish(folder, pixels)
-        (folder / "view.png").replace(folder / f"{phase}.png")
-        options["lens"] = meta.get("lens")
-        result.update(frame=meta["frame"], shading=meta["shading"], lens=options["lens"])
+        pixels, meta = stream.draw_feedback(folder, options)
+        stream.view.publish(folder, pixels, phase + ".png")
+        for key in ("lens", "frame", "shading", "lights", "set", "views", "angles", "lenses", "columns", "tileResolution"):
+            if key in meta:
+                result[key] = meta[key]
         result[phase] = True
     return result
 
@@ -126,6 +133,10 @@ def feedback(folder, stream, cmd):
 def background(folder):
     stream = module(folder, "stream")
     stream.view = module(folder, "view")
+    picking = module(folder, "picking")
+    picking.view = stream.view
+    modeling = module(folder, "modeling")
+    operations = module(folder, "operations")
     stream.analyze = lambda folder, cmd: module(folder, "motion").analyze(folder, cmd)
     generation = None
     request = folder / "observer.json"
@@ -146,29 +157,17 @@ def background(folder):
                 if generation != cmd["generation"]:
                     # A manual edit invalidated the copy. Rebind selections by
                     # original name because session_uids are process-local.
-                    active = {actor: stream.feedback(actor) for actor in list(stream._streams)}
                     path = folder / f"observer-{cmd['generation'] % 2}.blend"
                     if cmd["op"] != "feedback" and "FINISHED" not in bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False, use_scripts=False):
                         raise ValueError("The background observer could not load this scene.")
                     generation = cmd["generation"]
-                    stream.session(folder)
-                    for actor, options in active.items():
-                        if not options:
-                            continue
-                        selection = {name: bpy.context.view_layer.objects.get(name) for name in options["selection"]}
-                        if any(obj is None for obj in selection.values()):
-                            continue
-                        options["selection"] = {name: obj.session_uid for name, obj in selection.items()}
-                        source = stream.Stream(options)
-                        try:
-                            source.sample(folder)
-                            stream._streams[actor] = source
-                        except Exception:
-                            continue
+                    stream.invalidate(folder)
                 if cmd.get("name"):
                     cmd["uid"] = bpy.context.view_layer.objects[cmd["name"]].session_uid
                 if cmd["op"] == "feedback":
                     pass  # Ready after rebinding all active streams.
+                elif cmd["op"] == "pick":
+                    result = operations.locate_strokes(folder, cmd["request"], stream, picking, modeling)
                 elif cmd["op"] == "motion":
                     result = module(folder, "motion").analyze(folder, cmd)
                 elif cmd["op"] == "diagnose":

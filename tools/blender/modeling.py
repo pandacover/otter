@@ -1,6 +1,7 @@
 """Object-mode cage editing. Stage topology on a detached BMesh and commit once."""
 from array import array
 from collections import defaultdict
+from contextlib import ExitStack
 import hashlib
 import heapq
 import math
@@ -34,7 +35,40 @@ def groups(obj):
     return list(obj.vertex_groups)
 
 
-def fingerprint(obj):
+def linked_objects(obj, params):
+    """Additional objects the bridge must include in access checks for this edit."""
+    names = params.get("links", [])
+    if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
+        raise ValueError("Supply links as a list of mesh object names.")
+    if names and params.get("action") not in (None, "shapeKey"):
+        raise ValueError("Use links with the shapeKey action.")
+    links = []
+    seen = {obj.data}
+    for name in names:
+        target = bpy.context.view_layer.objects.get(name)
+        if not target or target.type != "MESH" or target.data in seen:
+            raise ValueError(f"Choose a distinct mesh for shape key link {name!r}.")
+        seen.add(target.data)
+        links.append(target)
+    return links
+
+
+def driver_source(key):
+    """None for a free slider, an ID/path for a direct link, () for another driver."""
+    animation = key.id_data.animation_data
+    curve = animation and animation.drivers.find(key.path_from_id("value"))
+    if not curve:
+        return None
+    driver = curve.driver
+    if not curve.mute and driver.type == "AVERAGE" and len(driver.variables) == 1:
+        variable = driver.variables[0]
+        target = variable.targets[0]
+        if variable.type == "SINGLE_PROP" and target.id:
+            return target.id.session_uid, target.data_path
+    return ()
+
+
+def fingerprint(obj, params=None):
     if obj.type != "MESH" or obj.mode != "OBJECT":
         raise ValueError("Choose a mesh in Object Mode.")
     mesh = obj.data
@@ -55,17 +89,103 @@ def fingerprint(obj):
         collection.foreach_get(key, values)
         digest.update(len(values).to_bytes(4, "little"))
         digest.update(values)
-    if mesh.shape_keys:
-        digest.update(str(mesh.shape_keys.session_uid).encode())
+    keys = mesh.shape_keys
+    if keys:
+        digest.update(repr((keys.session_uid, keys.use_relative, obj.active_shape_key_index)).encode())
         coords = array("f", [0]) * (3 * len(mesh.vertices))
-        for key in mesh.shape_keys.key_blocks:
+        for key in keys.key_blocks:
+            digest.update(repr((key.name, key.value, key.slider_min, key.slider_max, key.mute, key.lock_shape,
+                                key.relative_key.name, key.vertex_group, driver_source(key))).encode())
             key.data.foreach_get("co", coords)
             digest.update(coords)
     if obj.vertex_groups:
         for vertex in mesh.vertices:
             if vertex.groups:
                 digest.update(repr((vertex.index, [(g.group, g.weight) for g in vertex.groups])).encode())
+    if params and "links" in params:
+        for target in linked_objects(obj, params):
+            digest.update(fingerprint(target).encode())
     return digest.hexdigest()
+
+
+def editable_mesh(obj):
+    mesh = obj.data
+    if not obj.is_editable or not mesh.is_editable or mesh.library:
+        raise ValueError("Choose an editable local mesh.")
+    if mesh.users > 1:
+        users = bpy.data.user_map(subset=[mesh])[mesh]
+        if any(isinstance(o, bpy.types.Object) and o != obj for o in users):
+            raise ValueError("Make the mesh single-user in Blender before editing.")
+
+
+def shape_key(mesh, params, allow_new=False):
+    if not allow_new and "shapeKey" not in params:
+        return None
+    name = params.get("shapeKey")
+    if not isinstance(name, str) or not name.strip() or "\0" in name:
+        raise ValueError("Supply a shapeKey name.")
+    keys = mesh.shape_keys
+    key = keys and keys.key_blocks.get(name)
+    if (key and key == keys.reference_key) or (not keys and name == "Basis"):
+        raise ValueError("Choose a shape key other than the reference key.")
+    if not allow_new and not key:
+        raise ValueError(f"Create shape key {name!r} with action shapeKey first.")
+    return key
+
+
+def shape_plan(obj, params):
+    """Resolve every slider and reject conflicting drivers before adding any keys."""
+    targets = []
+    for target in [obj, *linked_objects(obj, params)]:
+        editable_mesh(target)
+        keys = target.data.shape_keys
+        if keys and (not keys.is_editable or keys.library or not keys.use_relative):
+            raise ValueError(f"{target.name} needs editable relative shape keys.")
+        key = shape_key(target.data, params, allow_new=True)
+        driver = driver_source(key) if key else None
+        if target == obj:
+            if driver is not None and ("value" in params or params.get("links")):
+                raise ValueError("Adjust the source slider of this driven shape key.")
+            source = (keys.session_uid, key.path_from_id("value")) if key else None
+            value = params.get("value", key.value if key else 1.0)
+        elif driver is not None and driver != source:
+            raise ValueError(f"{target.name} already has another driver on this shape key.")
+        number(value, key.slider_min if key else 0, key.slider_max if key else 1)
+        targets.append((target, key, driver is not None))
+    return targets, value
+
+
+def set_shape_key(obj, params):
+    targets, value = shape_plan(obj, params)
+    name = params["shapeKey"]
+    with ExitStack() as rollback:
+        for target, key, driven in targets:
+            if not key:
+                if not target.data.shape_keys:
+                    basis = target.shape_key_add(name="Basis", from_mix=False)
+                    rollback.callback(target.shape_key_remove, basis)
+                key = target.shape_key_add(name=name, from_mix=False)
+                rollback.callback(target.shape_key_remove, key)
+                if key.name != name:
+                    raise ValueError("Choose a shorter, unique shape key name.")
+            if target == obj:
+                source = key
+                rollback.callback(setattr, obj, "active_shape_key_index", obj.active_shape_key_index)
+                obj.active_shape_key_index = obj.data.shape_keys.key_blocks.find(name)
+                if key.value != value:
+                    rollback.callback(setattr, key, "value", key.value)
+                    key.value = value
+            elif not driven:
+                driver = key.driver_add("value").driver
+                rollback.callback(key.driver_remove, "value")
+                driver.type = "AVERAGE"
+                variable = driver.variables.new()
+                variable.type = "SINGLE_PROP"
+                prop = variable.targets[0]
+                prop.id_type = "KEY"
+                prop.id = source.id_data
+                prop.data_path = source.path_from_id("value")
+        rollback.pop_all()
 
 
 def selection(bm, kind, index, point=None):
@@ -95,12 +215,16 @@ def selection(bm, kind, index, point=None):
 ACTIONS = (
     "Use the latest token and object-local XYZ. Study element (vertex/edge/face) with index or nearest point, "
     "firstVertex for pages of 128 coordinates [index,x,y,z]. Study with action and arguments to preview a deformation. "
-    "vertices: positions [[index,x,y,z],...]. move: element,index,delta XYZ. "
+    "vertices: positions [[index,x,y,z],...]. move: element,index,delta XYZ, optionally radius,falloff,connected. "
     "proportional: vertex indices (or index),delta,radius,connected (optional edge distance). "
     "brush: center XYZ or vertex index,radius,brush grab (delta),inflate (normal displacement),pinch,smooth or "
     "flatten (normal XYZ),strength (default 1). sculpt: stroke of 1–32 vertex indices,radius,strength "
     "(signed local displacement up to radius for default inflate), optional brush as above. "
-    "Brush/proportional falloff smooth,linear,constant,sharp,sphere or root. Coordinates move all shape keys together. "
+    "Brush/sculpt also accept local center XYZ, symmetry X and mask {indices,group,invert}. "
+    "Indices restrict group weights before inversion. Brush/proportional falloff smooth,linear,constant,sharp,sphere or root. "
+    "shapeKey: create/select shapeKey by name, optional slider value (new default 1) and links [object names] "
+    "to drive matching keys. Study with the same links. Set shapeKey on a coordinate edit to affect only that key. "
+    "Omit it to move all keys together. "
     "Topology on unkeyed meshes: fill (ordered vertices),merge (vertices, optional center XYZ),delete,dissolve,bevel "
     "(edges or vertices,amount,segments 1–16) take element and indices. subdivide: edge index. extrude: face index,amount. "
     "repair: distance. normals: recalculate. weight: vertex index,group,weight 0–1, optional radius,normalize."
@@ -141,7 +265,7 @@ def neighbors(mesh):
     return links
 
 
-def connected_distances(mesh, seeds, radius):
+def connected_distances(mesh, vertices, seeds, radius):
     # Multi-source Dijkstra keeps falloff on the selected shell, even on folds.
     links = neighbors(mesh)
     distances = dict.fromkeys(seeds, 0)
@@ -151,19 +275,66 @@ def connected_distances(mesh, seeds, radius):
         distance, i = heapq.heappop(pending)
         if distance != distances[i]:
             continue
-        origin = mesh.vertices[i].co
+        origin = vertices[i].co
         for j in links[i]:
-            d = distance + (origin - mesh.vertices[j].co).length
+            d = distance + (origin - vertices[j].co).length
             if d < distances.get(j, radius):
                 distances[j] = d
                 heapq.heappush(pending, (d, j))
     return distances
 
 
-def deformation(mesh, params):
-    """Plan once on the undeformed mesh. Preview and commit use identical targets."""
-    vertices = mesh.vertices
+def brush_mask(mesh, obj, mask):
+    if not isinstance(mask, dict) or not ("indices" in mask or "group" in mask):
+        raise ValueError("Supply mask indices or a vertex group.")
+    invert = mask.get("invert", False)
+    if type(invert) is not bool:
+        raise ValueError("Choose true or false for mask invert.")
+    selected = group = None
+    if "indices" in mask:
+        size = len(mesh.vertices)
+        values = mask["indices"]
+        selected = set(indices(values, size, size)) if values != [] else set()
+    if "group" in mask:
+        # Group names live on the object, memberships on the mesh.
+        if obj is None:
+            obj = next((o for o in bpy.data.objects if o.data == mesh), None)
+        name = mask["group"]
+        if not obj or obj.data != mesh or not isinstance(name, str) or name not in obj.vertex_groups:
+            raise ValueError("Choose an existing mask vertex group on this mesh.")
+        group = obj.vertex_groups[name].index
+
+    def weight(i):
+        value = 1
+        if selected is not None and i not in selected:
+            value = 0
+        elif group is not None:
+            value = next((g.weight for g in mesh.vertices[i].groups if g.group == group), 0)
+        return 1 - value if invert else value
+
+    return weight
+
+
+def mirror_x(v):
+    return Vector((-v.x, v.y, v.z))
+
+
+def deformation(mesh, params, key, obj):
+    """Plan once on the undeformed mesh or key. Preview and commit use identical targets."""
+    vertices = key.data if key else mesh.vertices
     action = params.get("action", "sculpt")
+    if action == "move":
+        index = params.get("index")
+        kind = params.get("element", "vertex")
+        elements = {"vertex": mesh.vertices, "edge": mesh.edges, "face": mesh.polygons}.get(kind)
+        if elements is None:
+            raise ValueError("Choose a vertex, edge or face.")
+        indices([index], len(elements))
+        seeds = [index] if kind == "vertex" else list(elements[index].vertices)
+        if "radius" in params:
+            return deformation(mesh, dict(params, action="proportional", indices=seeds), key, obj)
+        delta = vector(params.get("delta"))
+        return {i: vertices[i].co + delta for i in seeds}
     if action == "vertices":
         positions = params.get("positions")
         if not isinstance(positions, list) or any(not isinstance(row, list) or len(row) != 4 for row in positions):
@@ -180,20 +351,23 @@ def deformation(mesh, params):
         raise ValueError("Choose a supported brush and nonzero strength.")
     delta = vector(params.get("delta")) if mode == "grab" else None
     links = neighbors(mesh) if mode == "smooth" else None
-    normal = vector(params.get("normal", [0, 0, 1])).normalized() if mode == "flatten" else None
-    if normal is not None and not normal.length_squared:
-        raise ValueError("Choose a nonzero plane normal.")
+    normal = None
+    if mode == "flatten" or (mode == "inflate" and "normal" in params):
+        normal = vector(params.get("normal", [0, 0, 1])).normalized()
+        if not normal.length_squared:
+            raise ValueError("Choose a nonzero brush normal.")
+    normals = key.normals_vertex_get() if key and mode == "inflate" and normal is None else None
     connected = params.get("connected", False)
     if type(connected) is not bool or (connected and not proportional):
         raise ValueError("Connected falloff requires a proportional edit.")
     if proportional:
         seeds = indices(params.get("indices", [params.get("index")]), len(vertices))
         if connected:
-            distances = connected_distances(mesh, seeds, radius)
+            distances = connected_distances(mesh, vertices, seeds, radius)
             return {i: vertices[i].co + delta * (strength * falloff(1 - d/radius, params.get("falloff", "smooth")))
                     for i, d in distances.items()}
         dabs = [vertices[i].co.copy() for i in seeds]
-    elif action == "brush" and "center" in params:
+    elif "center" in params:
         dabs = [vector(params["center"])]
     else:
         stroke = indices(params.get("stroke", [params.get("index")]) if action == "brush" else params.get("stroke"),
@@ -206,89 +380,134 @@ def deformation(mesh, params):
             if len(dabs) + steps > 2048:
                 raise ValueError("Shorten this stroke or increase its radius.")
             dabs.extend(start.lerp(end, i / steps) for i in range(1, steps + 1))
+    mask = brush_mask(mesh, obj, params["mask"]) if "mask" in params else None
+    symmetry = params.get("symmetry")
+    if symmetry not in (None, "X"):
+        raise ValueError("Choose X for local brush symmetry.")
+    # Fold dabs and queries into one half-space. Overlapping passes, including
+    # strokes right on the seam, contribute only once per vertex.
     tree = KDTree(len(dabs))
     for i, point in enumerate(dabs):
-        tree.insert(point, i)
+        tree.insert(mirror_x(point) if symmetry and point.x < 0 else point, i)
     tree.balance()
     plan = {}
-    for v in vertices:
-        center, _, distance = tree.find(v.co)
+    for i, v in enumerate(vertices):
+        co = v.co
+        left = symmetry and co.x < 0
+        center, dab, distance = tree.find(mirror_x(co) if left else co)
         if distance >= radius:
             continue
+        weight = mask(i) if mask else 1
+        if not weight:
+            continue
+        if left:
+            center = mirror_x(center)
+        reflected = symmetry and left != (dabs[dab].x < 0)
         if mode == "grab":
-            shift = delta
+            shift = mirror_x(delta) if reflected else delta
+        elif normal is not None:
+            axis = mirror_x(normal) if reflected else normal
+            shift = axis if mode == "inflate" else axis * (center - co).dot(axis)
         elif mode == "inflate":
-            shift = v.normal
-        elif mode == "flatten":
-            shift = normal * (center - v.co).dot(normal)
+            shift = Vector(normals[3*i:3*i+3]) if key else v.normal
         elif mode == "pinch":
-            shift = center - v.co
+            shift = center - co
         else:
-            adjacent = links[v.index]
+            adjacent = links[i]
             if not adjacent:
                 continue
-            shift = sum((vertices[i].co for i in adjacent), Vector()) / len(adjacent) - v.co
+            shift = sum((vertices[j].co for j in adjacent), Vector()) / len(adjacent) - co
         influence = falloff(1 - distance/radius, params.get("falloff", "smooth"))
-        plan[v.index] = v.co + shift * (strength * influence)
+        plan[i] = co + shift * (strength * influence * weight)
+        if symmetry and co.x == 0:
+            plan[i].x = 0
     return plan
 
 
-def sculpt_plan(mesh, params):
-    plan = {i: xyz for i, xyz in deformation(mesh, params).items() if xyz != mesh.vertices[i].co}
+def sculpt_plan(mesh, params, obj=None):
+    """Return affected index -> final local position, without touching the cage or keys."""
+    key = shape_key(mesh, params)
+    if key and key.lock_shape:
+        raise ValueError("Unlock the selected shape key before editing.")
+    vertices = key.data if key else mesh.vertices
+    plan = {i: xyz for i, xyz in deformation(mesh, params, key, obj).items() if xyz != vertices[i].co}
     if not plan:
         raise ValueError("This edit moves no vertices. Check the brush, radius and surface.")
-    if len(plan) > 32768 or (mesh.shape_keys and len(mesh.shape_keys.key_blocks) * len(plan) > 500000):
+    if len(plan) > 32768 or (not key and mesh.shape_keys and len(mesh.shape_keys.key_blocks) * len(plan) > 500000):
         raise ValueError("Reduce the edit area to affect fewer vertices.")
     if any(not -100000 <= n <= 100000 for xyz in plan.values() for n in xyz):
         raise ValueError("Vertex coordinates exceed the supported range.")
     return plan
 
 
-def sculpt(mesh, params):
-    plan = sculpt_plan(mesh, params)
-    original = array("f", [0]) * (3 * len(mesh.vertices))
-    mesh.vertices.foreach_get("co", original)
+def sculpt(mesh, params, obj=None):
+    plan = sculpt_plan(mesh, params, obj)
+    keys = mesh.shape_keys
+    if keys and (not keys.is_editable or keys.library):
+        raise ValueError("Shape keys must be locally editable.")
+    target = shape_key(mesh, params)
+    vertices = target.data if target else mesh.vertices
+    original = array("f", [0]) * (3 * len(vertices))
+    vertices.foreach_get("co", original)
     updated = original[:]
     for i, (x, y, z) in plan.items():
         updated[i*3], updated[i*3+1], updated[i*3+2] = x, y, z
     # A cage displacement must preserve offsets between Basis and every expression.
-    keys = mesh.shape_keys
     saved = []
-    if keys:
-        if not keys.is_editable or keys.library:
-            raise ValueError("Shape keys must be locally editable.")
+    if keys and not target:
         for key in keys.key_blocks:
             saved.append((key, {i: key.data[i].co.copy() for i in plan}))
     try:
         for key, coords in saved:
             for i, old in coords.items():
                 key.data[i].co = old + (plan[i] - mesh.vertices[i].co)
-        mesh.vertices.foreach_set("co", updated)
+        vertices.foreach_set("co", updated)
+        if target:
+            keys.update_tag()
         mesh.update()
     except Exception:
         for key, coords in saved:
             for i, old in coords.items():
                 key.data[i].co = old
-        mesh.vertices.foreach_set("co", original)
+        vertices.foreach_set("co", original)
         mesh.update()
         raise
 
 
 def inspect(obj, params):
-    token = fingerprint(obj)
+    token = fingerprint(obj, params)
+    mesh = obj.data
+    action = params.get("action")
     kind = params.get("element", "vertex")
+    slider = None
+    if action == "shapeKey":
+        targets, value = shape_plan(obj, params)
+        key = targets[0][1]
+        slider = dict(name=params["shapeKey"], value=value, links=params.get("links", []),
+                      createOn=[o.name for o, existing, _ in targets if not existing])
+    else:
+        key = shape_key(mesh, params)
+    coords = key.data if key else mesh.vertices
+    stroke = params.get("stroke", [])
     preview = None
-    if "stroke" in params or params.get("action") in ("vertices", "brush", "proportional", "sculpt"):
-        plan = sculpt_plan(obj.data, params)
-        stroke = params.get("stroke", [])
+    if ("stroke" in params or action in ("vertices", "brush", "proportional", "sculpt")
+            or (action == "move" and "delta" in params)):
+        plan = sculpt_plan(mesh, params, obj)
         if "stroke" in params:
-            indices(stroke, len(obj.data.vertices), 32, repeat=True)
-        preview = dict(affected=len(plan), points=[list(plan.get(i, obj.data.vertices[i].co)) for i in stroke],
+            indices(stroke, len(coords), 32, repeat=True)
+        preview = dict(affected=len(plan), points=[list(plan.get(i, coords[i].co)) for i in stroke],
                        positions=[[i, *xyz] for i, xyz in list(plan.items())[:64]])
     bm = bmesh.new(use_operators=False)
     try:
-        bm.from_mesh(obj.data)
-        item = selection(bm, kind, params.get("index", 0), params.get("point"))
+        if key:
+            bm.from_mesh(mesh, use_shape_key=True, shape_key_index=mesh.shape_keys.key_blocks.find(key.name))
+        else:
+            bm.from_mesh(mesh)
+        # A surface pick can lie between vertices. Keep its exact brush center,
+        # but report the nearest element for membership, weights and adjacency.
+        hit = params.get("center") if action in (None, "brush", "sculpt") else None
+        point = params.get("point", hit if "index" not in params else None)
+        item = selection(bm, kind, params.get("index", stroke[0] if stroke else 0), point)
         vertices = [item] if kind == "vertex" else list(item.verts)
         center = sum((v.co for v in vertices), Vector()) / len(vertices)
         paint = groups(obj)
@@ -299,9 +518,13 @@ def inspect(obj, params):
         first = params.get("firstVertex", vertices[0].index)
         if type(first) is not int or not 0 <= first <= len(bm.verts):
             raise ValueError("Choose a valid firstVertex offset.")
-        return dict(token=token, fingerprint=token, actions=ACTIONS, sculpt=preview,
-                    coordinates=[[v.index, *v.co] for v in obj.data.vertices[first:first + 128]],
-                    element=kind, index=item.index, center=list(center),
+        keys = mesh.shape_keys.key_blocks if mesh.shape_keys else ()
+        return dict(token=token, fingerprint=token, actions=ACTIONS, sculpt=preview, shapePlan=slider,
+                    shapeKey=params.get("shapeKey"), activeShapeKey=obj.active_shape_key and obj.active_shape_key.name,
+                    shapeKeys=[dict(name=k.name, value=k.value, locked=k.lock_shape,
+                                    driven=driver_source(k) is not None) for k in keys],
+                    coordinates=[[i, *coords[i].co] for i in range(first, min(first + 128, len(coords)))],
+                    element=kind, index=item.index, center=list(vector(hit) if hit is not None else center),
                     adjacentEdges=sorted({e.index for v in vertices for e in v.link_edges})[:128],
                     adjacentFaces=sorted({f.index for v in vertices for f in v.link_faces})[:128],
                     vertices=len(bm.verts), edges=len(bm.edges), faces=len(bm.faces),
@@ -415,31 +638,17 @@ def topology(bm, action, params):
 
 
 def apply(obj, params):
-    if fingerprint(obj) != params.get("token", params.get("fingerprint")):
-        raise ValueError("The mesh or its weights changed. Inspect the mesh again.")
-    mesh = obj.data
-    if not obj.is_editable or not mesh.is_editable or mesh.library:
-        raise ValueError("Choose an editable local mesh.")
-    if mesh.users > 1:
-        users = bpy.data.user_map(subset=[mesh])[mesh]
-        if any(isinstance(o, bpy.types.Object) and o != obj for o in users):
-            raise ValueError("Make the mesh single-user in Blender before editing.")
+    if fingerprint(obj, params) != params.get("token", params.get("fingerprint")):
+        raise ValueError("The mesh, weights or shape keys changed. Inspect the mesh again.")
     action, index = params.get("action"), params.get("index")
+    if action == "shapeKey":
+        return set_shape_key(obj, params)
+    editable_mesh(obj)
+    mesh = obj.data
     if action == "weight":
         return paint(obj, params)
-    if action in ("sculpt", "vertices", "brush", "proportional"):
-        return sculpt(mesh, params)
-    if action == "move":
-        kind = params.get("element", "vertex")
-        elements = {"vertex": mesh.vertices, "edge": mesh.edges, "face": mesh.polygons}.get(kind)
-        if elements is None:
-            raise ValueError("Choose a vertex, edge or face.")
-        indices([index], len(elements))
-        seeds = [index] if kind == "vertex" else list(elements[index].vertices)
-        if "radius" in params:
-            return sculpt(mesh, dict(params, action="proportional", indices=seeds))
-        delta = vector(params.get("delta"))
-        return sculpt(mesh, dict(action="vertices", positions=[[i, *(mesh.vertices[i].co + delta)] for i in seeds]))
+    if action in ("move", "sculpt", "vertices", "brush", "proportional"):
+        return sculpt(mesh, params, obj)
     if mesh.shape_keys:
         raise ValueError("Use Blender to preserve shape keys on this mesh.")
     bm = bmesh.new()

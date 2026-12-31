@@ -235,6 +235,7 @@ fn start_session(
             include_str!("../../tools/blender/observer.py"),
         ),
         ("stream.py", include_str!("../../tools/blender/stream.py")),
+        ("picking.py", include_str!("../../tools/blender/picking.py")),
         ("motion.py", include_str!("../../tools/blender/motion.py")),
         ("curves.py", include_str!("../../tools/blender/curves.py")),
         ("physics.py", include_str!("../../tools/blender/physics.py")),
@@ -474,7 +475,7 @@ impl Link {
             // Preflight checks should never clone a scene's entire object catalog.
             let state = &entry.state;
             return Ok(json!({
-                "phase":"online", "file":state["file"], "scene":state["scene"],
+                "phase":"online", "busy":busy, "file":state["file"], "scene":state["scene"],
                 "ticket":state["ticket"], "source":state["source"], "fps":state["fps"], "start":state["start"], "frame":state["frame"], "snapshot":state["snapshot"], "headless":state["headless"]
             }));
         }
@@ -575,10 +576,21 @@ impl Link {
                     && matches!(op.as_str(), "lock" | "batch" | "python" | "rollback")),
             "Unsupported Blender action."
         );
-        let mut pending = self
-            .pending
-            .try_lock()
-            .map_err(|_| anyhow!("Blender is busy."))?;
+        // A desktop sync or recovery save can hold the bridge outside the
+        // agent queue. Wait before preflight, never retry a submitted command.
+        let inspection = matches!(
+            op.as_str(),
+            "study" | "details" | "view" | "stream" | "motion" | "diagnose" | "reference"
+        ) || (op == "lock" && command["params"]["action"] == "list");
+        let mut pending = if agent.is_some() && inspection {
+            self.pending
+                .lock()
+                .map_err(|_| anyhow!("Blender session interrupted."))?
+        } else {
+            self.pending
+                .try_lock()
+                .map_err(|_| anyhow!("Blender is busy."))?
+        };
         if let Some(id) = pending.as_ref() {
             ensure!(
                 self.reply(id)?.is_some(),
@@ -682,9 +694,14 @@ impl Link {
                     }
                     return Ok(result);
                 }
-                let mut result = self.status(&Value::Null, false)?;
+                let applied = agent.is_some() && collab::writes(&op);
+                let mut result = match self.status(&Value::Null, false) {
+                    Ok(scene) => scene,
+                    Err(error) if applied => json!({"inspectionError":error.to_string()}),
+                    Err(error) => return Err(error),
+                };
                 result["busy"] = json!(false);
-                if agent.is_some() && collab::writes(&op) {
+                if applied {
                     let mut feedback = reply["result"].clone();
                     // Never turn a successful mutation into a retryable error if
                     // its preview failed, or reuse images from an earlier edit.

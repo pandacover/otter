@@ -12,6 +12,31 @@ locks = {}
 python_job = None  # Bundled helper supplied by the bridge.
 
 
+def stroke_items(cmd):
+    for item in cmd.get("items", [cmd]):
+        if item.get("tool") == "modeling":
+            params = item["params"]
+            if "pixel" in params or "pin" in params:
+                yield item
+
+
+def locate_strokes(folder, cmd, stream, picking, modeling):
+    """Resolve every target on the original frame, before any batch writes."""
+    located = []
+    for item in stroke_items(cmd):
+        obj = bpy.context.view_layer.objects[item["name"]]
+        params = item["params"]
+        options, pixels = (stream.rendered(cmd["actor"], params.get("viewId"))
+                           if "pixel" in params or "viewId" in params else (None, None))
+        resolved, hit = picking.resolve(obj, params, options, pixels)
+        result = dict(hit=hit)
+        if cmd["op"] == "study" and params.get("action") == "brush":
+            plan = modeling.sculpt_plan(obj.data, resolved, obj=obj)
+            result["overlay"] = picking.preview(folder, obj, resolved, options, pixels, plan)
+        located.append(result)
+    return located
+
+
 def _resources(objects):
     # Blender's ID reference graph covers meshes, materials, armatures, actions,
     # drivers, modifiers, node groups and collection instances. Walk in the

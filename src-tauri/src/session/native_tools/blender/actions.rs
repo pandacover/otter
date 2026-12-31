@@ -61,9 +61,9 @@ pub(super) fn image(mut data: Value) -> R<Value> {
     Ok(data)
 }
 
-// Evaluation returns one pair of masks per view. Keep them out of the
-// textual report and in the same order as the measurements.
-pub(super) fn study(mut data: Value, tool: &Tool) -> R<Value> {
+// Exclude brush overlays and evaluation masks from the text budget.
+pub(super) fn study(data: Value, tool: &Tool) -> R<Value> {
+    let mut data = image(data)?;
     let mut images = vec![];
     if matches!(tool, Tool::Evaluation) {
         let mut labels = vec![];
@@ -90,6 +90,12 @@ pub(super) fn study(mut data: Value, tool: &Tool) -> R<Value> {
             data["images"] = json!(labels);
         }
     }
+    if let Some(overlay) = data
+        .as_object_mut()
+        .and_then(|obj| obj.remove("_studioPng"))
+    {
+        images.push(overlay);
+    }
     if data.to_string().len() > 64 * 1024 {
         return Err("Inspection is too large. Choose a smaller target.".into());
     }
@@ -99,7 +105,15 @@ pub(super) fn study(mut data: Value, tool: &Tool) -> R<Value> {
     Ok(data)
 }
 
-pub(super) async fn apply(call: &Call, cmd: Value, description: String) -> R<Value> {
+pub(super) async fn apply(
+    call: &Call,
+    mut cmd: Value,
+    description: String,
+    feedback: Option<Value>,
+) -> R<Value> {
+    if let Some(options) = feedback {
+        cmd["feedback"] = options;
+    }
     let name = cmd["name"].as_str().unwrap_or_default().to_owned();
     let mut updated = send(call, cmd).await?;
     // The write has succeeded even if the refreshed catalog is unavailable.
@@ -109,7 +123,14 @@ pub(super) async fn apply(call: &Call, cmd: Value, description: String) -> R<Val
     let mut images = vec![];
     let mut labels = vec![];
     for phase in ["before", "after"] {
-        if feedback[phase].is_string() {
+        if let Some(png) = feedback[phase].as_str() {
+            if let Err(error) = check_png(png) {
+                feedback[phase] = Value::Null;
+                if feedback["previewError"].is_null() {
+                    feedback["previewError"] = json!(format!("{phase}: {error}"));
+                }
+                continue;
+            }
             images.push(feedback[phase].take());
             labels.push(phase);
         }
@@ -160,7 +181,13 @@ async fn memory(call: &Call, mut cmd: Value) -> R<Value> {
     image(crate::studio::visuals::designs(project, &call.thread, action, cmd).await?)
 }
 
-pub(super) async fn execute(call: &Call, scene: &Value, op: &str, req: Request) -> R<Value> {
+pub(super) async fn execute(
+    call: &Call,
+    scene: &Value,
+    op: &str,
+    req: Request,
+    feedback: Option<Value>,
+) -> R<Value> {
     let mut cmd = command(scene, op, req.name.as_deref())?;
     cmd["snapshot"] = scene["snapshot"].clone();
     cmd["params"] = Value::Object(req.params);
@@ -194,7 +221,7 @@ pub(super) async fn execute(call: &Call, scene: &Value, op: &str, req: Request) 
         if !cmd["params"]["code"].is_string() {
             return Err("Provide Blender Python in params.code. Assign result for structured output and call studio_update() for intermediate live views.".into());
         }
-        return apply(call, cmd, "Blender Python".into()).await;
+        return apply(call, cmd, "Blender Python".into(), feedback).await;
     }
     image(send(call, cmd).await?)
 }

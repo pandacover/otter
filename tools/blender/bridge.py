@@ -25,6 +25,8 @@ edits.modifiers = helper("modifiers")
 view = helper("view")
 stream = helper("stream")
 stream.view = view
+picking = helper("picking")
+picking.view = view
 stream.analyze = lambda folder, cmd: helper("motion").analyze(folder, cmd)
 operations = helper("operations")
 operations.python_job = helper("python_job")
@@ -446,16 +448,22 @@ def live_edit(cmd, current):
         for item, obj in zip(items, objects, strict=True):
             if not obj.is_editable or item.get("stamp") != edits.stamp(obj):
                 raise ValueError(f"{obj.name} changed or is read-only. Inspect it again.")
-    operations.access(cmd, objects, check_grant)
+    linked = {target for item, obj in zip(items, objects)
+              if item.get("tool") == "modeling" and item["params"].get("links")
+              for target in workbench["modeling"].linked_objects(obj, item["params"])}
+    operations.access(cmd, [*objects, *linked], check_grant)
     report = {}
-    comparison = stream.Comparison(folder, items, stream.feedback(actor))
+    private_stream = observer is not None and observer.owns(actor)
+    camera = None if private_stream else stream.feedback(actor, cmd.get("feedback"))
+    comparison = stream.Comparison(folder, items, camera, actor=actor)
     # A batch can change both appearance and position. Keep both scene
     # states so Cycles can render them after the shared framing is known.
-    private_stream = observer is not None and actor in observer.streams
     shader = any(i.get("tool") == "shader" for i in items)
     mixed = shader and any(i.get("tool") != "shader" for i in items)
     off_frame = comparison.options.get("frame") not in (None, bpy.context.scene.frame_current)
-    defer = private_stream or ((shader or off_frame) and not bpy.app.background) or (mixed and comparison.automatic)
+    needs_render = comparison.options["shading"] != "solid"
+    defer = (private_stream or (not bpy.app.background and (shader or off_frame or needs_render))
+             or (mixed and comparison.automatic))
     if defer:
         try:
             if observer is None:
@@ -524,6 +532,7 @@ def live_edit(cmd, current):
             if progress.exported:
                 export_preview(cmd["id"] + "-reverted")
             raise
+        dirty.update(target.session_uid for target in linked)
         report["count"] = len(items)
         if not bpy.app.background and bpy.ops.ed.undo_push.poll():
             bpy.ops.ed.undo_push(message="Zero • Live edit")
@@ -537,24 +546,29 @@ def live_edit(cmd, current):
                 publish_state(state())
             except Exception as exc:
                 report["previewError"] = str(exc)
-    if not defer:
+    if not defer and comparison.automatic:
         comparison.capture("after", report)
-    elif not private_stream:
+        comparison.surfaces.clear()
+    elif defer and not private_stream:
         try:
             if comparison.automatic:
                 comparison.measure()
             report["_feedbackView"] = comparison.observer_view(actor)
         except Exception as exc:
             report["previewError"] = str(exc)
-    if same_scene and not private_stream:
-        stream.direct(actor, comparison.options, report, name=progress.target, follow=not comparison.automatic)
-    del comparison  # Release detached mesh data before exporting the scene.
     if report.get("published") is not False and (progress.full or (progress.exported and animation_range())):
         try:
             with operations.workspace():
                 export_preview(cmd["id"])
+            # Let the director see the change while private Cycles views render.
+            if not defer and not comparison.automatic:
+                publish_state(state())
         except Exception as exc:
             report["syncError"] = "Applied. Studio GLB refresh failed. " + str(exc)
+    if not defer and not comparison.automatic:
+        comparison.capture("after", report)
+    if same_scene and not private_stream:
+        stream.direct(actor, comparison.options, report, name=progress.target, follow=not comparison.automatic)
     return report
 
 
@@ -603,7 +617,7 @@ def execute(cmd, previous=None):
             if "FINISHED" not in bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False, use_scripts=False):
                 raise RuntimeError("Could not restore the checkpoint.")
             source_id = cmd.get("sourceId") or (current["source"] if cmd.get("sameSource") else "")
-            reset_after_load(source, cmd["sourceFile"], new_ticket=True)
+            reset_after_load(source, cmd["sourceFile"], new_ticket=True, recover=bool(cmd.get("sameSource")))
             try:
                 export_preview(cmd["id"])
             except Exception as exc:
@@ -778,35 +792,49 @@ def tick():
             return None
         if recorder and recorder.pending:
             recorder.flush()
+        cmd, located = None, None
         if observer and observer.pending:
             command = observer.pending[0]
             reply = observer.poll()
             if reply:
                 if command["ticket"] != ticket:
                     reply = dict(id=command["id"], error="Scene changed during observation.")
-                if not reply.get("error"):
+                if command["op"] == "pick" and not reply.get("error"):
+                    cmd, located = command["request"], reply["result"]
+                elif not reply.get("error"):
                     observed(command, reply.get("result"))
                     publish_state(state())
                 if command["op"] == "feedback" and reply.get("error"):
                     reply = dict(id=command["id"], error="", result=dict(command["report"], previewError=reply["error"]))
-                publish("reply.json", reply)
+                if cmd is None:
+                    publish("reply.json", reply)
             else:
                 (folder / "alive").touch()
                 return 0.06
         request = folder / "request.json"
-        if request.exists():
+        if cmd is None and request.exists():
             cmd = json.loads(request.read_text(encoding="utf-8"))
             request.unlink()
+        if cmd is not None:
             if cmd["id"] != last_id:
-                previous, last_checkpoint = last_checkpoint, None
-                last_id = cmd["id"]
                 error = ""
                 result = None
                 targets = []
                 actor = cmd.get("actor", "You")
                 try:
-                    if time.time() > cmd["until"]:
+                    if located is None and time.time() > cmd["until"]:
                         raise ValueError("Request expired before Blender received it.")
+                    strokes = list(operations.stroke_items(cmd))
+                    if strokes and cmd.get("ticket") == ticket:
+                        if located is None and observer and observer.owns(actor):
+                            observer.submit(dict(op="pick", id=cmd["id"], actor=actor, ticket=ticket,
+                                                 request=cmd), operations.save_copy)
+                            return 0.06
+                        if located is None:
+                            located = operations.locate_strokes(folder, cmd, stream, picking, workbench["modeling"])
+                        for item, location in zip(strokes, located, strict=True):
+                            hit = item["hit"] = location["hit"]
+                            item["params"].update({k: hit[k] for k in ("center", "normal", "index")})
                     if recorder and cmd.get("ticket") == ticket:
                         for item in cmd["items"] if cmd["op"] == "batch" else [cmd]:
                             if not item.get("name") or (actor == "You" and item["op"] == "details"):
@@ -815,7 +843,16 @@ def tick():
                             targets.append((item, before))
                             if before and item["op"] in ("create", "edit"):
                                 recorder.emit(actor, item["name"], "working", before)
+                    previous, last_checkpoint = last_checkpoint, None
+                    last_id = cmd["id"]
                     result = execute(cmd, previous)
+                    if located:
+                        if cmd["op"] == "study":
+                            result.update(located[0])
+                            if result.get("overlay"):
+                                result["image"] = True
+                        else:
+                            result["hits"] = [entry["hit"] for entry in located]
                     if observer and observer.pending:
                         return 0.06
                     op = cmd["op"]
@@ -827,9 +864,13 @@ def tick():
                         if observer:
                             observer.dirty = True
                     if cmd.get("name") and op in ("details", "study", "diagnose", "motion"):
-                        stream.direct(actor, dict(angle=cmd.get("angle"), frame=stream.target_frame([cmd])),
+                        camera = None
+                        if op == "study" and cmd.get("tool") == "modeling":
+                            camera = result.get("overlay") or stream.feedback(actor)
+                        stream.direct(actor, camera or dict(angle=cmd.get("angle"), frame=stream.target_frame([cmd])),
                                       name=cmd["name"])
                 except Exception as exc:
+                    last_id = cmd["id"]
                     error = str(exc)
                 updated = state(refresh=bool(error) or snapshot == last_id)
                 if recorder and cmd.get("ticket") == ticket:
@@ -850,7 +891,7 @@ def tick():
                     try:
                         source = result.pop("_feedbackView", actor)
                         observer.submit(dict(op="feedback", actor=source, id=last_id, ticket=ticket,
-                                             report=result, targets=names), operations.save_copy)
+                                             report=result, targets=names, feedback=cmd.get("feedback")), operations.save_copy)
                         return 0.06
                     except Exception as exc:
                         result["previewError"] = str(exc)
