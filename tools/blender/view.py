@@ -1,5 +1,6 @@
 """Offscreen evaluated-mesh views and isolated background Cycles previews."""
 import math
+import os
 import struct
 import zlib
 from contextlib import ExitStack, contextmanager
@@ -379,7 +380,8 @@ def cycles(folder, objects, pose, options):
         render.use_persistent_data = False
         render.use_simplify = False
         render.threads_mode = "FIXED"
-        render.threads = 2
+        # Leave headroom for the director and other workers during lit previews.
+        render.threads = min(8, max(1, (os.cpu_count() or 4) // 2))
         render.image_settings.file_format = "PNG"
         render.image_settings.color_depth = "8"
         render.image_settings.color_mode = "RGBA"

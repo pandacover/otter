@@ -216,9 +216,13 @@ def animation_range():
             continue
         for source in (obj, getattr(obj.data, "shape_keys", None)):
             data = getattr(source, "animation_data", None)
-            if data and (data.action or data.nla_tracks or data.drivers):
-                return dict(start=scene.frame_start, end=scene.frame_end,
-                            fps=scene.render.fps / scene.render.fps_base)
+            if not data or not (data.action or data.nla_tracks or data.drivers):
+                continue
+            if (isinstance(source, bpy.types.Key) and not data.action and not data.nla_tracks
+                    and all(workbench["modeling"].static_slider(curve) for curve in data.drivers)):
+                continue
+            return dict(start=scene.frame_start, end=scene.frame_end,
+                        fps=scene.render.fps / scene.render.fps_base)
     return None
 
 
@@ -488,7 +492,8 @@ def live_edit(cmd, current):
             progress.collect()
             # A script may have replaced the entire scene or view layer.
             state(refresh=True)
-            progress.full |= not snapshot
+            # Keyframing a slider can start playback without changing this frame's geometry.
+            progress.full = progress.full or not snapshot or animation_range() != playback
     else:
         # Check all targets against the same input before any write. Later
         # changes to one object may depend on earlier edits in this batch.
@@ -496,6 +501,11 @@ def live_edit(cmd, current):
         backup = folder / ("feedback-source.blend" if defer else "batch-start.blend")
         if structural and bpy.app.background and not defer:
             operations.save_copy(backup)
+        # Show linked strokes together, without a full scene export between meshes.
+        slider = (items[0].get("params") or {}).get("shapeKey")
+        linked_strokes = slider and all(
+            item.get("tool") == "modeling" and item["params"].get("action") == "brush"
+            and item["params"].get("shapeKey") == slider for item in items)
         saved_history = list(edits.history)
         applied = []
         try:
@@ -512,8 +522,9 @@ def live_edit(cmd, current):
                     dirty.add(obj.session_uid)
                     bpy.context.view_layer.update()
                     progress.full |= not incremental_edit(item)
-                    if index + 1 < len(items) and (time.monotonic() >= progress.due
-                                                  or (not index and not progress.full)):
+                    if index + 1 == len(items) or (progress.full and linked_strokes):
+                        continue
+                    if time.monotonic() >= progress.due or (not index and not progress.full):
                         progress.update(name=item["name"], frame=stream.target_frame([item]))
         except Exception as exc:
             if structural and bpy.app.background:
@@ -738,6 +749,7 @@ def execute(cmd, previous=None):
         export_preview(cmd["id"])
     except Exception as exc:
         if op != "sync":
+            stream.invalidate(folder)
             raise RuntimeError("Change applied. Preview failed, refresh before continuing. " + str(exc))
         raise
 
@@ -881,6 +893,8 @@ def tick():
                         if error:
                             phase = "failed"
                         sample = before if error or topology else activity.sample(item, result) or before
+                        if sample and phase == "applied" and cmd["op"] == "batch":
+                            sample = dict(sample, batch=cmd["id"], batchSize=len(cmd["items"]))
                         recorder.emit(actor, item["name"], phase, sample, before if phase == "applied" else None)
                 # Inspection requests usually leave the catalog untouched. Keep
                 # its revision stable so viewers don't reload it for each query.

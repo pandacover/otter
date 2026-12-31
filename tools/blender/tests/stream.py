@@ -217,6 +217,15 @@ with tempfile.TemporaryDirectory() as tmp:
     next_id = report["views"][1]["viewId"]
     assert next_id not in reused["viewIds"] and stream.rendered("A", next_id)[0]["frame"] == 3
 
+    # A named repeat can reuse the image but must issue fresh pick handles.
+    view.render_pixels = fail
+    try:
+        repeat = stream.observe(folder, dict(op="view", actor="A", params=dict(set="face")))
+        assert repeat["projection"] == reused["projection"] and repeat["lenses"] == reused["lenses"]
+        assert repeat["viewIds"] != report["viewIds"] and path.read_bytes() == (folder / "after.png").read_bytes()
+    finally:
+        view.render_pixels = render
+
     # Invalidation forces a new render. A failed preview is reported on each side.
     stream.invalidate(folder)
     view.render_pixels = fail

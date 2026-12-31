@@ -59,13 +59,25 @@ def driver_source(key):
     curve = animation and animation.drivers.find(key.path_from_id("value"))
     if not curve:
         return None
+    target = direct_target(curve)
+    return (target.id.session_uid, target.data_path) if target else ()
+
+
+def direct_target(curve):
     driver = curve.driver
     if not curve.mute and driver.type == "AVERAGE" and len(driver.variables) == 1:
         variable = driver.variables[0]
         target = variable.targets[0]
         if variable.type == "SINGLE_PROP" and target.id:
-            return target.id.session_uid, target.data_path
-    return ()
+            return target
+
+
+def static_slider(curve):
+    """A value copied from an unanimated shape key does not need a timeline bake."""
+    target = direct_target(curve)
+    return (target is not None and isinstance(target.id, bpy.types.Key)
+            and target.data_path.startswith("key_blocks[") and target.data_path.endswith("].value")
+            and not target.id.animation_data)
 
 
 def fingerprint(obj, params=None):
