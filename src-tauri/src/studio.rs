@@ -285,8 +285,8 @@ fn start_session(
         ));
     } else {
         let mut cmd = Command::new(blender()?);
-        cmd.args(["--background", "--factory-startup", "--threads", "2"]);
-        cmd.arg("--disable-autoexec");
+        // A command-line thread count would override the private Cycles budget.
+        cmd.args(["--background", "--factory-startup", "--disable-autoexec"]);
         if let Some(version) = parent {
             cmd.env("ZERO_STUDIO_FILE", &version.file);
             if let Some(source) = version.source_id() {

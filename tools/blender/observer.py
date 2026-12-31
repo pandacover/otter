@@ -76,7 +76,7 @@ class Observer:
             self.dirty = False
         if not self.process:
             self.process = subprocess.Popen([bpy.app.binary_path, "--background", "--factory-startup",
-                "--disable-autoexec", "--threads", "2", "--python-exit-code", "1",
+                "--disable-autoexec", "--python-exit-code", "1",
                 "--python", __file__, "--", str(folder)], stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -121,9 +121,9 @@ def feedback(folder, stream, cmd):
     for phase, file in (("before", "feedback-source.blend"), ("after", f"observer-{cmd['generation'] % 2}.blend")):
         if "FINISHED" not in bpy.ops.wm.open_mainfile(filepath=str(folder / file), load_ui=False, use_scripts=False):
             raise ValueError("Could not open a comparison snapshot.")
-        pixels, _ = stream.draw_feedback(folder, options)
+        pixels, metadata = stream.draw_feedback(folder, options)
         actor = cmd["actor"] if isinstance(cmd["actor"], str) else None
-        stream.publish_feedback(folder, actor, options, pixels, phase, result)
+        stream.publish_feedback(folder, actor, options, pixels, phase, result, metadata)
     return result
 
 

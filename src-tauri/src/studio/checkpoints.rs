@@ -491,6 +491,54 @@ fn lineage(parents: &HashMap<Uuid, Option<Uuid>>, mut id: Uuid) -> Vec<Uuid> {
     chain
 }
 
+// A recovery can span several commands. Read newest commands first, but keep
+// each batch in the order Blender applied it, even when timestamps coincide.
+fn activity_changes(events: &[Value], since: u64) -> Vec<String> {
+    let applied: Vec<_> = events.iter().filter(|e| e["phase"] == "applied").collect();
+    let mut changes = Vec::new();
+    for group in applied
+        .chunk_by(|a, b| a["batch"].is_string() && a["batch"] == b["batch"])
+        .rev()
+    {
+        if group.last().unwrap()["at"].as_u64().unwrap_or(0) < since {
+            continue;
+        }
+        let lead = group[0];
+        let (Some(detail), Some(name)) = (lead["detail"].as_str(), lead["name"].as_str()) else {
+            continue;
+        };
+        let count = lead["batchSize"].as_u64().unwrap_or(group.len() as u64);
+        let change = if count > 1 {
+            let detail = detail
+                .rsplit_once(" · center (")
+                .filter(|(label, _)| label.contains(" · pixel ("))
+                .map_or(detail, |(label, _)| label);
+            let mut change = format!("{count} edits · {name} · {detail}");
+            let mut seen = HashSet::from([name]);
+            let others: Vec<_> = group
+                .iter()
+                .filter_map(|e| e["name"].as_str())
+                .filter(|n| seen.insert(*n))
+                .take(3)
+                .collect();
+            if !others.is_empty() {
+                change.push_str(" + ");
+                change.push_str(&others.join(", "));
+            }
+            change
+        } else {
+            format!("{detail} · {name}")
+        };
+        if lead["batch"].is_string() || !changes.contains(&change) {
+            changes.push(change);
+            if changes.len() == 3 {
+                break;
+            }
+        }
+    }
+    changes
+}
+
 // Activity records carry the actual tool and target, including sculpt strokes
 // and bones which the transform undo stack does not describe.
 fn change_summary(link: &Link, current: &Value, frame: i64) -> String {
@@ -504,21 +552,8 @@ fn change_summary(link: &Link, current: &Value, frame: i64) -> String {
             .as_millis() as u64;
         if let Ok(feed) = read_json(&link.path("activity.json")) {
             if feed["ticket"] == current["ticket"] {
-                for event in feed["events"].as_array().into_iter().flatten().rev() {
-                    if event["phase"] != "applied" || event["at"].as_u64().unwrap_or(0) < since {
-                        continue;
-                    }
-                    if let (Some(detail), Some(name)) =
-                        (event["detail"].as_str(), event["name"].as_str())
-                    {
-                        let change = format!("{detail} · {name}");
-                        if !summary.contains(&change) {
-                            summary.push(change);
-                            if summary.len() == 3 {
-                                break;
-                            }
-                        }
-                    }
+                if let Some(events) = feed["events"].as_array() {
+                    summary = activity_changes(events, since);
                 }
             }
         }
@@ -845,6 +880,36 @@ impl Version {
         }
         Ok(saved)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn recovery_keeps_the_newest_batch_lead_and_counts_edits_separately() {
+    let item = |batch: &str, size: u64, name: &str, detail: &str| {
+        json!({"phase":"applied","at":10,"batch":batch,"batchSize":size,
+            "name":name,"detail":detail})
+    };
+    let events = [
+        json!({"phase":"applied","at":10,"name":"Camera","detail":"Move"}),
+        item("older", 6, "Cape", "Brush"),
+        item(
+            "latest",
+            4,
+            "Face",
+            "Brush · pixel (219, 171) · center (1, 2, 3)",
+        ),
+        item("latest", 4, "Eyes", "Brush"),
+        item("latest", 4, "Lashes", "Brush"),
+        item("latest", 4, "Pin lights", "Brush"),
+    ];
+    assert_eq!(
+        activity_changes(&events, 10),
+        [
+            "4 edits · Face · Brush · pixel (219, 171) + Eyes, Lashes, Pin lights",
+            "6 edits · Cape · Brush",
+            "Move · Camera",
+        ]
+    );
 }
 
 #[cfg(test)]

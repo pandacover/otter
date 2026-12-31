@@ -31,6 +31,8 @@ save a project copy to keep a standalone `.blend` at a chosen path.
 ## History and recovery
 
 Studio saves the starting scene and combines nearby edits into recovery saves.
+For a batch, History shows the edit count, the first change (including a stroke's
+pixel when available) and up to three more object names.
 An automatic save can lag the latest edit. The most recent completed save is
 the recovery point after a worker crash. A slow export alone never causes a
 restart. If the app exits, the next writable request can resume from history.
@@ -118,6 +120,11 @@ this agent in the current session. An edit can request `"feedback":{"set":"face"
 "shading":"solid"}` for a quick pair or choose `"lit"` for both images. Omit
 the override to keep each tile's shading. An `angles` sheet also accepts a
 fixed lens.
+
+In a headless session, repeating an unchanged named set reuses your latest
+image and returns fresh view IDs for picking. A matching edit uses that image
+as its before view. Another edit, a restore or switching views can require a
+fresh render.
 
 For a reversible adjustment, use `study` and then `create` with the same
 modeling parameters and the returned token. The first example creates or

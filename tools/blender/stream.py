@@ -12,7 +12,7 @@ view = None  # Injected by bridge.helper, never imported from the user's Python 
 _streams = OrderedDict()
 _cameras = {}  # Per actor, None is the last published view and strings are saved sets.
 _picks = {}    # Only pixels from the actor's most recent published observation.
-_Published = namedtuple("_Published", "pixels tiles options")
+_Published = namedtuple("_Published", "pixels tiles options metadata")
 _session = None
 _generation = 0
 director_view = None
@@ -250,6 +250,14 @@ def _feedback_info(options):
     return info
 
 
+def _cached(folder, actor, options):
+    """Only the current headless observation can stand in for a fresh render."""
+    last = _picks.get(actor)
+    if (bpy.app.background and last and _session == (str(folder), *_current_scene())
+            and options == last.options):
+        return last
+
+
 def _draw_views(folder, options):
     """Render each private camera in its own frame and compose one sheet."""
     if "views" not in options:
@@ -277,12 +285,12 @@ def draw_feedback(folder, options):
     return _draw_views(folder, options)
 
 
-def publish_feedback(folder, actor, options, pixels, phase, report):
+def publish_feedback(folder, actor, options, pixels, phase, report, metadata=None):
     view.publish(folder, pixels, phase + ".png")
     report.update(_feedback_info(options))
     report[phase] = True
     if phase == "after" and actor:
-        _remember(actor, options, pixels, report, activate=False)
+        _remember(actor, options, pixels, report, activate=False, metadata=metadata)
 
 
 class Comparison:
@@ -324,11 +332,11 @@ class Comparison:
         return dict(id=actor, view=options)
 
     def _pixels(self, phase):
-        if phase == "before" and bpy.app.background and self.actor in _picks:
-            last = _picks[self.actor]
-            if _session == (str(self.folder), *_current_scene()) and self.options == last.options:
-                return last.pixels
-        return _draw_views(self.folder, self.options)[0]
+        if phase == "before":
+            last = _cached(self.folder, self.actor, self.options)
+            if last:
+                return last.pixels, last.metadata
+        return _draw_views(self.folder, self.options)
 
     def capture(self, phase, report):
         try:
@@ -340,8 +348,8 @@ class Comparison:
                 with view.at_frame(self.options.get("frame")):
                     self.surfaces[phase] = view.geometry(view.meshes(self.options["selection"]))
             else:
-                pixels = self._pixels(phase)
-                publish_feedback(self.folder, self.actor, self.options, pixels, phase, report)
+                pixels, metadata = self._pixels(phase)
+                publish_feedback(self.folder, self.actor, self.options, pixels, phase, report, metadata)
         except Exception as exc:
             # A failed preview must neither abort the edit nor substitute a
             # differently framed or lit camera for one side of a comparison.
@@ -541,7 +549,7 @@ def _named(actor, cmd, params):
     return dict(tiles[0], views=tiles, set=name)
 
 
-def _remember(actor, options, pixels, info, source=None, *, activate=True):
+def _remember(actor, options, pixels, info, source=None, *, activate=True, metadata=None):
     """Commit cameras and pick handles only after a successful publication."""
     if source:
         samples = list(source.buffer)[-len(info["frames"]):]
@@ -565,6 +573,7 @@ def _remember(actor, options, pixels, info, source=None, *, activate=True):
         cameras[None] = _Camera(options)
         if "set" in options:
             cameras[options["set"]] = cameras[None]
+            metadata = info.copy()  # Save projection details before assigning fresh handles.
     if not tiles[0].get("lens"):
         _picks.pop(actor, None)
         return  # The scene camera has no orthographic picking lens.
@@ -584,7 +593,7 @@ def _remember(actor, options, pixels, info, source=None, *, activate=True):
         details.append(detail)
     # Share the original NumPy backing with the tiles. For a playback strip
     # the comparison camera is only the last observed sample.
-    _picks[actor] = _Published(samples[-1][0] if source else pixels, picks, options)
+    _picks[actor] = _Published(samples[-1][0] if source else pixels, picks, options, metadata)
     info["viewIds"] = list(picks)
     if len(tiles) == 1:
         info.update(viewId=details[0]["viewId"], resolution=size)
@@ -723,7 +732,11 @@ def observe(folder, cmd):
         return dict(info, actor=actor, action=action, image=True, width=pixels.shape[1], height=pixels.shape[0])
     elif action in ("view", "snapshot", "angles") and ("set" in params or "views" in params):
         options = _named(actor, cmd, params)
-        pixels, info = _draw_views(folder, options)
+        last = _cached(folder, actor, options)
+        if last and last.metadata:
+            pixels, info = last.pixels, last.metadata.copy()
+        else:
+            pixels, info = _draw_views(folder, options)
     elif action in ("view", "snapshot", "angles"):
         multi = action == "angles" or bool(params.get("angles"))
         options = settings(cmd, params, current, False, multi)
