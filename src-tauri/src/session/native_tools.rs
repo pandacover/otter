@@ -11,7 +11,7 @@ mod sandbox;
 mod shell;
 
 // The app server persists dynamic tool schemas for the lifetime of a thread.
-pub(super) const STUDIO_TOOLS_VERSION: u64 = 10;
+pub(super) const STUDIO_TOOLS_VERSION: u64 = 11;
 pub(super) const THREAD_TOOLS_VERSION: u64 = 8;
 
 pub(super) fn run_helper() -> bool {

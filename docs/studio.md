@@ -50,8 +50,10 @@ Use `zero_blender` in the conversation that owns the work. A writable
 {"op":"session","params":{"action":"open","path":"characters/lead.blend"}}
 ```
 
-The other session actions are `status`, `new`, `resume` and `save`. Save takes
-an unused `.blend` path. Inspect returns object names, project direction,
+The other session actions are `status`, `new`, `resume` and `save`. Status
+reports `connected` and `ready` separately. Reads such as `details`, `study`
+and lock listing wait for an in-flight save or sync. Save takes an unused
+`.blend` path. Inspect returns object names, project direction,
 recent designs and surface comments. Read the director's instructions before
 changing the scene. Use the exact object and bone names reported by Blender.
 
@@ -88,6 +90,56 @@ the design as a candidate.
 {"op":"checkpoint","params":{"action":"list","query":"soft rim"}}
 {"op":"memory","params":{"action":"list","query":"approved"}}
 ```
+
+## Compare and sculpt from the agent's view
+
+One `view` is enough. The next edit reuses the agent's framing and shading
+for both images. For several angles, give the set and each tile a name.
+Choose the objects, lights, frame, orbit or returned `lens` for each tile.
+Use names from the current scene.
+
+```json
+{
+  "op": "view",
+  "params": {
+    "set": "face",
+    "selection": ["Face", "Eyes", "Lashes"],
+    "resolution": 384,
+    "views": [
+      {"name": "front", "angle": "front", "frame": 1, "shading": "solid"},
+      {"name": "profile", "orbit": [65, 0], "frame": 5, "shading": "lit", "lights": ["Key", "Rim"]}
+    ]
+  }
+}
+```
+
+Reuse the set with `{"op":"view","params":{"set":"face"}}`. The set belongs to
+this agent in the current session. An edit can request `"feedback":{"set":"face",
+"shading":"solid"}` for a quick pair or choose `"lit"` for both images. Omit
+the override to keep each tile's shading. An `angles` sheet also accepts a
+fixed lens.
+
+For a reversible adjustment, use `study` and then `create` with the same
+modeling parameters and the returned token. The first example creates or
+selects a key and links matching sliders. The second previews a stroke.
+
+```jsonl
+{"op":"study","tool":"modeling","name":"Face","params":{"action":"shapeKey","shapeKey":"Nose","value":0.6,"links":["Eyes","Lashes"]}}
+{"op":"study","tool":"modeling","name":"Face","params":{"action":"brush","shapeKey":"Nose","viewId":"<fresh tile viewId>","pixel":[192,192],"radius":0.01,"brush":"grab","delta":[0,0.002,0],"symmetry":"X"}}
+```
+
+Request a fresh view after creating the key. Use `viewId` from the latest
+orthographic image or its `views` entry. Pixels start at the tile's upper left.
+A surface comment can supply `"pin":"<surfacePins id>"` in place of `viewId`
+and `pixel`. The study reports the surface hit and shows the affected vertices.
+Review it before committing. An edit or restore expires the old picks.
+For the next stroke use the fresh `feedback.viewId` or
+`feedback.views` entry from the after image.
+
+A brush can use `mask.indices`, a vertex group in `mask.group`, or both.
+Set `mask.invert` to reverse the weights. A named key keeps Basis and other
+keys intact. Linked sliders share strength. Sculpt each mesh's own key to
+shape its geometry.
 
 ## Runtime and verification
 

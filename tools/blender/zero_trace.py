@@ -26,7 +26,7 @@ class Recorder:
             return
         try:
             event = dict(sample, actor=actor, name=name, phase=phase, id=uuid.uuid4().hex,
-                         at=int(time.time()*1000), frame=bpy.context.scene.frame_current)
+                         at=int(time.time()*1000), frame=sample.get("frame", bpy.context.scene.frame_current))
             if (before and before["kind"] == sample["kind"]
                     and before["points"] != sample["points"]
                     and len(before["points"]) == len(sample["points"])):

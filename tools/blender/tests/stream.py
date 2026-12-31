@@ -119,9 +119,26 @@ with tempfile.TemporaryDirectory() as tmp:
     strip = observe("A", "read", count=4)
     assert strip["frames"] == [1, 2, 3, 1] and strip["width"] == 384 and strip["lens"] == a["lens"]
     assert observe("B", "read", strip=True)["frames"] == [5] * 4
-    contact = observe("A", "angles")
+    contact = observe("A", "angles", lens=a["lens"])
     assert len(contact["angles"]) == 6 and contact["width"] == 288
+    for angle, tile in zip(contact["angles"], contact["views"], strict=True):
+        options, pixels = stream.rendered("A", tile["viewId"])
+        assert options["lens"] == dict(a["lens"], angle=angle) and pixels.shape == (96, 96, 3)
     assert observe("A", "configure", pan=[.25, 0])["lens"] != a["lens"]
+    # The tile label must not be mistaken for its selected object, and an
+    # actor's last one-off observation wins over a still-running stream.
+    face = stream.observe(folder, dict(op="view", actor="A", params=dict(
+        set="face", resolution=96, views=[
+            dict(name="front", angle="front", frame=1, selection=[cube.name], lights=[]),
+            dict(name="profile", orbit=[65, 0], frame=3, selection=[other.name],
+                 resolution=64, shading="lit", lights=["Light"], samples=1, denoise=False)])))
+    front, profile = face["views"]
+    assert (front["x"], profile["x"], profile["y"]) == (0, 112, 16)
+    options, pixels = stream.rendered("A", profile["viewId"])
+    assert options["lens"] == profile["lens"] and options["lens"]["orbit"] == [65, 0]
+    assert options["frame"] == 3 and options["selection"] == {other.name: other.session_uid}
+    assert options["lights"] == ["Light"] and pixels.shape == (64, 64, 4)
+    assert workspace() == original
     # A script can replace an object while retaining its logical name. A read
     # immediately after the edit must not return any old pixels or advance time.
     name = other.name
@@ -131,6 +148,15 @@ with tempfile.TemporaryDirectory() as tmp:
     replacement.name = name
     layer.update()
     stream.invalidate(folder)
+    try:
+        stream.rendered("A", profile["viewId"])
+        raise AssertionError("Pre-edit tile was still pickable")
+    except ValueError:
+        pass
+    fast = stream.feedback("A", dict(set="face", shading="solid"))
+    assert all(tile["shading"] == "solid" for tile in fast["views"])
+    assert fast["views"][1]["selection"] == {name: replacement.session_uid}
+    assert stream.feedback("A")["views"][1]["shading"] == "lit"
     fresh = stream.observe(folder, dict(op="stream", actor="B", params=dict(action="read", strip=True)))
     assert fresh["frames"] == [5] and fresh["sequence"] > 4 and fresh["lens"] == b["lens"]
     assert stream.feedback("B")["selection"] == {name: replacement.session_uid}
@@ -157,10 +183,51 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         view.render_pixels = render
     assert observe("A", "read")["shading"] == "solid"
+    profile_lens = dict(a["lens"], orbit=[65, 0])
     lit = stream.observe(folder, dict(op="view", actor="A", name=cube.name, frame=2,
-                         params=dict(resolution=640, shading="lit", samples=2, lens=a["lens"])))
-    assert lit["denoise"] and lit["width"] == 640 and lit["lens"] == a["lens"]
+                         params=dict(resolution=640, shading="lit", samples=2, lens=profile_lens)))
+    assert lit["denoise"] and lit["width"] == 640 and lit["lens"] == profile_lens
+    camera = stream.feedback("A")
+    assert camera["frame"] == 2 and camera["shading"] == "lit" and camera["lens"] == profile_lens
+    assert stream.rendered("A", lit["viewId"])[0] == camera
     assert workspace() == original and list(folder.iterdir()) == [path]
+
+    def cached_before(camera):
+        pair = stream.Comparison(folder, [dict(name=cube.name, uid=cube.session_uid)], camera, actor="A")
+        report = {}
+        view.render_pixels = fail  # A matching headless comparison must not run Cycles twice.
+        try:
+            pair.capture("before", report)
+        finally:
+            view.render_pixels = render
+        assert report["before"] and (folder / "before.png").read_bytes() == path.read_bytes()
+        assert "viewId" not in report and not any("viewId" in tile for tile in report.get("views", []))
+        return pair, report
+
+    cached_before(camera)
+    reused = stream.observe(folder, dict(op="view", actor="A", params=dict(set="face")))
+    assert reused["lenses"] == face["lenses"] and reused["viewIds"] != face["viewIds"]
+    pair, report = cached_before(stream.feedback("A"))
+    pair.capture("after", report)
+    assert report["after"] and report["lenses"] == face["lenses"]
+    assert [tile["frame"] for tile in report["views"]] == [1, 3]
+    assert (folder / "after.png").read_bytes() == path.read_bytes() and workspace() == original
+
+    stream.invalidate(folder, "A", report)
+    next_id = report["views"][1]["viewId"]
+    assert next_id not in reused["viewIds"] and stream.rendered("A", next_id)[0]["frame"] == 3
+
+    # Invalidation forces a new render. A failed preview is reported on each side.
+    stream.invalidate(folder)
+    view.render_pixels = fail
+    try:
+        failed = {}
+        for phase in ("before", "after"):
+            pair.capture(phase, failed)
+            assert failed[phase + "Error"] == "failed render"
+        assert workspace() == original
+    finally:
+        view.render_pixels = render
     stream.reset()
     assert not stream._streams and stream.director_view is None
 

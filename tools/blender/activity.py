@@ -25,14 +25,38 @@ def _sample(obj, kind, detail, coords, radius=None):
 def _cage(obj, p, result):
     mesh = obj.data
     action = p.get("action")
-    if action == "sculpt" or p.get("stroke"):
-        path = p.get("stroke")
+    name = p.get("shapeKey")
+    suffix = f" · {name}" if name else ""
+    if action == "shapeKey":
+        return _sample(obj, "object", "Shape key" + suffix, [Vector()])
+
+    if action == "brush" and ("center" in p or "pixel" in p or "pin" in p):
+        label = "Brush" + suffix
+        if "pixel" in p:
+            x, y = p["pixel"]
+            label += f" · pixel ({x}, {y})"
+        elif "pin" in p:
+            label += " · pin"
+        # A pick may still be unresolved before execution. Its nearest vertex
+        # and the default inspection index are not the brush center.
+        if "center" not in p:
+            return _sample(obj, "object", label, [Vector()])
+        x, y, z = p["center"]
+        label += f" · center ({x:.6g}, {y:.6g}, {z:.6g})"
+        return _sample(obj, "brush", label, [Vector((x, y, z))], p["radius"])
+
+    key = mesh.shape_keys.key_blocks.get(name) if name and mesh.shape_keys else None
+    vertices = key.data if key else mesh.vertices
+    if action in ("sculpt", "brush") or p.get("stroke"):
+        path = p.get("stroke", [p.get("index")] if action == "brush" else None)
         if not isinstance(path, list) or not 1 <= len(path) <= 32:
             return None
         if not all(type(i) is int and 0 <= i < len(mesh.vertices) for i in path):
             return None
         label = "Sculpt" if action else "Preview sculpt"
-        return _sample(obj, "brush", label, (mesh.vertices[i].co for i in path), p["radius"])
+        if action == "brush":
+            label = f"Brush vertex {path[0]}" if len(path) == 1 else "Brush"
+        return _sample(obj, "brush", label + suffix, (vertices[i].co for i in path), p["radius"])
 
     kind = {"extrude": "face", "subdivide": "edge", "weight": "vertex"}.get(
         action, p.get("element", "vertex"))
@@ -43,7 +67,7 @@ def _cage(obj, p, result):
         if not result:
             return None
         kind, index = result["element"], result["index"]
-    elements = {"vertex": mesh.vertices, "edge": mesh.edges, "face": mesh.polygons}.get(kind)
+    elements = {"vertex": vertices, "edge": mesh.edges, "face": mesh.polygons}.get(kind)
     if elements is None or type(index) is not int or not 0 <= index < len(elements):
         return None
     item = elements[index]
@@ -52,8 +76,8 @@ def _cage(obj, p, result):
     if kind == "face" and item.loop_total > 64:
         # Never truncate a polygon into an incorrect closed outline.
         return None
-    coords = [item.co] if kind == "vertex" else (mesh.vertices[i].co for i in item.vertices)
-    return _sample(obj, kind, f"{(action or 'inspect').capitalize()} {kind} {index}", coords)
+    coords = [item.co] if kind == "vertex" else (vertices[i].co for i in item.vertices)
+    return _sample(obj, kind, f"{(action or 'inspect').capitalize()} {kind} {index}{suffix}", coords)
 
 
 def sample(cmd, result=None):
@@ -71,7 +95,11 @@ def sample(cmd, result=None):
         if tool == "modeling" and action not in ("repair", "normals"):
             if obj.type != "MESH" or obj.mode != "OBJECT":
                 return None
-            return _cage(obj, params, result)
+            sample = _cage(obj, params, result)
+            # A pose can move the visible surface away from its editable cage.
+            if sample and cmd.get("hit"):
+                sample.update(points=[cmd["hit"]["world"]], frame=cmd["hit"]["frame"])
+            return sample
 
         bone = edit.get("bone") or params.get("bone") or cmd.get("curveBone") or cmd.get("bone")
         if not bone and tool == "rigging" and op == "study" and obj.type == "ARMATURE":

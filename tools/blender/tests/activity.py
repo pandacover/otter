@@ -29,6 +29,23 @@ assert brush["points"] == [[10, 23, 30], [10, 20, 30]] and brush["radius"] == 2
 assert activity.sample(dict(stroke, uid=-1)) is None
 assert activity.sample(dict(cmd, params=dict(index=-1))) is None
 
+# A resolved surface pick also carries a nearest index. The brush is between vertices.
+dab = dict(action="brush", radius=.5, shapeKey="Nose")
+for source in ({}, dict(viewId="front", pixel=[0, 12]), dict(pin={"worldAtCapture": [11, 20.75, 30]})):
+    if source:
+        pending = activity.sample(dict(cmd, params=dict(dab, **source)))
+        assert pending["kind"] == "object" and "vertex" not in pending["detail"]
+    target = dict(dab, center=[.5, .25, 0], **source)
+    if source:
+        target["index"] = 0
+    brush = activity.sample(dict(cmd, op="create", params=target))
+    assert brush["kind"] == "brush" and brush["points"] == [[11, 20.75, 30]] and brush["radius"] == 2
+    assert "Nose" in brush["detail"] and "vertex" not in brush["detail"]
+obj.shape_key_add(name="Basis")
+obj.shape_key_add(name="Nose").data[0].co.z = .5
+indexed = activity.sample(dict(cmd, params=dict(dab, index=0)))
+assert "vertex 0" in indexed["detail"] and indexed["points"] == [[10, 20, 32]]
+
 bpy.ops.object.armature_add(location=(2, 3, 4))
 rig = bpy.context.object
 bone = rig.pose.bones[0]

@@ -144,12 +144,16 @@ fn operate(
     previous: Option<&Link>,
 ) -> Result<Value> {
     if action == "status" {
-        let phase = match previous {
-            Some(link) if link.admits(thread) => link.status(&Value::Null, true)?["phase"].clone(),
-            Some(_) => json!("occupied"),
-            None => json!("offline"),
+        let status = match previous {
+            Some(link) if link.admits(thread) => link.status(&Value::Null, true)?,
+            Some(_) => json!({"phase":"occupied"}),
+            None => json!({"phase":"offline"}),
         };
-        return Ok(json!({"connected":phase=="online","phase":phase}));
+        let connected = status["phase"] == "online";
+        return Ok(json!({
+            "connected":connected, "phase":status["phase"],
+            "ready":connected && status["busy"] == false
+        }));
     }
     ensure!(
         matches!(action, "new" | "open" | "ensure" | "resume" | "save"),
@@ -232,6 +236,22 @@ async fn resume_after_worker_exit() {
     let session = |action| ensure_agent_session(owner, vault.path(), true, action, &Value::Null);
     let state = session("ensure").await.unwrap();
     assert_eq!(state["collab"]["live"], true);
+    let link = active_link().unwrap();
+    {
+        let _saving = link.pending.lock().unwrap();
+        let status = operate(
+            owner,
+            vault.path(),
+            true,
+            "status",
+            &Value::Null,
+            Some(&link),
+        )
+        .unwrap();
+        assert_eq!(status["connected"], true);
+        assert_eq!(status["ready"], false);
+    }
+    assert_eq!(session("status").await.unwrap()["ready"], true);
     let cube = state["objects"]
         .as_array()
         .unwrap()
@@ -242,7 +262,22 @@ async fn resume_after_worker_exit() {
         "file":state["file"],"ticket":state["ticket"],"epoch":state["collab"]["epoch"],
         "name":"Cube","uid":cube["uid"],"stamp":cube["stamp"],
         "edit":{"kind":"location","value":[2,0,0]}});
+    // A pick and the automatic comparison must use the very same private
+    // frame and pixels. The camera must not refit after the cube moves.
+    let mut view = edit.clone();
+    view["op"] = json!("view");
+    view["params"] = json!({"angle":"front","resolution":128,"frame":3});
+    let image = agent(owner, view.clone()).await.unwrap();
+    view["op"] = json!("study");
+    view["tool"] = json!("modeling");
+    view["params"] = json!({"action":"brush","brush":"grab","delta":[0,0,0.1],
+        "radius":2,"pixel":[64,64],"viewId":image["viewId"]});
+    let hit = agent(owner, view).await.unwrap();
+    assert_eq!(hit["hit"]["frame"], 3);
+    assert_ne!(hit["image"], image["image"]);
     let changed = agent_in(owner, edit, vault.path(), true).await.unwrap();
+    assert_eq!(changed["feedback"]["before"], image["image"]);
+    assert_eq!(changed["feedback"]["lens"], image["lens"]);
     assert_eq!(state["session"], changed["session"]);
     let previous = active_link().unwrap();
     let deadline = Instant::now() + Duration::from_secs(25);

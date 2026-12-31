@@ -38,7 +38,7 @@ def sheet(images, columns):
     if len(images) == 1:
         return images[0]
     rows = math.ceil(len(images) / columns)
-    height, width, channels = images[0].shape
+    height, width, channels = map(max, zip(*(image.shape for image in images)))
     scale = min(1., 2048 / max(height * rows, width * columns))
     h, w = max(1, int(height * scale)), max(1, int(width * scale))
     canvas = np.zeros((rows * h, columns * w, channels), dtype=np.uint8)
@@ -47,11 +47,16 @@ def sheet(images, columns):
         canvas[:, :, 3] = 255
     for i, tile in enumerate(images):
         row, col = divmod(i, columns)
-        if tile.shape[:2] != (h, w):
-            y = np.arange(h) * tile.shape[0] // h
-            x = np.arange(w) * tile.shape[1] // w
+        # Keep the original pixels of smaller named views inside their cells.
+        # Only long stream strips need downsampling.
+        th, tw = tile.shape[:2]
+        if scale < 1:
+            th, tw = max(1, int(th * scale)), max(1, int(tw * scale))
+            y = np.arange(th) * tile.shape[0] // th
+            x = np.arange(tw) * tile.shape[1] // tw
             tile = tile[y[:, None], x]
-        canvas[row*h:(row+1)*h, col*w:(col+1)*w] = tile
+        top, left = row*h + (h-th)//2, col*w + (w-tw)//2
+        canvas[top:top+th, left:left+tw, :tile.shape[2]] = tile
     return canvas
 
 
@@ -331,6 +336,25 @@ def render_pixels(preview, folder):
         path.unlink(missing_ok=True)
 
 
+def lights(names=None):
+    """Resolve a private light selection without toggling scene visibility."""
+    objects = bpy.context.view_layer.objects
+    if names is None:
+        return [obj for obj in objects if obj.type in ("LIGHT", "LIGHT_PROBE")
+                and not obj.hide_render and obj.visible_get()]
+    if isinstance(names, str):
+        names = [names]
+    if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+        raise ValueError("Choose lights by object name.")
+    result = []
+    for name in dict.fromkeys(names):
+        obj = objects.get(name)
+        if not obj or obj.type not in ("LIGHT", "LIGHT_PROBE"):
+            raise ValueError(f"Inspection light {name!r} is missing or changed.")
+        result.append(obj)
+    return result
+
+
 def cycles(folder, objects, pose, options):
     """Never render in a user's window, mutate shared IDs or use a project output path."""
     scene = bpy.context.scene
@@ -369,17 +393,17 @@ def cycles(folder, objects, pose, options):
         if pose:
             # Only the copy's root collection is private. Never unlink from
             # a nested collection or toggle hide_render on a shared object.
-            lights = [o for o in bpy.context.view_layer.objects if o.type in ("LIGHT", "LIGHT_PROBE")
-                      and not o.hide_render and o.visible_get()]
-            if options.get("selection") or neutral:
+            available = lights()
+            sources = available if options.get("lights") is None else lights(options["lights"])
+            if options.get("selection") or neutral or sources != available:
                 root = preview.collection
                 for child in list(root.children):
                     root.children.unlink(child)
                 for obj in list(root.objects):
                     root.objects.unlink(obj)
-                for obj in objects + ([] if neutral else lights):
+                for obj in objects + ([] if neutral else sources):
                     root.objects.link(obj)
-            if neutral or (not lights and not scene.world):
+            if neutral or (not sources and not scene.world):
                 world = bpy.data.worlds.new("Studio preview")
                 cleanup.callback(bpy.data.worlds.remove, world)
                 world.color = (.85, .85, .85)
@@ -424,6 +448,8 @@ def cycles(folder, objects, pose, options):
                                (" with OpenImageDenoise." if denoise else "."))
         if not pose:
             info["camera"] = scene.camera.name
+        elif not neutral:
+            info["lights"] = [obj.name for obj in sources]
         return pixels, info
 
 
