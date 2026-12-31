@@ -213,6 +213,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert [tile["frame"] for tile in report["views"]] == [1, 3]
     assert (folder / "after.png").read_bytes() == path.read_bytes() and workspace() == original
 
+    stream.invalidate(folder, "A", report)
+    next_id = report["views"][1]["viewId"]
+    assert next_id not in reused["viewIds"] and stream.rendered("A", next_id)[0]["frame"] == 3
+
     # Invalidation forces a new render. A failed preview is reported on each side.
     stream.invalidate(folder)
     view.render_pixels = fail

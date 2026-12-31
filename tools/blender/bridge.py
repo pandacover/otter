@@ -548,7 +548,6 @@ def live_edit(cmd, current):
                 report["previewError"] = str(exc)
     if not defer and comparison.automatic:
         comparison.capture("after", report)
-        comparison.surfaces.clear()
     elif defer and not private_stream:
         try:
             if comparison.automatic:
@@ -860,7 +859,7 @@ def tick():
                         last_checkpoint = last_id
                     if op in ("edit", "create", "batch", "undoEdit", "frame", "color", "mergeVersion") or (
                             op == "python" and result.get("published")):
-                        stream.invalidate(folder)
+                        stream.invalidate(folder, actor, result)
                         if observer:
                             observer.dirty = True
                     if cmd.get("name") and op in ("details", "study", "diagnose", "motion"):

@@ -133,6 +133,8 @@ orthographic image or its `views` entry. Pixels start at the tile's upper left.
 A surface comment can supply `"pin":"<surfacePins id>"` in place of `viewId`
 and `pixel`. The study reports the surface hit and shows the affected vertices.
 Review it before committing. An edit or restore expires the old picks.
+For the next stroke use the fresh `feedback.viewId` or
+`feedback.views` entry from the after image.
 
 A brush can use `mask.indices`, a vertex group in `mask.group`, or both.
 Set `mask.invert` to reverse the weights. A named key keeps Basis and other

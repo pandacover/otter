@@ -12,7 +12,7 @@ view = None  # Injected by bridge.helper, never imported from the user's Python 
 _streams = OrderedDict()
 _cameras = {}  # Per actor, None is the last published view and strings are saved sets.
 _picks = {}    # Only pixels from the actor's most recent published observation.
-_Published = namedtuple("_Published", "pixels tiles")
+_Published = namedtuple("_Published", "pixels tiles options")
 _session = None
 _generation = 0
 director_view = None
@@ -131,12 +131,16 @@ class _Camera:
             self.error = str(exc)
 
 
-def invalidate(folder):
+def invalidate(folder, actor=None, report=None):
     """Keep private framing across a logical edit. No sample predates the edit."""
     global _session
     scene = bpy.context.scene
     _session = (str(folder), *_current_scene())
+    # Only the new after image belongs to the edited scene.
+    latest = _picks.get(actor)
     _picks.clear()
+    if latest and report and report.get("viewIds") == list(latest.tiles):
+        _picks[actor] = latest
     for cameras in _cameras.values():
         for camera in set(cameras.values()):
             camera.refresh()
@@ -173,14 +177,12 @@ def feedback(actor, request=None):
     name = request.get("set")
     if name is not None and (not isinstance(name, str) or not name):
         raise ValueError("Choose a named view set.")
-    saved = _cameras.get(actor, {}).get(name)
-    if name is not None and not saved:
-        raise ValueError(f"No private view set named {name!r}.")
-    if name is not None or default is None:
+    if default is None or (name is not None and default.get("set") != name):
+        saved = _cameras.get(actor, {}).get(name)
         if saved and not saved.error:
             default = saved.options
         elif name is not None:
-            raise ValueError(saved.error)
+            raise ValueError(saved.error if saved else f"No private view set named {name!r}.")
         else:
             current = _streams.get(actor)
             if current and current.active:
@@ -207,7 +209,10 @@ def rendered(actor, view_id):
     if not batch or view_id not in batch.tiles or not _session or _session[1:] != _current_scene():
         raise ValueError("View is stale or unavailable. Request a fresh private view.")
     options, pixels = batch.tiles[view_id]
-    return deepcopy(options), pixels.copy()
+    # Picking overlays copy only when painting. A ray cast can borrow the tile.
+    image = pixels.view()
+    image.flags.writeable = False
+    return deepcopy(options), image
 
 
 def _freeze(options, info):
@@ -272,6 +277,14 @@ def draw_feedback(folder, options):
     return _draw_views(folder, options)
 
 
+def publish_feedback(folder, actor, options, pixels, phase, report):
+    view.publish(folder, pixels, phase + ".png")
+    report.update(_feedback_info(options))
+    report[phase] = True
+    if phase == "after" and actor:
+        _remember(actor, options, pixels, report, activate=False)
+
+
 class Comparison:
     """One Live Edit transaction. Never update the actor's stream or camera."""
 
@@ -312,9 +325,9 @@ class Comparison:
 
     def _pixels(self, phase):
         if phase == "before" and bpy.app.background and self.actor in _picks:
-            last = _cameras[self.actor][None]
+            last = _picks[self.actor]
             if _session == (str(self.folder), *_current_scene()) and self.options == last.options:
-                return _picks[self.actor].pixels
+                return last.pixels
         return _draw_views(self.folder, self.options)[0]
 
     def capture(self, phase, report):
@@ -328,30 +341,27 @@ class Comparison:
                     self.surfaces[phase] = view.geometry(view.meshes(self.options["selection"]))
             else:
                 pixels = self._pixels(phase)
-                view.publish(self.folder, pixels, phase + ".png")
-                report.update(_feedback_info(self.options))
-                report[phase] = True
+                publish_feedback(self.folder, self.actor, self.options, pixels, phase, report)
         except Exception as exc:
             # A failed preview must neither abort the edit nor substitute a
             # differently framed or lit camera for one side of a comparison.
             report[phase + "Error"] = str(exc)
         if phase == "after" and self.surfaces:
             self.render_pair(report)
+            self.surfaces.clear()
 
     def render_pair(self, report):
         try:
             pose = view.comparison_pose([surface[1] for surface in self.surfaces.values()], self.options["angle"])
             frame = self.options.get("frame")
-            report.update(lens=pose[0], frame=bpy.context.scene.frame_current if frame is None else frame,
-                          shading="solid")
+            self.options.update(lens=pose[0], frame=bpy.context.scene.frame_current if frame is None else frame)
         except Exception as exc:
             report["previewError"] = str(exc)
             return
         for phase, surface in self.surfaces.items():
             try:
                 pixels = view.solid(surface, pose, self.options["resolution"])
-                view.publish(self.folder, pixels, phase + ".png")
-                report[phase] = True
+                publish_feedback(self.folder, self.actor, self.options, pixels, phase, report)
             except Exception as exc:
                 report[phase + "Error"] = str(exc)
 
@@ -455,6 +465,7 @@ def settings(cmd, params, previous, streaming, sheet):
     if shading not in ("solid", "textured", "lit"):
         raise ValueError("Choose solid, textured or lit shading.")
     if camera:
+        frozen = None
         shading = "lit"
         if selection or any(k in params for k in ("pan", "orbit", "zoom")):
             raise ValueError("Use an orthographic angle to frame a selection, pan, orbit or zoom.")
@@ -478,7 +489,7 @@ def settings(cmd, params, previous, streaming, sheet):
         frame = params.get("frame", base.get("frame"))
     if frame is None and loop:
         frame = first
-    elif frame is None and bpy.app.background:
+    elif frame is None and bpy.app.background and scene.frame_subframe:
         # Saved lenses and picks use integer frames even on a fractional playhead.
         frame = scene.frame_current
     if loop and "frame" not in params and cmd.get("frame") is None and not first <= frame <= end:
@@ -530,7 +541,7 @@ def _named(actor, cmd, params):
     return dict(tiles[0], views=tiles, set=name)
 
 
-def _remember(actor, options, pixels, info, source=None):
+def _remember(actor, options, pixels, info, source=None, *, activate=True):
     """Commit cameras and pick handles only after a successful publication."""
     if source:
         samples = list(source.buffer)[-len(info["frames"]):]
@@ -548,10 +559,12 @@ def _remember(actor, options, pixels, info, source=None):
         tiles = [_freeze(options, info)]
         columns = 1
 
-    cameras = _cameras.setdefault(actor, {})
-    cameras[None] = _Camera(options)
-    if "set" in options:
-        cameras[options["set"]] = cameras[None]
+    # An edit's shading override must not overwrite a saved camera.
+    if activate:
+        cameras = _cameras.setdefault(actor, {})
+        cameras[None] = _Camera(options)
+        if "set" in options:
+            cameras[options["set"]] = cameras[None]
     if not tiles[0].get("lens"):
         _picks.pop(actor, None)
         return  # The scene camera has no orthographic picking lens.
@@ -571,7 +584,7 @@ def _remember(actor, options, pixels, info, source=None):
         details.append(detail)
     # Share the original NumPy backing with the tiles. For a playback strip
     # the comparison camera is only the last observed sample.
-    _picks[actor] = _Published(samples[-1][0] if source else pixels, picks)
+    _picks[actor] = _Published(samples[-1][0] if source else pixels, picks, options)
     info["viewIds"] = list(picks)
     if len(tiles) == 1:
         info.update(viewId=details[0]["viewId"], resolution=size)

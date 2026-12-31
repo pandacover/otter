@@ -121,12 +121,9 @@ def feedback(folder, stream, cmd):
     for phase, file in (("before", "feedback-source.blend"), ("after", f"observer-{cmd['generation'] % 2}.blend")):
         if "FINISHED" not in bpy.ops.wm.open_mainfile(filepath=str(folder / file), load_ui=False, use_scripts=False):
             raise ValueError("Could not open a comparison snapshot.")
-        pixels, meta = stream.draw_feedback(folder, options)
-        stream.view.publish(folder, pixels, phase + ".png")
-        for key in ("lens", "frame", "shading", "lights", "set", "views", "angles", "lenses", "columns", "tileResolution"):
-            if key in meta:
-                result[key] = meta[key]
-        result[phase] = True
+        pixels, _ = stream.draw_feedback(folder, options)
+        actor = cmd["actor"] if isinstance(cmd["actor"], str) else None
+        stream.publish_feedback(folder, actor, options, pixels, phase, result)
     return result
 
 
@@ -161,7 +158,8 @@ def background(folder):
                     if cmd["op"] != "feedback" and "FINISHED" not in bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False, use_scripts=False):
                         raise ValueError("The background observer could not load this scene.")
                     generation = cmd["generation"]
-                    stream.invalidate(folder)
+                    actor = cmd["actor"] if isinstance(cmd.get("actor"), str) else None
+                    stream.invalidate(folder, actor, result)
                 if cmd.get("name"):
                     cmd["uid"] = bpy.context.view_layer.objects[cmd["name"]].session_uid
                 if cmd["op"] == "feedback":
