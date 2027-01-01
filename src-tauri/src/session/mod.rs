@@ -3,15 +3,11 @@
 mod agents;
 mod attachments;
 mod branch;
-mod compare;
 mod controls;
 mod events;
 mod journal;
-mod native_tools;
-mod orchestration;
 mod permissions;
 mod prediction;
-mod profile;
 mod protocol;
 mod runs;
 mod speed;
@@ -64,13 +60,11 @@ struct Engine {
     open_error: OnceLock<String>,
     client: Client,
     suggestions: prediction::Suggestions,
-    bindings: Mutex<HashMap<String, native_tools::Binding>>,
     identity: Mutex<Value>,
     connection: Mutex<()>,
     generation: AtomicU64,
     live: Mutex<HashMap<String, Run>>,
     count: AtomicUsize,
-    reserved: AtomicUsize,
     seq: AtomicU64,
     advance: mpsc::UnboundedSender<String>,
 }
@@ -80,11 +74,11 @@ enum Checkpoint {
     Captured,
 }
 struct Run {
-    native_tools: Option<native_tools::Tools>,
     id: String,
     thread: String,
     cwd: String,
     read_only: bool,
+    activating_goal: bool,
     _lease: Option<crate::lease::Lease>,
     generation: u64,
     native: String,
@@ -106,19 +100,12 @@ struct Pending {
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
 
-pub fn run_helper() -> bool {
-    native_tools::run_helper()
-}
-
 pub fn active() -> bool {
-    ENGINE.get().is_some_and(|e| {
-        e.count.load(Ordering::Acquire) > 0
-            || e.reserved.load(Ordering::Acquire) > 0
-            || branch::active()
-    })
+    ENGINE
+        .get()
+        .is_some_and(|e| e.count.load(Ordering::Acquire) > 0 || branch::active())
 }
 pub fn shutdown() {
-    native_tools::shutdown();
     if let Some(e) = ENGINE.get() {
         e.client.shutdown();
     }
@@ -133,15 +120,13 @@ pub fn init(app: &AppHandle, dir: &Path) -> R<()> {
         dir: dir.into(),
         writer,
         open_error: OnceLock::new(),
-        client: Client::isolated(tx, dir),
+        client: Client::new(tx),
         suggestions: Default::default(),
-        bindings: Default::default(),
         identity: Mutex::new(json!({"connected":false,"models":[]})),
         connection: Mutex::new(()),
         generation: AtomicU64::new(0),
         live: Mutex::new(HashMap::new()),
         count: AtomicUsize::new(0),
-        reserved: AtomicUsize::new(0),
         seq: AtomicU64::new(0),
         advance,
     });
@@ -179,7 +164,6 @@ pub fn init(app: &AppHandle, dir: &Path) -> R<()> {
             }
         }
     });
-    tauri::async_runtime::spawn(orchestration::scheduler(e));
     Ok(())
 }
 
@@ -246,9 +230,6 @@ impl Engine {
         Ok(())
     }
     fn emit(&self, mut value: Value) {
-        if matches!(value["kind"].as_str(), Some("changed" | "writerActivity")) {
-            orchestration::wake();
-        }
         value["seq"] = json!(self.seq.fetch_add(1, Ordering::AcqRel) + 1);
         if let Some(app) = &self.app {
             let _ = app.emit("zero:session", value);
@@ -256,16 +237,6 @@ impl Engine {
     }
     fn changed(&self, t: &str) {
         self.emit(json!({"kind":"changed","threadId":t}))
-    }
-    fn writer_activity(&self, thread: &str, lease: &crate::lease::Lease) {
-        self.emit(json!({"kind":"writerActivity","threadId":thread,
-            "commandActive":lease.command_active(),"paths":lease.claimed_files()}));
-    }
-    async fn refresh_writer(&self, thread: &str) {
-        let live = self.live.lock().await;
-        if let Some(lease) = live.get(thread).and_then(|run| run._lease.as_ref()) {
-            self.writer_activity(thread, lease);
-        }
     }
     fn error(&self, t: &str, error: String) {
         self.emit(json!({"kind":"error","threadId":t,"error":error}))
@@ -285,32 +256,6 @@ impl Engine {
                 Ok(v)
             })
             .await?;
-        if let Some(threads) = value["threads"].as_array_mut().filter(|_| !live.is_empty()) {
-            let writers: Vec<_> = live
-                .values()
-                .filter_map(|r| {
-                    let lease = r._lease.as_ref()?;
-                    let owner = threads.iter().find(|t| t["id"] == r.thread)?;
-                    let peer = json!({"id":r.thread, "title":owner["title"],
-                        "paths":lease.claimed_files(), "commandActive":lease.command_active()});
-                    Some((lease, &r.thread, peer))
-                })
-                .collect();
-            for t in threads {
-                if let Some(cwd) = t["cwd"].as_str() {
-                    let peers: Vec<_> = writers
-                        .iter()
-                        .filter(|(lease, id, _)| {
-                            t["id"] != id.as_str() && lease.overlaps(Path::new(cwd))
-                        })
-                        .map(|(_, _, peer)| peer.clone())
-                        .collect();
-                    if !peers.is_empty() {
-                        t["writers"] = Value::Array(peers);
-                    }
-                }
-            }
-        }
         value["requests"] = json!(live
             .values()
             .flat_map(|r| r.requests.values().map(|p| &p.public))
@@ -340,60 +285,23 @@ pub(crate) async fn thread_directory(id: &str) -> R<PathBuf> {
     Ok(PathBuf::from(key(&thread, "cwd")?))
 }
 
-pub(crate) async fn studio_task(id: &str, guests: Option<&[Value]>) -> R<String> {
-    let engine = ENGINE.get().ok_or("Session service is starting.")?;
-    let owner = engine.thread(id).await?;
-    if owner["archived"] == true {
-        return Err("Restore the archived task before using Studio.".into());
-    }
-    if let Some(guests) = guests {
-        if guests.len() > 8 {
-            return Err("Share Studio with up to eight tasks.".into());
-        }
-        for guest in guests {
-            let id = guest.as_str().ok_or("Missing guest task.")?;
-            // Revoking access or pausing must never depend on guest availability.
-            if !crate::studio::linked(id) {
-                let task = engine.thread(id).await?;
-                if task["archived"] == true || task["projectId"] != owner["projectId"] {
-                    return Err("Choose an active task in this project.".into());
-                }
-            }
-        }
-    }
-    Ok(
-        match owner["projectId"].as_str().filter(|s| !s.is_empty()) {
-            Some(project) => format!("project/{project}"),
-            None => format!("scratch/{id}"),
-        },
-    )
-}
-
 pub async fn dispatch(app: AppHandle, _dir: PathBuf, action: String, p: Value) -> R<Value> {
     let e = ENGINE.get().ok_or("Session service is starting.")?;
     let t = p["threadId"].as_str().unwrap_or_default().to_owned();
     match action.as_str() {
         "snapshot" => e.snapshot().await,
-        "orchestration" => orchestration::dashboard(e, t, p).await,
         "suggest" => e.suggest(&t, &key(&p, "runId")?).await,
         "cancelSuggestion" => {
             e.suggestions.cancel(&t, &key(&p, "runId")?);
             Ok(Value::Null)
         }
         "agents" => e.agents(&t, p["details"] == true).await,
-        "history" | "search" | "storage" | "select" | "stashes" | "runs" | "reindex" => {
-            e.store(&action, p).await
-        }
+        "history" | "search" | "select" | "stashes" | "runs" => e.store(&action, p).await,
         "permissionDefault" | "project" | "updateProject" | "create" | "update" | "delete"
         | "draft" | "stash" | "deleteStash" | "queue" => {
             let _lock = e.live.lock().await;
             if branch::rewinding(&t) {
                 return Err("Wait for this task to finish rewinding.".into());
-            }
-            if (action == "delete" || (action == "update" && p["archived"] == true))
-                && crate::studio::linked(&t)
-            {
-                return Err("Remove this task from Studio sharing or disconnect Blender before removing it.".into());
             }
             let resume = action == "queue" && p["op"] == "resume";
             let v = e.store(&action, p).await?;
@@ -413,16 +321,15 @@ pub async fn dispatch(app: AppHandle, _dir: PathBuf, action: String, p: Value) -
             Ok(result)
         }
         "attach" => e.db(move |s| attachments::add(s, &e.dir, &p)).await,
-        "cleanup" => e.db(move |s| attachments::cleanup(s, &e.dir)).await,
         "send" if p["mode"] == "steer" => e.steer(p).await,
         "send" if p.get("goalOp").is_none() => e.send(p, false).await,
-        "branchAt" => e.branch_at(p).await,
         "rewind" => e.rewind(p).await,
         "stop" => e.stop(p).await,
         "answer" => e.answer(p).await,
         "connect" => e.connect(true).await.map(|(_, v)| v),
-        "login" | "cancelLogin" | "fork" | "child" | "compare" | "goal" | "skills" | "compact"
-        | "resumeTurn" | "reconcile" | "acknowledge" => e.control(&action, p).await,
+        "login" | "cancelLogin" | "fork" | "goal" | "skills" | "compact" => {
+            e.control(&action, p).await
+        }
         _ => Err("Unknown session action.".into()),
     }
 }

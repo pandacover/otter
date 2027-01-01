@@ -1,31 +1,16 @@
 <script lang="ts">
   import { untrack } from 'svelte'
-  import {
-    Copy,
-    Pencil,
-    Archive,
-    ArchiveRestore,
-    EyeOff,
-    Pin,
-    PinOff,
-    Trash2,
-    FolderOpen,
-    FolderSearch,
-    FolderCheck,
-  } from 'lucide-svelte'
+  import { ArrowLeft, Archive, ArchiveRestore, ChevronRight, Copy, Folder, Hash, MailOpen, Pencil, Pin, PinOff, Settings, Trash } from 'lucide-svelte'
   import { call } from './bridge'
   import Flyout from './Flyout.svelte'
   import Modal from './Modal.svelte'
   import { reason, isBusy, type Project, type Thread } from './session'
   let {
-    target, anchor, point, hideProject,
-    close,
-    refresh,
-    remove,
-    notify,
+    target, anchor, point, start, markUnread, close, refresh, remove, notify,
   }: {
     target: Thread | Project
-    hideProject?: (id:string) => void
+    start?: (p:Project) => void
+    markUnread?: (id:string) => void
     anchor: HTMLElement
     point?: {x:number; y:number}
     close: () => void
@@ -36,13 +21,11 @@
   const thread = $derived('projectId' in target ? target : null)
   const project = $derived('name' in target ? target : null)
   const name = $derived(thread?.title || project?.name || '')
-  let value = $state(untrack(() => name)),
-    renaming = $state(false),
-    deleting = $state(false),
-    removeCheckpoints = $state(true),
-    newPath = $state(''),
-    busy = $state(false),
-    error = $state('')
+  const sidebar = $derived(!!point || !!anchor.closest('nav'))
+  let value = $state(untrack(() => name))
+  let view = $state<'actions'|'rename'|'delete'|'copy'>('actions')
+  let busy = $state(false)
+  let error = $state('')
   async function copyId(id: string, label: string) {
     await navigator.clipboard.writeText(id)
     close()
@@ -70,77 +53,80 @@
     }
   }
 </script>
-{#if deleting || newPath}
-  <Modal title={deleting?'Delete local history?':'Change project location?'} close={()=>!busy&&close()}>
-  {#if deleting}
-    <p>Delete “{name}”, including its saved conversation, drafts and queue, from this device? This cannot be undone.</p>
-    <label class="z-flex"><input type="checkbox" bind:checked={removeCheckpoints}/>Also delete Zero’s file checkpoints</label>
-    <p class="z-mute">Workspace files, Git and Codex history will remain. {removeCheckpoints?'Copies shared by other tasks are kept.':'Plain text file copies remain until you clean up checkpoints in Settings → Storage.'}</p>
-    <div class="z-flex"><button class="z-btn" data-focus onclick={close}>Cancel</button>
-      <button class="z-btn z-danger" disabled={busy} onclick={()=>run(async()=>{const threadId=target.id
-        await remove(threadId)
-        if(removeCheckpoints) {
-          try { await call('git','purgeDeleted',{threadId,confirmed:true}) }
-          catch(e) { notify('History deleted. Clean up checkpoints in Settings → Storage. '+reason(e)) }
-        }
-        close()})}>Delete history</button>
+
+{#if view==='delete'}
+  <Modal title={'Delete thread "'+name+'"?'} close={()=>!busy&&close()}>
+    <p>This permanently clears conversation history for this thread.</p>
+    {#if error}<p class="z-danger" role="alert">{error}</p>{/if}
+    <div class="z-flex confirm">
+      <button class="z-btn" data-focus onclick={close} disabled={busy}>Cancel</button>
+      <button class="z-btn z-danger" disabled={busy} onclick={()=>run(async()=>{await remove(target.id);close()})}>Delete</button>
     </div>
-  {:else if newPath}
-    <p>Update this project's tasks to use the new folder? Separate worktrees keep their own paths.</p>
-    <p class="z-mute">From {target.cwd}</p><p class="z-mute">To {newPath}</p>
-    <div class="z-flex"><button class="z-btn" onclick={close}>Cancel</button>
-      <button class="z-primary" disabled={busy} onclick={()=>run(()=>save({cwd:newPath}))}>Change location</button></div>
-  {/if}
-  {#if error}<p class="z-danger" role="alert">{error}</p>{/if}
   </Modal>
-{:else if renaming}
-  <Flyout {anchor} {point} label="Rename" form width={330} {close}>
+{:else if view==='rename'}
+  <Flyout {anchor} {point} label={thread?'Rename thread':'Project settings'} form width={310} {close}>
     <form class="z-flex" onsubmit={e=>{
       e.preventDefault()
       if (value.trim() && value.trim()!==name) void run(()=>save(thread?{title:value.trim()}:{name:value.trim()}))
+      else if (value.trim()) close()
+      else error=thread?'Thread title cannot be empty':'Project name cannot be empty'
     }}>
-      <input class="z-field z-fill" data-focus aria-label="Name" maxlength="256" bind:value/>
-      <button class="z-primary" disabled={busy||!value.trim()||value.trim()===name}>Rename</button>
+      <input class="z-field z-fill" data-focus aria-label={thread?'Thread title':'Project name'} maxlength="256" bind:value/>
+      <button class="z-primary" disabled={busy||!value.trim()}>{thread?'Rename':'Save'}</button>
     </form>
+    {#if project}<p class="z-mute">{project.cwd}</p>{/if}
     {#if error}<p role="alert">{error}</p>{/if}
   </Flyout>
 {:else}
-  <Flyout {anchor} {point} label={thread?'Thread actions':'Project actions'} {close}>
-    <button role="menuitem" tabindex="-1" class="z-row" disabled={busy} onclick={()=>renaming=true}><Pencil size={15}/>Rename…</button>
-    <button role="menuitem" tabindex="-1" class="z-row" disabled={busy} onclick={()=>run(()=>save({pinned:!target.pinned}))}>
-      {#if target.pinned}<PinOff size={15}/>Unpin{:else}<Pin size={15}/>Pin{/if}
-    </button>
-    <hr class="z-rule"/>
-    {#if project && hideProject}
-      <button role="menuitem" tabindex="-1" class="z-row" disabled={busy} onclick={()=>{hideProject?.(target.id);close()}}><EyeOff size={15}/>Hide project</button>
-    {/if}
-    {#if thread}
-      {#each [{label:'Zero thread ID',id:thread.id},{label:'Codex thread ID',id:thread.nativeId}] as item}
-        {#if item.id}
-          <button role="menuitem" tabindex="-1" class="z-row" aria-label={'Copy '+(item.label === 'Zero thread ID' ? 'thread ID' : item.label)} title={item.id} disabled={busy} onclick={()=>run(()=>copyId(item.id!,item.label))}>
-            <Copy size={15}/>Copy {item.label}
+  {#key view}
+    <Flyout {anchor} {point} label={view==='copy'?'Copy other':thread?'Thread actions':'Project actions'} {close}>
+      {#if project}
+        {#if start}<button role="menuitem" tabindex="-1" class="z-row" onclick={()=>{if(project){close();start?.(project)}}}>New thread</button>{/if}
+        <button role="menuitem" tabindex="-1" class="z-row" disabled={busy} onclick={()=>run(()=>copyId(target.cwd,'Path'))}>Copy path</button>
+        <button role="menuitem" tabindex="-1" class="z-row" disabled={busy} onclick={()=>run(()=>save({pinned:!target.pinned}))}>
+          {#if target.pinned}<PinOff size={16}/>Unpin project{:else}<Pin size={16}/>Pin project{/if}
+        </button>
+        <button role="menuitem" tabindex="-1" class="z-row" disabled={busy} onclick={()=>view='rename'}><Settings size={16}/>Project settings</button>
+      {:else if thread}
+        {#if view==='copy'}
+          <button role="menuitem" tabindex="-1" class="z-row" onclick={()=>view='actions'}><ArrowLeft size={15}/>Copy other</button>
+          <hr class="z-rule"/>
+          <button role="menuitem" tabindex="-1" class="z-row" disabled={busy} onclick={()=>run(()=>copyId(target.id,'Thread ID'))}>{#if !sidebar}<Hash size={16}/>{/if}Thread ID</button>
+          <button role="menuitem" tabindex="-1" class="z-row" disabled={busy} title={target.cwd} onclick={()=>run(()=>copyId(target.cwd,'Path'))}>{#if !sidebar}<Folder size={16}/>{/if}Path</button>
+        {:else}
+          <button role="menuitem" tabindex="-1" class="z-row" disabled={busy} onclick={()=>run(()=>save({pinned:!target.pinned}))}>
+            {#if target.pinned}{#if !sidebar}<PinOff size={16}/>{/if}{sidebar?'Unpin':'Unpin thread'}
+            {:else}{#if !sidebar}<Pin size={16}/>{/if}{sidebar?'Pin':'Pin thread'}{/if}
+          </button>
+          {#if markUnread}
+            <button role="menuitem" tabindex="-1" class="z-row" onclick={()=>{markUnread?.(target.id);close()}}>{#if !sidebar}<MailOpen size={16}/>{/if}Mark unread</button>
+          {/if}
+          <hr class="z-rule"/>
+          <button role="menuitem" tabindex="-1" class="z-row" disabled={busy} onclick={()=>view='rename'}>
+            {#if !sidebar}<Pencil size={16}/>{/if}{sidebar?'Rename…':'Rename thread'}
+          </button>
+          <hr class="z-rule"/>
+          <button role="menuitem" tabindex="-1" class="z-row" aria-haspopup="menu" onclick={()=>view='copy'} onkeydown={e=>{if(e.key==='ArrowRight')view='copy'}}>
+            {#if !sidebar}<Copy size={16}/>{/if}<span class="z-fill">Copy other</span><ChevronRight size={14}/>
+          </button>
+          <hr class="z-rule"/>
+          <button role="menuitem" tabindex="-1" class="z-row"
+            disabled={busy||(!thread.archived&&(isBusy(thread.status)||thread.status==='needsReview'))}
+            onclick={()=>run(()=>save({archived:!thread?.archived}))}>
+            {#if thread.archived}{#if !sidebar}<ArchiveRestore size={16}/>{/if}Restore
+            {:else}{#if !sidebar}<Archive size={16}/>{/if}{sidebar?'Archive':'Archive thread'}{/if}
+          </button>
+          <button role="menuitem" tabindex="-1" class="z-row z-danger" disabled={busy||isBusy(thread.status)||thread.status==='needsReview'} onclick={()=>view='delete'}>
+            {#if !sidebar}<Trash size={16}/>{/if}{sidebar?'Delete…':'Delete'}
           </button>
         {/if}
-      {/each}
-    {/if}
-    <button role="menuitem" tabindex="-1" class="z-row" title={target.cwd} disabled={busy} onclick={()=>run(async()=>{
-      await call('shell','reveal',{path:target.cwd})
-      close()
-    })}><FolderOpen size={15}/>Show in Explorer</button>
-    <hr class="z-rule"/>
-    {#if thread}
-      <button role="menuitem" tabindex="-1" class="z-row" title={!thread.archived && (isBusy(thread.status)||thread.status==='needsReview'||thread.goal?.status==='active') ? 'Finish the task or resolve its outcome before archiving' : 'Archiving pauses the queue'}
-        disabled={busy||(!thread.archived&&(isBusy(thread.status)||thread.status==='needsReview'||thread.goal?.status==='active'))} onclick={()=>run(()=>save({archived:!thread?.archived}))}>
-        {#if thread.archived}<ArchiveRestore size={16}/>Restore to sidebar{:else}<Archive size={16}/>Archive{/if}
-      </button>
-      <hr class="z-rule"/>
-      <button role="menuitem" tabindex="-1" class="z-row z-danger" disabled={busy||isBusy(thread.status)||thread.status==='needsReview'} onclick={()=>deleting=true}><Trash2 size={16}/>Delete local history…</button>
-    {:else if project?.scratch}
-      <button role="menuitem" tabindex="-1" class="z-row" disabled={busy} onclick={()=>run(()=>save({scratch:false}))}><FolderCheck size={16}/>Keep as project in current folder</button>
-    {:else}
-      <button role="menuitem" tabindex="-1" class="z-row" disabled={busy} onclick={()=>run(async()=>{newPath=await call<string|null>('shell','folder')||''})}><FolderSearch size={16}/>Locate moved folder…</button>
-    {/if}
-  {#if error}<p role="alert">{error}</p>{/if}
-  </Flyout>
+      {/if}
+      {#if error}<p role="alert">{error}</p>{/if}
+    </Flyout>
+  {/key}
 {/if}
-<style>p {overflow-wrap:anywhere}</style>
+<style>
+  p {overflow-wrap:anywhere}
+  .confirm {justify-content:flex-end}
+  .z-row {font-size:.875rem}
+</style>

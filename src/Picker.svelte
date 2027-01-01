@@ -160,7 +160,7 @@
       {#if !visible.some(Boolean)}<p>No matches</p>{/if}
     {/if}
     <div role="listbox" aria-label={label} {id}>
-    {#each options as option,i}
+    {#each options as option,i (option.value)}
       {#if visible[i]}
       <button type="button" role="option" tabindex="-1" id={id+'-'+i} aria-label={option.label}
         aria-describedby={option.detail ? id+'-detail-'+i : undefined}

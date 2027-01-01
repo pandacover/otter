@@ -26,17 +26,10 @@ export function describe(request: PendingRequest) {
   })
   const mcp = request.method === 'mcpServer/elicitation/request'
   const server = mcp ? string(params.serverName) : ''
-  const meta = record(params._meta)
-  const workspace = server === 'zero_workspace' && meta.codex_approval_kind === 'mcp_tool_call'
-  const tool = workspace ? string(meta.tool_name) : ''
-  const args = record(meta.tool_params)
-  const command = tool === 'zero_shell' ? string(args.command) : string(params.command)
-  const edit = tool === 'zero_edit' && string(args.path) && Array.isArray(args.edits) && args.edits.length
-    ? JSON.stringify({ path: args.path, edits: args.edits }, null, 2) : ''
-  const reviewable = tool === 'zero_shell' ? !!command.trim() : tool !== 'zero_edit' || !!edit
+  const command = string(params.command)
   const url = mcp && params.mode === 'url' && string(params.url).startsWith('https://') ? string(params.url) : ''
   const form = mcp && Array.isArray(params.questions) && ['form', 'openai/form', 'openaiForm'].includes(string(params.mode))
-  const canSubmit = !request.blockedReason && reviewable && (form || (request.method === 'item/tool/requestUserInput' && questions.length > 0)) &&
+  const canSubmit = !request.blockedReason && (form || (request.method === 'item/tool/requestUserInput' && questions.length > 0)) &&
     questions.every(q => q.id && q.text) && new Set(questions.map(q => q.id)).size === questions.length
   const permission = request.method === 'item/permissions/requestApproval'
   const files = request.method === 'item/fileChange/requestApproval'
@@ -45,7 +38,7 @@ export function describe(request: PendingRequest) {
   const network = record(params.networkApprovalContext)
   const destination = execute && string(network.host).trim() && ['http','https','socks5Tcp','socks5Udp'].includes(string(network.protocol))
     ? string(network.protocol) + '://' + string(network.host) : ''
-  const changes = files ? string(params.proposedChanges) : edit
+  const changes = files ? string(params.proposedChanges) : ''
   const scope = permission ? JSON.stringify(params.permissions, null, 2)
     : params.additionalPermissions ? JSON.stringify(params.additionalPermissions, null, 2) : string(params.grantRoot)
   const canAccept = !request.blockedReason && (

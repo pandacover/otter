@@ -1,181 +1,280 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
-  import { ArrowDown, ArrowUp, Pause, Pencil, Play, Trash2 } from 'lucide-svelte'
-  import Flyout from '../Flyout.svelte'
+  import { onMount, tick } from 'svelte'
+  import { ArrowUp, Bookmark, ChevronDown, FileText, Pencil, Play, X } from 'lucide-svelte'
   import { call } from '../bridge'
-  import { speedOptions, standardTier, type Model, type Queued } from '../session'
+  import { reason, type Queued } from '../session'
+  import { maxAttachments, type Draft } from './drafts.svelte'
 
-  interface Stash { id: string; name: string; text: string; attachments: string[] }
-  interface Props {
-    anchor: HTMLElement
-    view: 'queue' | 'stashes'
+  interface Stash { id: string; text: string; attachments: string[] }
+  let { threadId, turnId, archived, queue, draft, editingId, editQueued, cancelEdit, focus, refresh, notify }: {
     threadId: string
-    text: string
-    attachments: string[]
-    queue: Queued[]
-    models: Model[]
     turnId?: string
-    archived?: boolean
-    editQueued: (item:Queued) => void
-    apply: (text: string, paths: string[]) => void
-    refresh: () => void
-    close: () => void
-  }
-  let { anchor, view, threadId, text, attachments, queue, models, turnId, archived, editQueued, apply, refresh, close }: Props = $props()
-  let stashes = $state<Stash[]>([])
-  let pending = $state(false)
-  let error = $state('')
-  let name = $state('')
-  let deleting = $state('')
-  let disposed = false
-  const hasDraft = $derived(!!text.trim() || attachments.length > 0)
-  const paused = $derived(queue.some(q => q.paused))
+    archived: boolean
+    queue: Queued[]
+    draft: Draft
+    editingId?: string
+    editQueued: (item: Queued, resume: boolean) => void
+    cancelEdit: () => void
+    focus: () => void
+    refresh: () => void | Promise<void>
+    notify: (message: string) => void
+  } = $props()
 
-  function speed(item:Queued) {
-    const tier = item.serviceTier ?? standardTier
-    return speedOptions(models.find(m => m.model === item.model)).find(s => s.value === tier)?.label ?? tier
-  }
+  let stashes = $state<Stash[]>([])
+  let drawer = $state<HTMLElement>()
+  let opened = $state(false)
+  let active = $state(0)
+  let expanded = $state(false)
+  let pending = $state(false)
+  let pulse = $state(0)
+  let disposed = false
+  let loaded: Promise<void>
+  const paused = $derived(queue.some(q => q.paused))
+  const visible = $derived(queue.length > 3 && !expanded ? queue.slice(0, 2) : queue)
+  const disabled = $derived(pending || archived || !!editingId || draft.sending || !!draft.attaching)
+  const snippet = (item: Stash) => item.text.trim().replace(/\s+/g, ' ') || item.attachments.map(filename).join(', ')
+  const filename = (path: string) => path.split(/[\\/]/).pop() || path
+
+  onMount(() => {
+    loaded = call<Stash[]>('session', 'stashes', { threadId }).then(items => {
+      if (!disposed && Array.isArray(items)) stashes = items
+    }).catch(e => notify(reason(e)))
+    return () => { disposed = true }
+  })
 
   async function once(action: () => Promise<void>) {
     if (pending) return
     pending = true
-    error = ''
-    try {
-      await action()
-    } catch (e) {
-      error = String(e)
-    } finally {
-      pending = false
-    }
+    try { await action() }
+    catch (e) { notify(reason(e)) }
+    finally { pending = false }
   }
 
-  async function loadStashes() {
-    stashes = await call<Stash[]>('session', 'stashes', { threadId })
+  function close() {
+    opened = false
+    if (!disposed) focus()
   }
-  function save() {
-    if (!name.trim() || !hasDraft) return
-    void once(async () => {
-      await call('session', 'stash', { threadId, name: name.trim(), text, attachments })
-      if (disposed) return
-      apply('', [])
-      refresh()
+
+  async function toggle() {
+    if (opened) return close()
+    opened = true
+    active = 0
+    await tick()
+    drawer?.focus({ preventScroll: true })
+  }
+
+  async function remove(item: Stash) {
+    await call('session', 'deleteStash', { threadId, id: item.id })
+    stashes = stashes.filter(s => s.id !== item.id)
+    if (!stashes.length) close()
+    else active = Math.min(active, stashes.length - 1)
+  }
+
+  async function restore(item: Stash) {
+    const target = draft
+    const paths = [...new Set([...target.attachments, ...item.attachments])]
+    if (paths.length > maxAttachments) throw Error('Attach up to 100 files per message.')
+    const text = item.text ? [target.text.trimEnd(), item.text].filter(Boolean).join('\n\n') : target.text
+    target.change(text, paths)
+    // Consume only once the merged draft is durable.
+    await target.writes.flush()
+    await remove(item)
+    close()
+  }
+
+  let restoreAfterSave = false
+  export function stash() {
+    if (pending && !draft.text.trim() && !draft.attachments.length && stashes.length===1) {
+      // A second shortcut can arrive while the empty draft is still being saved.
+      restoreAfterSave = true
+      return
+    }
+    if (disabled) return
+    const target = draft
+    const text = target.text
+    const attachments = [...target.attachments]
+    return once(async () => {
+      await loaded
+      if (disposed || target !== draft || target.sending || target.attaching) return
+      if (!text.trim() && !attachments.length) {
+        if (stashes.length === 1) await restore(stashes[0])
+        else await toggle()
+        return
+      }
+      const item = await call<Stash>('session', 'stash', { threadId, text: text.trimEnd(), attachments })
+      stashes.unshift(item)
+      pulse++
+      if (target.text === text && target.attachments.length === attachments.length &&
+          attachments.every((path, i) => path === target.attachments[i])) {
+        target.change('', [])
+        try {
+          await target.writes.flush()
+          if (restoreAfterSave && target === draft && !disposed && !target.text && !target.attachments.length) await restore(item)
+        } finally { restoreAfterSave = false }
+      }
       close()
     })
   }
-  function remove(id: string) {
-    void once(async () => {
-      await call('session', 'deleteStash', { threadId, id })
-      await loadStashes()
-      refresh()
-      deleting = ''
-    })
-  }
-  function restore(item: Stash) {
-    const paths = [...new Set([...attachments, ...item.attachments])]
-    if (paths.length > 8) { error = 'Remove attachments first. A draft can have up to eight files.'; return }
-    apply([text, item.text].filter(Boolean).join('\n\n'), paths)
-    close()
-  }
-  function sendNow(item: Queued) {
-    if (!turnId || archived) return
-    void once(async () => {
-      try {
-        await call('session','send',{threadId, turnId, mode:'steer', queueId:item.id})
-        if (!disposed) close()
-      } finally { await refresh() }
-    })
-  }
-  function edit(item: Queued) {
-    void once(async () => {
-      if (!paused) await call('session','queue',{threadId, op:'pause'})
-      if (!disposed) editQueued(item)
+
+  export function edit(item?: Queued) {
+    if (!item || disabled) return
+    const resume = !paused
+    return once(async () => {
+      if (resume) await call('session', 'queue', { threadId, op: 'pause' })
+      if (!disposed) {
+        if (!visible.some(row => row.id === item.id)) expanded = true
+        editQueued(item, resume)
+      } else if (resume) await call('session', 'queue', { threadId, op: 'resume' })
       await refresh()
     })
   }
-  function manage(op: 'pause' | 'resume' | 'up' | 'down' | 'remove', id?: string) {
-    void once(async () => {
+
+  function manage(op: 'resume' | 'remove', id?: string) {
+    return once(async () => {
       await call('session', 'queue', { threadId, op, id })
-      deleting = ''
       await refresh()
     })
   }
-  onMount(() => {
-    if (view === 'stashes') void once(loadStashes)
-    return () => { disposed = true }
-  })
+
+  export function sendNow(item = queue[0]) {
+    if (!item || disabled) return
+    if (!turnId) {
+      if (paused && queue[0] === item) return manage('resume')
+      return
+    }
+    return once(async () => {
+      try { await call('session', 'send', { threadId, turnId, mode: 'steer', queueId: item.id }) }
+      finally { await refresh() }
+    })
+  }
+
+  function keys(event: KeyboardEvent) {
+    if (!opened || event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey) return
+    const mod = event.metaKey || event.ctrlKey
+    const item = stashes[active]
+    if (event.key === 'Escape' && !mod) close()
+    else if (!mod && (event.key === 'ArrowDown' || event.key === 'ArrowUp') && item) {
+      active = (active + stashes.length + (event.key === 'ArrowDown' ? 1 : -1)) % stashes.length
+      void tick().then(() => drawer?.querySelector('.highlight')?.scrollIntoView?.({block:'nearest'}))
+    } else if (item && mod && event.key === 'Backspace') {
+      if (!event.repeat && !disabled) void once(() => remove(item))
+    } else if (item && event.key === 'Enter' && !mod && !(event.target instanceof HTMLButtonElement)) {
+      if (!event.repeat && !disabled) void once(() => restore(item))
+    } else return
+    event.stopPropagation()
+    event.preventDefault()
+  }
 </script>
 
-<Flyout {anchor} form width={390} label={view === 'stashes' ? 'Draft stashes' : 'Message queue'} {close}>
-  <strong>{view === 'stashes' ? 'Draft stashes' : 'Message queue'}</strong>
-  {#if error}<p role="alert">{error}</p>{/if}
-  {#if view === 'stashes'}
-    <p class="z-mute">Save this draft for later. Restoring a stash adds it to your current draft.</p>
-    {#if hasDraft}
-      <form class="z-flex" onsubmit={(event) => { event.preventDefault(); save() }}>
-        <input data-focus class="z-field z-fill" aria-label="Stash name" placeholder="Name this draft" bind:value={name} maxlength="100" />
-        <button class="z-primary" disabled={pending || !name.trim()}>Stash draft</button>
-      </form>
+<svelte:window onkeydown={keys} onpointerdown={e => {
+  if (opened && !drawer?.contains(e.target as Node)) opened = false
+}} />
+
+{#if queue.length}
+  <section class="queue" aria-label="Queued messages">
+    <ol>
+      {#each visible as item, i (item.id)}
+        <li aria-label={'Queued message ' + (i+1) + ' of ' + queue.length + ', not sent'}>
+          <div class={['bubble', { editing: editingId === item.id }]}>
+            {#if item.attachments.length}
+              <div class="attachments">{#each item.attachments as path}<span title={path}>{filename(path)}</span>{/each}</div>
+            {/if}
+            {#if item.text}<p dir="auto">{item.text}</p>{/if}
+          </div>
+          <div class="actions">
+            {#if editingId === item.id}
+              <span>Editing in the composer</span>
+              <button aria-label="Cancel editing queued message" disabled={draft.sending} onclick={cancelEdit}>Cancel</button>
+            {:else}
+              {#if turnId || (paused && !i)}
+                <button disabled={disabled} title={turnId ? 'Send into the current turn' : 'Start a turn with this message'}
+                  onpointerdown={e => e.preventDefault()} onclick={() => sendNow(item)}>
+                  <ArrowUp size={14}/>Send now
+                  {#if !i}<kbd>Ctrl</kbd><kbd>⇧</kbd><kbd>↵</kbd>{/if}
+                </button>
+              {/if}
+              <button aria-label="Edit queued message" title={i === queue.length-1 ? 'Edit in the composer (Alt+↑)' : 'Edit in the composer'}
+                disabled={disabled} onclick={() => edit(item)}><Pencil size={14}/></button>
+              <button aria-label="Remove queued message" title="Remove from queue" disabled={disabled}
+                onpointerdown={e => e.preventDefault()} onclick={() => manage('remove', item.id)}><X size={14}/></button>
+            {/if}
+          </div>
+        </li>
+      {/each}
+    </ol>
+    {#if queue.length > 3}
+      <button class="show" aria-expanded={expanded} onpointerdown={e => e.preventDefault()} onclick={() => expanded = !expanded}>
+        {expanded ? 'Show fewer' : 'Show all ' + queue.length + ' queued'}<ChevronDown size={14}/>
+      </button>
     {/if}
-    {#each stashes as item (item.id)}
-      <div class="item">
-        <div class="z-flex">
-          <strong class="z-fill">{item.name}</strong>
-          {#if deleting === item.id}
-            <button class="z-btn" onclick={() => deleting = ''}>Cancel</button>
-            <button class="z-btn z-danger" disabled={pending} onclick={() => remove(item.id)}>Discard</button>
-          {:else}
-            <button class="z-btn" disabled={pending} onclick={() => restore(item)}>Restore</button>
-            <button class="z-icon" aria-label="Discard stash" onclick={() => deleting = item.id}><Trash2 size={15}/></button>
-          {/if}
-        </div>
-        <div class="preview">{item.text}</div>
-        {#if item.attachments.length}<div class="z-mute">{item.attachments.join(' · ')}</div>{/if}
-      </div>
-    {:else}
-      <p class="z-mute">{pending ? 'Loading…' : 'No saved drafts in this thread.'}</p>
-    {/each}
-  {:else}
-    <div class="z-flex">
-      <p class="z-fill z-mute">
-        {paused ? 'Paused. Resume to allow queued prompts to run.' : 'Messages run in order after a successful turn.'}
-      </p>
-      {#if queue.length}
-        <button class="z-btn" disabled={pending || (archived && paused)} onclick={() => manage(paused ? 'resume' : 'pause')}>
-          {#if paused}<Play size={14}/> Resume{:else}<Pause size={14}/> Pause{/if}
-        </button>
-      {/if}
-    </div>
-    {#each queue as item, i (item.id)}
-      <div class="item">
-        <div class="z-flex">
-          <strong class="z-fill">{i + 1} / {queue.length} {item.model || ''} {item.effort || ''} · {speed(item)}</strong>
-          {#if deleting === item.id}
-            <button class="z-btn" onclick={() => deleting = ''}>Cancel</button>
-            <button class="z-btn z-danger" disabled={pending} onclick={() => manage('remove', item.id)}>Remove</button>
-          {:else}
-            <button class="z-icon" aria-label="Move up" disabled={pending || !i} onclick={() => manage('up', item.id)}><ArrowUp size={15}/></button>
-            <button class="z-icon" aria-label="Move down" disabled={pending || i + 1 === queue.length} onclick={() => manage('down', item.id)}><ArrowDown size={15}/></button>
-            <button class="z-icon" aria-label="Edit in composer" title="Pause queue and edit in composer" disabled={pending||archived} onclick={()=>edit(item)}><Pencil size={15}/></button>
-            <button class="z-icon" aria-label="Remove message" disabled={pending} onclick={() => deleting = item.id}><Trash2 size={15}/></button>
-          {/if}
-        </div>
-        <div class="preview">{item.text}</div>
-        {#if turnId && !archived && !deleting}
-          <button class="z-btn" disabled={pending} title="Steer this turn using its current model, effort and speed" onclick={()=>sendNow(item)}>Send now</button>
-          <small class="z-mute">Uses the running turn’s settings</small>
-        {/if}
-        {#if item.attachments.length}<div class="z-mute">{item.attachments.join(' · ')}</div>{/if}
-      </div>
-    {:else}
-      <p class="z-mute">The queue is empty.</p>
-    {/each}
-  {/if}
-</Flyout>
+    {#if paused && turnId && !editingId}
+      <button class="show" disabled={disabled} onclick={() => manage('resume')}><Play size={12}/>Resume</button>
+    {/if}
+  </section>
+{/if}
+
+{#if opened}
+  <section class="drawer" data-stash-drawer bind:this={drawer} tabindex="-1" aria-label="Stash">
+    <button class="row" aria-label="Close stash" onclick={close}>
+      <Bookmark size={14}/>Stash<span class="count">{stashes.length}</span><ChevronDown size={14}/>
+    </button>
+    <ul aria-label="Stashed prompts">
+      {#each stashes as item, i (item.id)}
+        <li class={['row', {highlight: i === active}]} onpointermove={() => active = i} onfocusin={() => active = i}>
+          <FileText size={14}/>
+          <button class="snippet" dir="auto" aria-label={'Restore stashed prompt: ' + snippet(item)}
+            disabled={disabled} onclick={() => once(() => restore(item))}>{snippet(item)}</button>
+          {#if item.attachments.length}<span>{item.attachments.length} files</span>{/if}
+          <button aria-label="Delete stashed prompt" title="Delete stashed prompt (Ctrl+Backspace)"
+            disabled={disabled} onclick={() => once(() => remove(item))}><X size={14}/></button>
+        </li>
+      {:else}
+        <li class="row">Nothing stashed yet. Press Ctrl+S with a prompt in the composer to stash it.</li>
+      {/each}
+    </ul>
+  </section>
+{:else if stashes.length}
+  <div class="badge">
+    <button class="row" aria-label={'Stashed prompts: ' + stashes.length + '. Open stash.'}
+      aria-expanded="false" disabled={disabled} onpointerdown={e => e.preventDefault()} onclick={toggle}>
+      <Bookmark size={14}/>Stash
+      {#key pulse}<span class={['count',{pulse: !!pulse}]}>{stashes.length}</span>{/key}
+    </button>
+  </div>
+{/if}
 
 <style>
-  form { margin:16px 0 }
-  .item { border-top:1px solid var(--line); margin-top:12px; padding-top:12px; overflow-wrap:anywhere }
-  .preview { white-space:pre-wrap; max-height:130px; overflow:auto; margin:4px 0 }
-  strong { font-weight:600; font-size:13px }
-  [role=alert] { color:var(--danger) }
+  ol,ul,p { margin:0; padding:0; list-style:none }
+  button,.actions,.attachments,.row { display:flex; align-items:center; gap:4px; min-width:0 }
+  button { color:inherit; border-radius:var(--control-radius,8px); padding:0 6px; height:24px; font-weight:500 }
+  button:enabled:hover,.highlight { background:var(--hover); color:var(--text) }
+  .queue,ol,ol li,.bubble { display:flex; flex-direction:column; gap:8px; min-width:0 }
+  .queue,ol,ol li { align-items:end }
+  .queue { padding-bottom:16px; max-height:36dvh; overflow:auto; overscroll-behavior:contain }
+  .queue,.drawer,.badge { color:var(--muted); font-size:12px; line-height:16px }
+  ol,ol li { width:100% }
+  ol { gap:12px }
+  ol li { gap:4px }
+  .bubble { font-size:14px; line-height:20px; max-width:80%; border:1px dashed color-mix(in srgb,var(--muted) 40%,transparent); border-radius:16px; padding:8px 12px; overflow-wrap:anywhere }
+  .editing { border-color:color-mix(in srgb,var(--accent) 60%,transparent); color:var(--text) }
+  .attachments { flex-wrap:wrap }
+  p { white-space:pre-wrap }
+  .actions,.show { gap:2px; padding-right:4px }
+  .actions span { padding:0 4px; color:var(--text) }
+  .actions button:has(:global(svg):only-child) { padding:0 5px }
+  .show[aria-expanded=true] :global(svg) { transform:rotate(180deg) }
+  kbd { font-size:11px;font-weight:500; color:var(--muted) }
+  .badge,.drawer { background:var(--chat-composer-glass-surface,var(--raised)); border:1px solid var(--chat-composer-outline,var(--line)); border-radius:12px 12px 0 0; padding:5px 4px 21px; margin:0 22px -16px; min-width:0; outline:none }
+  .badge { width:fit-content; margin-left:auto }
+  .row { padding:0; gap:4px; min-height:24px; width:100%; text-align:start; font-weight:400 }
+  .row :global(svg) { margin:0 5px; flex:none }
+  .row button { padding:0; font-weight:400 }
+  .count { min-width:24px; font-weight:500; font-variant-numeric:tabular-nums; text-align:center }
+  .snippet { display:block; flex:1; white-space:nowrap; text-align:start; overflow:hidden; text-overflow:ellipsis; color:var(--text) }
+  ul { max-height:min(24rem,40dvh); overflow-y:auto }
+  @media (prefers-reduced-motion:no-preference) {
+    .pulse { animation:pulse .48s ease-out }
+    @keyframes pulse { from { transform:translateY(2px); opacity:0 } 45% { color:var(--text) } }
+  }
+  @media (pointer:coarse) { kbd { display:none } }
 </style>

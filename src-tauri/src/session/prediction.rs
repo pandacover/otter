@@ -52,15 +52,35 @@ impl Suggestions {
 }
 
 fn suggestion(response: &Value, turn: &str) -> Option<String> {
-    if response["sourceTurnId"] != turn {
+    if response["sourceTurnId"].is_string() && response["sourceTurnId"] != turn {
         return None;
     }
     let s = response["text"].as_str()?.trim();
-    if s.contains(['\n', '\r']) || s.chars().any(char::is_control) || s.chars().count() > 150 {
-        return None;
-    }
-    let s = s.trim_matches('"').trim();
-    if s.is_empty() || s.eq_ignore_ascii_case("none") || s.starts_with(['<', '\x60', '[', '{', '/'])
+    let s = s
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(s)
+        .trim();
+    let lower = s.to_lowercase();
+    let phrase = lower.trim_end_matches(['.', '!', '…']);
+    if !s.chars().any(char::is_alphanumeric)
+        || s.starts_with("Delegated task")
+        || lower
+            .strip_prefix("update on pull request #")
+            .is_some_and(|tail| {
+                tail.starts_with(|c: char| c.is_ascii_digit())
+                    && tail
+                        .trim_start_matches(|c: char| c.is_ascii_digit())
+                        .starts_with([',', ':', ' '])
+            })
+        || matches!(
+            phrase,
+            "no suggestion" | "no suggestions" | "nothing to suggest"
+        )
+        || (!s.contains([':', '"', '“', '‘', '`'])
+            && (phrase.ends_with(", so no suggestion")
+                || phrase.ends_with(", so no suggestions")
+                || phrase.ends_with("; nothing to suggest")))
     {
         return None;
     }
@@ -101,12 +121,8 @@ impl Engine {
         let turn = thread["turnId"].as_str()?;
         let params = json!({
             "threadId":native, "expectedTurnId":turn, "turnTrigger":"automation",
-            "effort":"low", "disableMcp":true, "interruptOnCancel":true,
-            "prompt":concat!(
-                "What short follow-up would the user most likely type next? Match their language and style. ",
-                "Return only their single plain-text message, at most 16 words. Do not invoke tools. ",
-                "Never suggest granting permission, deleting, sending, publishing, or spending. ",
-                "If the task is done without an obvious next step, return NONE.")
+            "effort":"low",
+            "prompt":"Predict the human user's next message in their own words, under 20 words. Never mimic automatic notifications. If there's no clear follow-up, reply with nothing. Output only the message. Do not use tools."
         });
         let result = self.client.sample(g, params, cancel).await?;
         suggestion(&result, turn)
@@ -135,11 +151,16 @@ mod tests {
     }
 
     #[test]
-    fn only_simple_text_for_the_expected_turn_can_be_previewed() {
+    fn rejects_empty_predictions_and_automatic_updates() {
         let r = json!({"sourceTurnId":"turn","text":"  \"Run the tests\"  "});
         assert_eq!(suggestion(&r, "turn").as_deref(), Some("Run the tests"));
         assert!(suggestion(&r, "old").is_none());
-        for text in ["NONE", "  ", "line\nline", "/run", "<message>", "[tool]"] {
+        for text in [
+            "…",
+            "No suggestion!",
+            "Delegated task 4",
+            "Update on pull request #9: done",
+        ] {
             assert!(suggestion(&json!({"sourceTurnId":"turn","text":text}), "turn").is_none());
         }
     }

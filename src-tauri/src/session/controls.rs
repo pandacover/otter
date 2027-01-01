@@ -1,5 +1,4 @@
 use super::*;
-use crate::session::events::{item_message, outcome};
 
 impl Engine {
     pub(super) async fn connect(&self, refresh: bool) -> R<(u64, Value)> {
@@ -76,112 +75,52 @@ impl Engine {
         Ok((g, identity))
     }
 
-    async fn reconcile(&self, thread: Value, manual: bool) -> R<Value> {
-        let t = key(&thread, "id")?;
-        if thread["status"] != "needsReview" {
-            return Err("This task does not require review.".into());
+    // Start with the goal paused. Codex must see turn/start with this turn's
+    // permissions and model before it can start autonomous goal turns.
+    pub(super) async fn prepare_goal(&self, g: u64, t: &str, native: &str, p: &Value) -> R<Value> {
+        if p["goalOp"] == "resume" {
+            return Ok(json!([]));
         }
-        let run = key(&thread, "runId")?;
-        let (status, error) = if manual {
-            (
-                "partial",
-                Some("Outcome unresolved. Workspace reviewed manually.".to_string()),
-            )
-        } else if thread["turnId"].is_null() && {
-            let (id, prior) = (t.clone(), run.clone());
-            self.db(move |s| journal::unsent(&s.db, &id, &prior))
-                .await?
-        } {
-            ("stopped", None)
-        } else {
-            let turn = key(&thread, "turnId")
-                .map_err(|_| "No confirmed turn ID. Review local changes before acknowledging.")?;
-            let native = key(&thread, "nativeId")?;
-            let g = self.client.connect().await?;
-            let page = self
-                .client
-                .request(
-                    g,
-                    "thread/turns/list",
-                    json!({"threadId":native,"limit":10,"sortDirection":"desc","itemsView":"full"}),
-                )
-                .await?;
-            let native_turn=page["data"].as_array().into_iter().flatten().find(|item|item["id"]==turn)
-                .ok_or("Turn not found. No action was repeated. Inspect Codex history and local changes.")?;
-            let result = outcome(native_turn);
-            if result == "needsReview" {
-                return Err("Codex has no final outcome for this turn.".into());
-            }
-            for item in native_turn["items"].as_array().into_iter().flatten() {
-                if let Some(m) = item_message(&t, &run, item, true) {
-                    self.message(m).await?;
-                }
-            }
-            (
-                result,
-                native_turn["error"]["message"].as_str().map(str::to_owned),
-            )
-        };
-        let id = t.clone();
-        self.db(move |s| journal::state(s, &id, &run, None, status, error.as_deref()))
+        let current = self
+            .client
+            .request(g, "thread/goal/get", json!({"threadId":native}))
             .await?;
-        self.changed(&t);
-        self.thread(&t).await
-    }
-
-    pub(super) async fn begin_goal(&self, g: u64, t: &str, native: &str, p: &Value) -> R<Value> {
-        let mut params = json!({"threadId":native,"status":"active","origin":"user"});
-        if p["goalOp"] == "set" {
-            params["objective"] = p["text"].clone();
+        if !current["goal"].is_null() {
+            self.client
+                .request(g, "thread/goal/clear", json!({"threadId":native}))
+                .await?;
+        }
+        let objective = key(p, "text")?;
+        let mut params = json!({"threadId":native,"status":"paused","objective":objective});
+        if !p["tokenBudget"].is_null() {
             params["tokenBudget"] = p["tokenBudget"].clone();
         }
-        self.patch(t, json!({"goalIntent":params})).await?;
         let result = self.client.request(g, "thread/goal/set", params).await?;
-        let goal = result["goal"].clone();
-        self.patch(t, json!({"goal":goal,"goalIntent":null}))
-            .await?;
-        if goal["status"] != "active" {
-            return Err("Codex did not activate this goal. Review its status.".into());
-        }
-        Ok(goal)
+        self.patch(t, json!({"goal":result["goal"]})).await?;
+        Ok(json!([{"type":"text","text":format!(
+            "This thread's goal is already set. Do not call create_goal. Start working on it now: {objective}"
+        )}]))
     }
 
-    pub(super) async fn link(
-        &self,
-        thread: &Value,
-        p: &Value,
-        fork: bool,
-        through: Option<&str>,
-    ) -> R<Value> {
+    async fn fork(&self, thread: &Value, p: &Value) -> R<Value> {
         let t = key(thread, "id")?;
-        let read_only = thread["readOnly"] == true
-            || thread["permissionLocked"] == true
-            || p["readOnly"].as_bool().unwrap_or(true);
-        let mode = if read_only {
-            "readOnly"
-        } else {
-            permissions::mode(thread)
-        };
+        let mode = permissions::mode(thread);
         let mut child = json!({"projectId":thread["projectId"],"cwd":thread["cwd"],"parentId":t,"title":p["title"],
-            "readOnly":read_only,"permission":mode,"plan":thread["plan"]==true,"model":thread["model"],"effort":thread["effort"],"serviceTier":thread["serviceTier"]});
-        let turn = through.or_else(|| thread["turnId"].as_str());
-        if fork {
-            let (g, identity) = self.connect(false).await?;
-            permissions::check(&child, &identity)?;
-            let mut params = runs::sandbox(&child);
-            params["threadId"] = json!(key(thread, "nativeId")
-                .map_err(|_| "Send a message before forking this conversation.")?);
-            params["excludeTurns"] = json!(true);
-            if let Some(turn) = turn {
-                params["lastTurnId"] = json!(turn);
-            }
-            let result = self.client.request(g, "thread/fork", params).await?;
-            runs::verify_scope(&result, &child)?;
-            child["nativeId"] = json!(key(&result["thread"], "id")?);
-            child["forkTurnId"] = json!(turn);
-            // The Codex fork inherits the parent's registered dynamic tools.
-            child["dynamicToolsVersion"] = thread["dynamicToolsVersion"].clone();
+            "readOnly":thread["readOnly"],"permission":mode,"plan":thread["plan"]==true,"model":thread["model"],"effort":thread["effort"],"serviceTier":thread["serviceTier"]});
+        let turn = thread["turnId"].as_str();
+        let (g, identity) = self.connect(false).await?;
+        permissions::check(&child, &identity)?;
+        let mut params = runs::sandbox(&child);
+        params["threadId"] = json!(key(thread, "nativeId")
+            .map_err(|_| "Send a message before forking this conversation.")?);
+        params["excludeTurns"] = json!(true);
+        if let Some(turn) = turn {
+            params["lastTurnId"] = json!(turn);
         }
+        let result = self.client.request(g, "thread/fork", params).await?;
+        runs::verify_scope(&result, &child)?;
+        child["nativeId"] = json!(key(&result["thread"], "id")?);
+        child["forkTurnId"] = json!(turn);
         let linked = self.store("createLinked", child).await?;
         self.changed(&t);
         Ok(linked)
@@ -210,29 +149,7 @@ impl Engine {
         }
         let thread = self.thread(&t).await?;
         match action {
-            "acknowledge" | "reconcile" => {
-                if p["runId"].is_string() && p["runId"] != thread["runId"] {
-                    return Err("The turn changed. Review the current task.".into());
-                }
-                self.reconcile(thread, action == "acknowledge").await
-            }
-            "resumeTurn" => {
-                let prior = key(&p, "runId")?;
-                if thread["runId"] != prior || thread["archived"] == true {
-                    return Err(
-                        "This task changed. Review the current turn before resuming.".into(),
-                    );
-                }
-                if thread["status"] == "needsReview" {
-                    let resolved = self.reconcile(thread, false).await?;
-                    if resolved["status"] == "completed" {
-                        return Ok(json!({"alreadyCompleted":true}));
-                    }
-                }
-                self.resume_turn(t, prior).await
-            }
-            "compare" => self.compare(&thread, &p).await,
-            "fork" | "child" => self.link(&thread, &p, action == "fork", None).await,
+            "fork" => self.fork(&thread, &p).await,
             "skills" => {
                 let g = self.client.connect().await?;
                 let result = self
@@ -254,7 +171,7 @@ impl Engine {
                 } else {
                     (key(&p, "objective")?, p["tokenBudget"].clone())
                 };
-                if budget.as_i64().is_none_or(|n| n <= 0) {
+                if !budget.is_null() && budget.as_i64().is_none_or(|n| n <= 0) {
                     return Err("Choose a positive token budget.".into());
                 }
                 self.send(
@@ -285,14 +202,10 @@ impl Engine {
                 let method = match p["op"].as_str() {
                     Some("pause") => {
                         params["status"] = json!("paused");
-                        params["origin"] = json!("user");
                         "thread/goal/set"
                     }
                     Some("get") => "thread/goal/get",
-                    Some("clear") => {
-                        params["origin"] = json!("user");
-                        "thread/goal/clear"
-                    }
+                    Some("clear") => "thread/goal/clear",
                     _ => return Err("Invalid goal action.".into()),
                 };
                 let result = self.client.request(g, method, params).await?;

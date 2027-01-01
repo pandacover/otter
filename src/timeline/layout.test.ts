@@ -61,7 +61,7 @@ it('keeps previous checkpoint links mounted during status refresh and skips usag
   })
   const reviewTurn=vi.fn()
   const view=render(Timeline,{props:{...props,reviewTurn}})
-  const link=await view.findByText('1 file changed during turn')
+  const link=await view.findByText('1 file changed')
   await view.rerender({...props,reviewTurn,thread:{...thread,updated:22}})
   expect(queries).toBe(1)
   await view.rerender({...props,reviewTurn,thread:{...thread,runId:'next',status:'running' as const}})

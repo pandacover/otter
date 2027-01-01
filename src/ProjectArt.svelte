@@ -1,50 +1,120 @@
-<script lang="ts">
+<script module lang="ts">
   import { call } from './bridge'
+  const icons = new Map<string, Promise<string | null>>()
+  function getIcon(cwd: string) {
+    let pending = icons.get(cwd)
+    if (!pending) {
+      pending = call<string | null>('git','projectIcon',{cwd}).catch(()=>null)
+      icons.set(cwd,pending)
+      if (icons.size > 100) icons.delete(icons.keys().next().value!)
+    }
+    return pending
+  }
+  // T3 Code projectIdentity, projectIconColors and shared/projectMonogram.
+  const light = '4a5565 e7000b f54900 e17100 d08700 5ea500 00a63e 009966 009689 0092b8 0084d1 155dfc 4f39f6 7f22fe 9810fa c800de e60076 ec003f'.split(' ')
+  const dark = '99a1af ff6467 ff8904 ffb900 fdc700 9ae600 05df72 00d492 00d5be 00d3f2 00bcff 51a2ff 7c86ff a684ff c27aff ed6aff fb64b6 ff637e'.split(' ')
+  function colorIndex(name:string) {
+    let index=0
+    for (const glyph of name.normalize('NFKC').trim().toLocaleLowerCase('en-US')||'project')
+      index = (index * 31 + (glyph.codePointAt(0) ?? 0)) % light.length
+    return index
+  }
+  const segmenter = new Intl.Segmenter(undefined,{granularity:'grapheme'})
+  // One ideograph or syllable block already reads as a compact mark; two look bulky.
+  const SINGLE_GLYPH_SCRIPT = /^[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Hangul}]/u;
+  const TAI_THAM_CONSONANT = "[\u1A20-\u1A54]";
+  const TAI_THAM_EXTEND = "[\u1A56\u1A58-\u1A5E\u1A62\u1A65-\u1A6C\u1A73-\u1A7C\u1A7F\u200D]";
+  const TAI_THAM_CONJUNCT = `\u1A60${TAI_THAM_EXTEND}*${TAI_THAM_CONSONANT}`;
+  const TAI_THAM_STACK = `(${TAI_THAM_CONSONANT})(?:${TAI_THAM_EXTEND}*${TAI_THAM_CONJUNCT})+`;
+  const taiThamStack = new RegExp(TAI_THAM_STACK, "gu");
+
+  // A Tibetan subjoined consonant (U+0F90–U+0FBC) already stacks under the letter before it (སྒྲ, སྐ).
+  const LONE_TIBETAN_STACK = "^\\p{sc=Tibetan}\\p{M}*[\u0F90-\u0FBC]";
+
+  // A Brahmic virama or Khmer coeng joins the next consonant of its own script into one conjunct (क्ष, ক্ষ, ខ្ម, က္က, ᬓ᭄ᬱ, ꦏ꧀ꦱ).
+  // Malayalam virama + ZWJ spells a legacy chillu (ര്\u200D = ർ), not a conjunct, so it takes no optional ZWJ.
+  const INDIC_CONJUNCTS = [
+    ["Devanagari", "\u094D\u200D?[\u0915-\u0939\u0958-\u095F\u0978-\u097F]"],
+    ["Bengali", "(?:\u09CD\u200D?|\u200D\u09CD)[\u0995-\u09B9\u09DC-\u09DF\u09F0\u09F1]"],
+    ["Gurmukhi", "\u0A4D\u200D?[\u0A15-\u0A39\u0A59-\u0A5E]"],
+    ["Gujarati", "\u0ACD\u200D?[\u0A95-\u0AB9\u0AF9]"],
+    ["Oriya", "\u0B4D\u200D?[\u0B15-\u0B39\u0B5C-\u0B5F\u0B71]"],
+    ["Telugu", "\u0C4D\u200D?[\u0C15-\u0C39\u0C58-\u0C5A\u0C5D]"],
+    ["Kannada", "\u0CCD\u200D?[\u0C95-\u0CB9\u0CDD\u0CDE]"],
+    ["Malayalam", "\u0D4D[\u0D15-\u0D3A]"],
+    ["Brahmi", "\u{11046}\u200D?[\u{11013}-\u{11037}]"],
+    ["Grantha", "\u{1134D}\u200D?[\u{11315}-\u{11339}]"],
+    ["Siddham", "\u{115BF}\u200D?[\u{1158E}-\u{115AE}]"],
+  ] as const;
+  // Kawi is Unicode 15, newer than Safari 16.4 can name as \p{sc=Kawi}, so it matches by block.
+  const STACKED_CONJUNCT =
+    "(?:\u0DCA\u200D|\u200D\u0DCA)[\u0D9A-\u0DC6]|\u1039[\u1000-\u1021]|\u1B44[\u1B0B\u1B0C\u1B13-\u1B33\u1B45-\u1B4C]|\u1BAB\u200D?[\u1B8A-\u1BA0\u1BAE\u1BAF\u1BBB-\u1BBD]|\uA9C0[\uA989-\uA98B\uA98F-\uA9B2]|\uAAF6\u200D?[\uAAE0-\uAAEA\uABC0-\uABDA]|(?<=\\p{sc=Chakma})\u{11133}\u200D?[\u{11107}-\u{11126}\u{11144}\u{11147}]|(?<=\\p{sc=Newa})\u{11442}\u200D?[\u{1140E}-\u{11434}]|(?<=[\u{11F00}-\u{11F5F}])\u{11F42}\u200D?[\u{11F12}-\u{11F33}]";
+  const INDIC_CONJUNCT = INDIC_CONJUNCTS.map(([, pattern]) => pattern).join("|");
+  const CONJUNCT = `${INDIC_CONJUNCT}|\u17D2[\u1780-\u17A2]|${STACKED_CONJUNCT}`;
+  const LONE_INDIC_CONJUNCT = INDIC_CONJUNCTS.map(
+    ([script, pattern]) => `^\\p{sc=${script}}\\p{M}*${pattern}`,
+  ).join("|");
+  const LONE_STACK = new RegExp(
+    `\u17D2|${STACKED_CONJUNCT}|${TAI_THAM_STACK}|${LONE_INDIC_CONJUNCT}|${LONE_TIBETAN_STACK}`,
+    "u",
+  );
+  const GLYPH = new RegExp(`${TAI_THAM_STACK}\\p{M}*|\\P{M}(?:${CONJUNCT}|\\p{M})*`, "gu");
+  const WORD = new RegExp(
+    `(?:${TAI_THAM_STACK}|[\\p{L}\\p{N}])(?:${TAI_THAM_STACK}|(?=${CONJUNCT})(?:\\p{M}\u200D|\u200D\\p{M})|[\\p{L}\\p{N}\\p{M}])*`,
+    "gu",
+  );
+  function splitGlyphs(value: string) {
+    return value.match(GLYPH) ?? [];
+  }
+
+  function projectMonogram(projectName: string): string {
+    // NFKC splits Thai ำ and Lao ຳ into a combining nikhahit plus aa (สำ → สํา), so leave them whole.
+    const normalized = projectName.replace(/[^\u0E33\u0EB3]+/gu, (part) => part.normalize("NFKC"));
+    const words = normalized.trim().match(WORD) ?? [];
+    const firstWord = words[0];
+    if (!firstWord) return "PR";
+
+    const glyphs = splitGlyphs(firstWord);
+    const first = glyphs[0] ?? "P";
+    if (SINGLE_GLYPH_SCRIPT.test(first)) return first;
+    // A lone conjunct cluster (श्री, ថ្មី, က္က) already holds two consonants; repeating it would double the name.
+    if (words.length === 1 && glyphs.length === 1 && LONE_STACK.test(first)) return first;
+    const second =
+      glyphs.slice(1).find((glyph) => /\p{N}/u.test(glyph)) ??
+      (words.length > 1 ? splitGlyphs(words.at(-1) ?? "")[0] : glyphs.at(-1)) ??
+      first;
+    return `${upperInitial(first)}${upperInitial(second)}`;
+  }
+
+  // Some letters uppercase to several (ß → SS); keep one per slot so neither initial is lost.
+  function upperInitial(glyph: string) {
+    return splitGlyphs(glyph.toUpperCase())[0] ?? glyph;
+  }
+</script>
+
+<script lang="ts">
   let { name, cwd }: {name:string; cwd:string} = $props()
   let icon = $state<string | null>(null)
+  const index = $derived(colorIndex(name))
+  const letters = $derived(projectMonogram(name))
   $effect(() => {
     let current = true
     icon = null
-    void call<string | null>('git','projectIcon',{cwd}).then(src=>{
-      if (current) icon = src
-    }).catch(()=>{}) // Missing and offline folders keep the local illustration.
+    void getIcon(cwd).then(src=>{ if (current) icon = src })
     return () => { current = false }
   })
-  // Small, stable illustrations keep projects recognizable even when reordered.
-  const palette = [
-    ['#8292ff','#f6ecff','#4548a1','#252456'],
-    ['#ffab75','#ffed97','#d85642','#722944'],
-    ['#7ed7bf','#fff5b3','#258f84','#154451'],
-    ['#e8a5d6','#fff2ca','#aa5197','#4b295c'],
-    ['#76c8fc','#fcfeff','#2d7bb8','#142c53'],
-    ['#f6d96d','#fffae0','#b88635','#453747'],
-  ]
-  const seed = $derived(Array.from(name).reduce((v,c)=>(v*31+c.charCodeAt(0))>>>0,0))
-  const colors = $derived(palette[seed%palette.length])
 </script>
 {#if icon}
   <img src={icon} alt="" draggable="false" onerror={()=>icon=null}/>
 {:else}
-<svg viewBox="0 0 48 48" aria-hidden="true">
-  <rect width="48" height="48" fill={colors[0]}/>
-  <circle cx={seed%2 ? 33:15} cy="17" r="10" fill={colors[1]}/>
-  {#if seed%3 === 0}
-    <path d="M0 21 9 17 16 25 23 20 30 26 48 16V48H0" fill={colors[2]}/>
-    <path d="M0 26Q14 34 35 27L48 23V48H0" fill={colors[3]}/>
-    <path d="M27 28V13h5v15M25 14l4-4 5 4" fill={colors[3]}/>
-    <path d="M28 16h3v3h-3" fill={colors[1]}/>
-  {:else if seed%3 === 1}
-    <path d="M0 34 17 11 29 26 36 21 48 30V48H0" fill={colors[2]}/>
-    <path d="M9 22 17 11 25 21 18 18 16 21 14 18" fill={colors[1]}/>
-    <path d="M0 30 13 24 31 35 48 24V48H0" fill={colors[3]}/>
-  {:else}
-    <path d="M0 22Q8 17 22 25T48 23V48H0" fill={colors[2]}/>
-    <path d="M0 34Q24 31 37 26L48 28V48H0M35 33l6-18 6 18m-17-2 4-12 4 12" fill={colors[3]}/>
-  {/if}
-  <path d="M3 9h7m2 0h2m25 1h6M2 12h4" stroke={colors[1]} opacity=".85"/>
-</svg>
+  <svg viewBox="0 0 16 16" aria-hidden="true" style:--light={'#'+light[index]} style:--dark={'#'+dark[index]}>
+    <text x="8" y="10.8" text-anchor="middle" fill="currentColor" font-size="8.25" font-weight="700"
+      textLength={Array.from(segmenter.segment(letters)).length===1?6:12}
+      lengthAdjust="spacingAndGlyphs" text-rendering="geometricPrecision">{letters}</text>
+  </svg>
 {/if}
 <style>
-  img,svg {width:21px;height:21px;flex:none;display:block;object-fit:contain}
-  svg {border-radius:5px}
+  img,svg {width:1rem;height:1rem;flex:none;display:block;object-fit:contain;border-radius:25%}
+  svg {font-family:var(--mono);color:var(--light);background:color-mix(in srgb,currentColor 14%,transparent)}
+  :global([data-theme=dark]) svg {color:var(--dark)}
 </style>

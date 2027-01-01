@@ -1,7 +1,5 @@
 use super::*;
 
-// Keep the original workspace-write/on-request pair for migrated threads and queues.
-// A supervised task may still write through explicit approvals, so it needs a writer lease.
 struct Policy {
     id: &'static str,
     sandbox: &'static str,
@@ -23,12 +21,11 @@ const fn policy(
     }
 }
 
-const POLICIES: [Policy; 5] = [
-    policy("readOnly", "read-only", "on-request", "user"),
+const POLICIES: [Policy; 4] = [
+    policy("supervised", "read-only", "untrusted", "user"),
     policy("edits", "workspace-write", "on-request", "user"),
-    policy("supervised", "read-only", "on-request", "user"),
     policy("auto", "workspace-write", "on-request", "auto_review"),
-    policy("full", "danger-full-access", "never", "user"),
+    policy("full", "danger-full-access", "granular", "user"),
 ];
 
 pub(super) fn valid(id: &str) -> bool {
@@ -49,21 +46,49 @@ pub(super) fn mode(thread: &Value) -> &'static str {
     selected(thread).id
 }
 
+impl Policy {
+    fn approval_policy(&self) -> Value {
+        if self.approval == "granular" {
+            // Full access still permits browsers and apps to ask the user for input.
+            json!({"granular":{
+                "mcp_elicitations":true,
+                "request_permissions":false,
+                "rules":false,
+                "sandbox_approval":false,
+                "skill_approval":false
+            }})
+        } else {
+            json!(self.approval)
+        }
+    }
+
+    fn sandbox_type(&self) -> &'static str {
+        match self.sandbox {
+            "workspace-write" => "workspaceWrite",
+            "danger-full-access" => "dangerFullAccess",
+            _ => "readOnly",
+        }
+    }
+}
+
 pub(super) fn sandbox(thread: &Value) -> Value {
     let p = selected(thread);
-    json!({"cwd":thread["cwd"], "sandbox":p.sandbox, "approvalPolicy":p.approval,
+    json!({"cwd":thread["cwd"], "sandbox":p.sandbox, "approvalPolicy":p.approval_policy(),
            "approvalsReviewer":p.reviewer, "model":thread["model"]})
+}
+
+pub(super) fn turn(thread: &Value) -> Value {
+    let p = selected(thread);
+    json!({
+        "cwd":thread["cwd"], "sandboxPolicy":{"type":p.sandbox_type()},
+        "approvalPolicy":p.approval_policy(), "approvalsReviewer":p.reviewer, "summary":"auto"
+    })
 }
 
 pub(super) fn matches(session: &Value, thread: &Value) -> bool {
     let p = selected(thread);
-    let sandbox = match p.sandbox {
-        "workspace-write" => "workspaceWrite",
-        "danger-full-access" => "dangerFullAccess",
-        _ => "readOnly",
-    };
-    session["sandbox"]["type"] == sandbox
-        && session["approvalPolicy"] == p.approval
+    session["sandbox"]["type"] == p.sandbox_type()
+        && session["approvalPolicy"] == p.approval_policy()
         && (session["approvalsReviewer"] == p.reviewer
             || (p.reviewer == "auto_review" && session["approvalsReviewer"] == "guardian_subagent"))
 }
@@ -116,9 +141,12 @@ pub(super) fn collaboration(
         .as_str()
         .filter(|name| !name.is_empty())
         .ok_or("Choose a model.")?;
+    let mut settings = json!({"model":model});
+    if effort.is_string() {
+        settings["reasoning_effort"] = effort.clone();
+    }
     Ok(Some(json!({
-        "mode":if plan {"plan"} else {"default"},
-        "settings":{"model":model,"reasoning_effort":effort,"developer_instructions":null}
+        "mode":if plan {"plan"} else {"default"}, "settings":settings
     })))
 }
 
@@ -143,7 +171,7 @@ mod tests {
         }
         assert_eq!(
             mode(&json!({"readOnly":true,"permission":"full"})),
-            "readOnly"
+            "supervised"
         );
         assert_eq!(mode(&json!({"readOnly":false})), "edits");
         let blocks = restrictions(

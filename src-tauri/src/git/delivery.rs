@@ -109,7 +109,6 @@ fn remove(db: &Connection, s: &State, p: &Value) -> Result<Value> {
         params![s.identity,path],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).context("Worktree ownership could not be verified.")?;
     let target = canonical(Path::new(path))?;
     let _lease = crate::lease::acquire(&target).map_err(anyhow::Error::msg)?;
-    idle(&target)?;
     let now = state(&target)?;
     ensure!(
         now.identity == identity && now.branch == branch && now.head == base,

@@ -3,8 +3,8 @@
   import { onMount, tick, untrack } from 'svelte'
   import {
     Activity,
+    ArrowLeft, ArrowRight, Plus, MessageSquareDashed,
     Bot,
-    Box,
     CalendarClock,
     ChevronDown,
     GitCompare,
@@ -31,40 +31,32 @@
     type Thread,
   } from './session'
   import { Workspace } from './workspace.svelte'
+  import { editor, editors } from './editor.svelte'
   import Composer from './Composer.svelte'
   import Timeline from './Timeline.svelte'
-  import type { Pin } from './studio/scene'
   import Rewind from './timeline/Rewind.svelte'
   import { positions } from './timeline/history'
-  import type { RewindMode } from './session'
   import Agents from './Agents.svelte'
   import ThreadCard from './ThreadCard.svelte'
-  import Panorama from './Panorama.svelte'
   import { isTauri } from '@tauri-apps/api/core'
   import { getCurrentWebview } from '@tauri-apps/api/webview'
   import WindowControls from './WindowControls.svelte'
-  import logo from '../src-tauri/icons/zero.svg'
   import Sidebar from './Sidebar.svelte'
   import Palette from './Palette.svelte'
   import Modal from './Modal.svelte'
   import Manage from './Manage.svelte'
-  import Flyout from './Flyout.svelte'
-  import MessageSquareText from 'lucide-svelte/icons/message-square-text'
   import Settings from './Settings.svelte'
   import { SvelteMap } from 'svelte/reactivity'
   import ActivityPanel from './ActivityPanel.svelte'
 
-  type Overlay = 'search' | 'settings' | 'scratch' | 'manage' | 'close' | 'acknowledge'
-  type Panel = 'agents' | 'studio' | 'activity' | 'changes' | 'visual' | 'automation'
-  import { permissionMode } from './permissions'
-  let studioOwner = $state(''), closingStudio = $state(false)
-  type WindowEvent = { studio?:boolean; kind: 'focus' | 'close'; threadId?: string; busy?: boolean }
+  type Overlay = 'search' | 'settings' | 'manage' | 'close'
+  type Panel = 'agents' | 'activity' | 'changes' | 'visual' | 'automation'
+  type WindowEvent = { kind: 'focus' | 'close'; threadId?: string; busy?: boolean }
   let selectedAgent = $state<string>()
   const panels = [
     { id: 'agents', name: 'Subagents', icon: Bot },
     { id: 'activity', name: 'Activity', icon: Activity },
     { id: 'changes', name: 'Changes and files', icon: GitCompare },
-    { id: 'studio', name: 'Studio', icon: Box },
     { id: 'visual', name: 'Preview and capture', icon: PanelsTopLeft },
     { id: 'automation', name: 'Automation', icon: CalendarClock },
   ] as const
@@ -82,7 +74,6 @@
     nav = $state<HTMLElement>()
   let dark = $state(window.matchMedia('(prefers-color-scheme: dark)').matches)
   let html = $state.raw<{source:string}>(),
-    scratch = $state(''),
     loginId = $state('')
   let composer: Composer,
     previousFocus: HTMLElement | null = null
@@ -91,8 +82,7 @@
   let connectOnOpen = $state(false)
   let creating = $state(false),
     dialogError = $state(''),
-    closing = $state(false),
-    recovering = $state(false)
+    closing = $state(false)
   let initializing = $state(true)
   let unbound = $state(false),
     workRunning = $state(false)
@@ -105,7 +95,7 @@
   // Draft saves are debounced. Include the live draft even before the next snapshot.
   const localDrafts = new SvelteMap<string,string>()
   const placeholders = $derived(new Set(data.threads.filter(t =>
-    t.id !== studioOwner && t.placeholder && !(localDrafts.get(t.id) ?? (t.draft || t.attachments.length)) &&
+    t.placeholder && !(localDrafts.get(t.id) ?? (t.draft || t.attachments.length)) &&
     !data.queue.some(q => q.threadId === t.id)
   ).map(t=>t.id)))
   const navigation = $derived({...data, threads:data.threads
@@ -115,27 +105,10 @@
       const draftLabel = localDrafts.get(t.id) ?? draftPreview(t.draft,t.attachments)
       return draftLabel ? {...t, draftLabel} : t
     })})
-  let requestAnchor = $state<HTMLElement>()
-  let requestFocus = $state<{id:string}>()
-  const waiting = $derived(data.requests.map(r=>({
-    ...r, title:data.threads.find(t=>t.id===r.threadId)?.title ?? 'Task'
-  })))
-  async function reviewRequest(r: typeof waiting[number]) {
-    requestAnchor = undefined
-    panel = undefined
-    html = undefined
-    await open(r.threadId)
-    requestFocus = {id:r.requestId}
-  }
-  function hideProject(id:string) {
-    prefs.hiddenProjects = [...new Set([...(prefs.hiddenProjects??[]),id])]
-    notify('Project hidden. Restore it from Hidden projects in the sidebar.')
-  }
   const project = $derived(data.projects.find((p) => p.id === thread?.projectId))
   const busy = $derived(!!thread && isBusy(thread.status))
   let checkpoint = $state<{threadId:string; cwd:string; id?:number; file?:{path:string; line?:number}; reference?:string}>()
   const activeFolder = $derived(thread?.cwd)
-  const canWarm = $derived(thread?.readOnly === false && !thread.archived && !busy)
   const finishedRun = $derived(busy ? undefined : thread?.runId)
   let branch = $state('')
   let branchFolder = ''
@@ -149,7 +122,7 @@
       branchFolder = ''
     }
     let current = true
-    void call<string>('git','branch',{cwd, warm:canWarm}).then(value => {
+    void call<string>('git','branch',{cwd}).then(value => {
       if (current && typeof value === 'string') {
         branchFolder = cwd
         branch = value
@@ -158,20 +131,16 @@
     return () => { current = false }
   })
   const panelWidth = $derived(prefs.width || Math.round(Math.max(364,Math.min(660,width*.34))))
-  const studio = $derived(panel === 'studio')
-  const narrow = $derived(width < 880 || studio)
+  const narrow = $derived(width < 768)
   const showNav = $derived(narrow ? smallNav : prefs.sidebar)
   let draggingWidth = $state<number>()
-  const sidebarMax = $derived(Math.max(200, Math.min(520, width - (narrow ? 48 : 540))))
-  const sidebarWidth = $derived(Math.max(200, Math.min(sidebarMax, draggingWidth ?? prefs.sidebarWidth)))
+  const sidebarMax = $derived(Math.max(208, width - (narrow ? 48 : 640)))
+  const sidebarWidth = $derived(Math.max(208, Math.min(sidebarMax, draggingWidth ?? prefs.sidebarWidth)))
   function saveWidth() {
     if (draggingWidth !== undefined) prefs.sidebarWidth = sidebarWidth
     draggingWidth = undefined
   }
-  const floating = $derived(!studio && (narrow || width - (showNav ? sidebarWidth : 0) < panelWidth + 460))
-  const review = $derived(thread?.status === 'needsReview')
-  const resumable = $derived(thread?.runId && !thread.archived && thread.goal?.status!=='active'
-    && (review || thread.status==='stopped' || thread.status==='partial' || thread.status==='failed'))
+  const floating = $derived((narrow || width - (showNav ? sidebarWidth : 0) < panelWidth + 460))
   const origin = $derived(data.threads.find((t) => t.id === thread?.parentId))
   const outbox = new SvelteMap<string, Message>()
   const outgoing = $derived(thread && outbox.get(thread.id))
@@ -212,8 +181,7 @@
       key: prefs.bindings[id],
       run: () => action(id),
     })),
-    { name: 'Start a scratch task', run: () => show('scratch') },
-    ...(!thread ? [{name:'Studio',run:()=>togglePanel('studio')}] : []),
+    { name: 'Start without a project', key:'Ctrl+Alt+N', run: () => startScratch() },
     ...(thread
       ? panels.map((p) => ({
           name: p.name,
@@ -222,10 +190,9 @@
         }))
       : []),
     ...(thread ? [
-      { name: 'Manage task', run: () => thread && manage(thread) },
+      { name: 'Manage thread', run: () => thread && manage(thread) },
       { name: 'Copy thread ID', run: () => thread && copyIdentifier(thread.id) },
     ] : []),
-    ...(thread?.nativeId ? [{name:'Copy Codex thread ID',run:()=>thread?.nativeId && copyIdentifier(thread.nativeId)}] : []),
   ])
   async function copyIdentifier(id: string) {
     try {
@@ -235,10 +202,23 @@
       report(err)
     }
   }
-  let rewind = $state.raw<{message:Message;mode:RewindMode}>()
+  let usageOnOpen = $state(false)
+  let rewind = $state.raw<Message>()
   let historyEpoch = $state(0)
-  let backup = $state('')
-  function rewound(saved: Thread & { recovery?:string }) {
+  let back = $state<string[]>([]), forward = $state<string[]>([])
+  function travel(direction:'back'|'forward') {
+    const from = direction==='back'?back:forward
+    const to = direction==='back'?forward:back
+    while (from.length) {
+      const id = from.pop()!
+      if (data.threads.some(t=>t.id===id)) {
+        if (workspace.active) to.push(workspace.active)
+        void open(id, undefined, true)
+        return
+      }
+    }
+  }
+  function rewound(saved: Thread) {
     rewind = undefined
     composer.restoreDraft(saved)
     localDrafts.delete(saved.id)
@@ -251,11 +231,9 @@
       focusComposer()
     }
     void workspace.refresh()
-    notify(saved.recovery ? 'Conversation and files reverted.' : 'Conversation rewound.')
-    backup = saved.recovery || ''
+    notify('Conversation rewound.')
   }
   function notify(message: string) {
-    backup = ''
     toast = message
     clearTimeout(timer)
     timer = window.setTimeout(() => (toast = ''), 6500)
@@ -266,8 +244,8 @@
   function show(view?: Overlay) {
     dialogError = ''
     connectOnOpen = false
+    usageOnOpen = false
     overlay = view
-    if (view === 'scratch') scratch = ''
   }
   function manage(t: Project | Thread, trigger: HTMLElement | undefined = titleButton, event?: MouseEvent) {
     if (!trigger) return
@@ -287,7 +265,7 @@
     if (narrow) {
       smallNav = !smallNav
       if (smallNav) {
-        if (!studio) panel = undefined
+        panel = undefined
         void tick().then(() => nav?.querySelector('button')?.focus())
       } else focusComposer()
     } else {
@@ -302,7 +280,7 @@
     void tick().then(() => (focus?.isConnected ? focus.focus({ preventScroll: true }) : composer?.focus()))
   }
   function revealPanel(id: Panel, turn?: number, file?: { path:string; line?:number }) {
-    if (!thread && id!=='studio') {
+    if (!thread) {
       composer.chooseProject()
       return
     }
@@ -332,14 +310,18 @@
     if (panel === id) closePanel()
     else revealPanel(id)
   }
-  async function open(id: string, seq?: number) {
+  async function open(id: string, seq?: number, navigating=false) {
     if (!data.threads.some((t) => t.id === id)) await workspace.refresh()
     if (!data.threads.some((t) => t.id === id)) {
       notify('This task is no longer available.')
       return
     }
+    if (!navigating && id !== workspace.active) {
+      if (workspace.active) back.push(workspace.active)
+      forward=[]
+    }
     if (id !== workspace.active || seq != null) {
-      if (!(studio&&!thread)) panel = undefined
+      panel = undefined
       html = undefined
     }
     smallNav = false
@@ -359,7 +341,6 @@
     focusComposer()
   }
   async function start(p: Project) {
-    if (prefs.hiddenProjects?.includes(p.id)) prefs.hiddenProjects = prefs.hiddenProjects.filter(id=>id!==p.id)
     const permission = data.permissionDefaults?.[p.id] ?? data.permissionDefaults?.[''] ?? 'edits'
     const reusable = (t: Thread) => t.projectId===p.id && t.cwd===p.cwd && placeholders.has(t.id) &&
       (t.permission ?? (t.readOnly ? 'readOnly' : 'edits'))===permission && !t.plan
@@ -370,26 +351,6 @@
     dismiss()
     await open(t.id)
     await workspace.refresh()
-  }
-  // Studio comments belong to the scene's turn. They never consume the composer draft.
-  async function directorFeedback(threadId:string, text:string, image?:string, operationId=crypto.randomUUID() as string, points?:Pin[]) {
-    const target = thread
-    if (!target || target.id !== threadId || target.archived || target.status === 'needsReview')
-      throw Error('Return to the active Studio conversation to send feedback.')
-    const active = isBusy(target.status)
-    if (active && (!target.turnId || target.status === 'stopping'))
-      throw Error('The turn is changing. Your comment is still open.')
-    const attachments = image ? [(await call<{path:string}>('session','attach',{data:image})).path] : []
-    if (threadId !== workspace.active) throw Error('The active conversation changed.')
-    const result = await call<{queued?:boolean}>('session', 'send', {
-      threadId, operationId, text, attachments,
-      studioPoints:points?.map(({name,marker,scene,file,frame,worldAtCapture,normalAtCapture})=>
-        ({name,marker,scene,file,frame,worldAtCapture,normalAtCapture})),
-      ...(active ? {mode:'steer',turnId:target.turnId}
-        : {mode:'send',permission:permissionMode(target),plan:!!target.plan}),
-    })
-    if (result?.queued) notify('Feedback queued while Zero saves the previous turn.')
-    void workspace.refresh().catch(report)
   }
   async function create(p?: Project, path?: string, name?: string) {
     if (creating) return
@@ -409,6 +370,9 @@
       creating = false
     }
   }
+  function startScratch() {
+    void create(undefined, undefined, 'No project')
+  }
   async function ensure(): Promise<Thread> {
     if (thread) return thread
     composer.chooseProject()
@@ -421,36 +385,6 @@
     localDrafts.delete(id)
     if (workspace.active === id) reset()
     await workspace.refresh()
-  }
-  async function recover(action: 'acknowledge' | 'reconcile' | 'resumeTurn', continueAfterReview=false) {
-    if (!thread || recovering) return
-    const id = thread.id
-    const payload = {threadId:id, runId:thread.runId}
-    const checking = review && action==='resumeTurn'
-    recovering = true
-    try {
-      if (continueAfterReview) await call('session','acknowledge',payload)
-      const result = await call<{alreadyCompleted?:boolean}>('session', action, payload)
-      if (thread?.id === id) {
-        if (result?.alreadyCompleted) notify('Codex already finished this turn.')
-        if (overlay==='acknowledge') dismiss()
-      }
-      workspace.revision++
-      await workspace.refresh()
-    } catch (e) {
-      await workspace.refresh()
-      if (checking && !overlay && thread?.id===id && thread.runId===payload.runId && review) {
-        show('acknowledge')
-        dialogError = reason(e)
-      } else if (overlay==='acknowledge' && review) {
-        dialogError = reason(e)
-      } else {
-        if (overlay==='acknowledge') dismiss()
-        report(e)
-      }
-    } finally {
-      recovering = false
-    }
   }
   function action(id: Action) {
     switch (id) {
@@ -486,7 +420,7 @@
         break
       case 'next':
       case 'prev': {
-        const tasks = navigation.threads.filter((t) => !t.archived && !prefs.hiddenProjects?.includes(t.projectId))
+        const tasks = navigation.threads.filter((t) => !t.archived)
         const i = tasks.findIndex((t) => t.id === thread?.id)
         if (tasks.length) void open(tasks[(i + (id === 'next' ? 1 : -1) + tasks.length) % tasks.length].id)
       }
@@ -494,9 +428,53 @@
   }
   function keydown(e: KeyboardEvent) {
     if (e.isComposing || e.defaultPrevented || overlay || document.querySelector('dialog[open]')) return
+    if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase()==='u') {
+      e.preventDefault()
+      show('settings')
+      usageOnOpen=true
+      return
+    }
+    if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase()==='o' && thread) {
+      e.preventDefault()
+      if (e.repeat) return
+      const {cwd,id} = thread
+      void call<{editors:string[]}>('git','threadSummary',{cwd}).then(summary=>{
+        const choices=editors.filter(e=>e.value!=='notepad'&&summary.editors.includes(e.value))
+        const app=choices.find(e=>e.value===editor.current.value)??choices[0]
+        return call('shell','editProject',{threadId:id,editor:app?.value??'explorer'})
+      }).catch(report)
+      return
+    }
+    if (e.ctrlKey && !e.shiftKey && !e.altKey && ['[',']'].includes(e.key)) {
+      e.preventDefault()
+      travel(e.key==='['?'back':'forward')
+      return
+    }
+    if (e.ctrlKey && e.altKey && e.code==='KeyN') {
+      e.preventDefault()
+      startScratch()
+      return
+    }
+    if (e.ctrlKey && !e.altKey && e.key==='Tab') {
+      e.preventDefault()
+      action(e.shiftKey?'prev':'next')
+      return
+    }
+    if (e.ctrlKey && e.shiftKey && !e.altKey && ['KeyO','KeyN','KeyJ'].includes(e.code)) {
+      e.preventDefault()
+      if (e.code==='KeyJ') togglePanel('visual')
+      else action('newTask')
+      return
+    }
+    if (e.altKey && !e.ctrlKey && !e.shiftKey && (e.key==='ArrowLeft'||e.key==='ArrowRight')) {
+      e.preventDefault()
+      travel(e.key==='ArrowLeft'?'back':'forward')
+      return
+    }
     if (e.key === 'Escape') {
       if (smallNav) toggleNav()
       else if (panel) closePanel()
+      else if (busy && !(e.target instanceof HTMLElement && e.target.closest('input,textarea,[contenteditable=true]'))) void composer.stop()
       else toast = ''
       return
     }
@@ -532,10 +510,10 @@
         void open(event.threadId)
       }
     } else {
-      closingStudio = !!event.studio
       workRunning = !!event.busy || data.threads.some((t) => isBusy(t.status))
       unbound = composer.hasUnboundDraft()
-      if (workRunning || unbound) show('close')
+      if (prefs.keepRunningInTray) void finish('tray')
+      else if (workRunning || unbound) show('close')
       else void finish('quit')
     }
   }
@@ -564,10 +542,6 @@
         void composer.dropFiles(payload.paths)
       }
     }).catch(report)
-    const studioStarted = on<{threadId:string}>('studio-started', ({threadId}) => {
-      studioOwner = threadId
-      if (workspace.active === threadId && !panel && !overlay) revealPanel('studio')
-    }).catch(report)
     const session = on<SessionEvent>('session', workspace.receive).catch(report)
     let disposed = false
     const loaded = session.then(async () => {
@@ -581,6 +555,10 @@
             await loaded
             if (disposed) return
             if (r?.threadId) void open(r.threadId)
+            else if (!thread && !workspace.failure && !composer.hasUnboundDraft()) {
+              const first = data.projects.find(p=>!p.scratch)
+              if (first) void create(first)
+            }
             if (
               !data.connected &&
               !workspace.failure &&
@@ -601,67 +579,47 @@
       theme.removeEventListener('change', updateTheme)
       void shell.then((off) => off?.())
       if (drop) void drop.then(off=>off?.())
-      void studioStarted.then(off=>off?.())
       void session.then((off) => off?.())
     }
   })
 </script>
 
 <svelte:window bind:innerWidth={width} onkeydown={keydown} onfocus={workspace.markRead}/>
-<div class={['app',{studio}]} style:--sidebar-width={sidebarWidth+'px'}>
+<div class="app" style:--sidebar-width={sidebarWidth+'px'}>
   <header class="top z-flex" data-tauri-drag-region>
     <div class={['brand z-flex',{expanded:showNav&&!narrow}]} data-tauri-drag-region>
       <button class="z-icon" aria-label={showNav?'Hide sidebar':'Show sidebar'} aria-expanded={showNav}
         title={(showNav?'Hide':'Show')+' sidebar · '+prefs.bindings.sidebar} onclick={toggleNav}><PanelLeft size={16}/></button>
-      <img src={logo} width="23" height="23" alt="" draggable="false" data-tauri-drag-region/>
-      <strong data-tauri-drag-region>Zero</strong>
+      {#if showNav && !narrow}
+        <button class="z-icon" aria-label="Back" disabled={!back.length} onclick={()=>travel('back')}><ArrowLeft size={14}/></button>
+        <button class="z-icon" aria-label="Forward" disabled={!forward.length} onclick={()=>travel('forward')}><ArrowRight size={14}/></button>
+        <strong data-tauri-drag-region>Zero</strong>
+      {/if}
       <button class="z-icon" title={'Search · '+prefs.bindings.search} aria-label="Search" onclick={()=>action('search')}><Search size={16}/></button>
     </div>
     {#if thread}
-      <button class="thread-title z-flex" bind:this={titleButton} title={thread.title} aria-label="Manage current task" aria-haspopup="menu"
+      {#if project}<span class="breadcrumb z-clip">{project.name}</span><span class="divider">/</span>{/if}
+      <button class="thread-title z-flex" bind:this={titleButton} title={thread.title} aria-label="Manage current thread" aria-haspopup="menu"
         onclick={e=>thread&&manage(thread,e.currentTarget)}>
         <span class="z-clip">{thread.title}</span><ChevronDown size={14}/>
       </button>
     {:else}
-      <span class="thread-title" data-tauri-drag-region>New task</span>
+      <span class="thread-title" data-tauri-drag-region>New thread</span>
     {/if}
     {#if !showNav && thread}
-      <button class="z-icon" title="New task" aria-label="New task" onclick={()=>action('newTask')}><SquarePen size={16}/></button>
+      <button class="z-icon" title="New thread" aria-label="New thread" onclick={()=>action('newTask')}><SquarePen size={16}/></button>
     {/if}
     <div class="z-fill" data-tauri-drag-region></div>
-    {#if waiting.length}
-      <button class="z-btn pending-input" aria-haspopup={waiting.length>1?'menu':undefined} aria-label={'Review pending requests ('+waiting.length+')'}
-        onclick={e=>waiting.length===1?void reviewRequest(waiting[0]):requestAnchor=requestAnchor?undefined:e.currentTarget}>
-        <MessageSquareText size={15}/>{waiting.length} {waiting.length===1?'request':'requests'}
-      </button>
-      {#if requestAnchor}
-        <Flyout anchor={requestAnchor} label="Pending requests" width={295} close={()=>requestAnchor=undefined}>
-          {#each waiting as r (r.requestId)}
-            <button class="z-row" role="menuitem" tabindex="-1" onclick={()=>reviewRequest(r)}>
-              <span class="z-fill z-clip">{r.title}</span>
-              <small>{r.method.includes('command')?'Command':r.method.includes('fileChange')?'Edit':r.method.includes('permissions')?'Access':'Input'}</small>
-            </button>
-          {/each}
-        </Flyout>
-      {/if}
-    {/if}
     {#if thread}
-      {#if thread.checkpointPending}
-        <span class="state" role="status">Saving checkpoint…</span>
-      {:else if (busy && !(thread.status==='waiting' && waiting.some(r=>r.threadId===thread?.id)))||review||thread.status==='failed'}
-        <span class={['state',{hot:busy,'z-danger':review||thread.status==='failed'}]} role="status">{labels[thread.status]}</span>
+      {#if busy||thread.status==='failed'}
+        <span class={['state',{hot:busy,'z-danger':thread.status==='failed'}]} role="status">{labels[thread.status]}</span>
       {/if}
       {#key thread.id}
         <ThreadCard {thread} threads={data.threads} {origin} {panels} {panel} {togglePanel} {addScript} {notify}
-          {openAgents} {compareBranch} inset={panel&&!floating&&!studio ? panelWidth+5 : 0}
-          studioConnected={studioOwner===thread.id}
+          {openAgents} {compareBranch} inset={panel&&!floating ? panelWidth+5 : 0}
           manage={anchor=>thread && manage(thread,anchor)} openTask={id=>void open(id)}/>
       {/key}
-    {:else}
-      <button class={['studio-toggle','z-btn',{chosen:studio}]} title="Blender Studio" aria-label="Studio" aria-pressed={studio} onclick={()=>togglePanel('studio')}>
-        <Box size={16}/>Studio
-      </button>
-      <button class="scratch z-flex" onclick={()=>show('scratch')}><SquarePen size={15}/>Start a scratch task</button>
+
     {/if}
     {#if isTauri()}<WindowControls/>{/if}
   </header>
@@ -669,26 +627,14 @@
   {#if showNav}
     {#if narrow}<button class="scrim" aria-label="Hide navigation" onclick={toggleNav}></button>{/if}
     <div class={['sidebar',{overlay:narrow}]} bind:this={nav} inert={!!panel&&floating}>
-      <Sidebar data={navigation} bind:prefs active={workspace.active} {action} {open} start={p=>void create(p)} {manage}/>
+      <Sidebar data={navigation} refresh={workspace.refresh} {notify} bind:prefs active={workspace.active} {action} {open} start={p=>void create(p)} {manage}/>
       <input class="resize nav-resize" aria-label="Sidebar width" title="Drag to resize · Double-click to reset"
-        type="range" min="200" max={sidebarMax} value={sidebarWidth}
+        type="range" min="208" max={sidebarMax} value={sidebarWidth}
         oninput={e=>prefs.sidebarWidth=e.currentTarget.valueAsNumber}
         onpointerdown={e=>{e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId)}}
         onpointermove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))draggingWidth=Math.round(e.clientX)}}
-        onlostpointercapture={saveWidth} ondblclick={()=>prefs.sidebarWidth=260}/>
+        onlostpointercapture={saveWidth} ondblclick={()=>prefs.sidebarWidth=256}/>
     </div>
-  {/if}
-  {#if studio}
-    <section class="stage z-fill" aria-label="Blender Studio" inert={smallNav}>
-      {#await import('./studio/Studio.svelte') then module}
-        {#key thread?.id}
-          <module.default {...props} project={project?.name} archived={!!thread?.archived}
-            close={closePanel} choose={()=>composer.chooseProject()}
-            feedback={(text:string,image?:string,id?:string,points?:Pin[])=>directorFeedback(props.threadId,text,image,id,points)}
-            owner={id=>studioOwner=id} follow={async id=>{await open(id);revealPanel('studio')}}/>
-        {/key}
-      {:catch err}<p role="alert">{reason(err)}</p>{/await}
-    </section>
   {/if}
   <main class="z-fill" inert={narrow&&smallNav||!!panel&&floating}>
     {#if workspace.failure}
@@ -700,40 +646,40 @@
         {thread?.forkTurnId?'Forked from':'Child of'} {origin.title}
       </button>
     {/if}
-    {#if studio}<div class="studio-agent z-flex"><img src={logo} width="17" alt=""/>Agent<span class="z-fill"></span><span class="z-clip">{project?.name??'New task'}</span></div>{/if}
-    <div class={['body z-fill',{home,initializing,illustrated:home&&!studio&&prefs.background==='observatory'}]}>
-      {#if home&&!studio&&!initializing}<Panorama scene={prefs.background}/>{/if}
-      {#if studio&&home}
-        <div class="studio-hint">
-          <strong>{thread?'What would you like to create?':'Choose a project to start Studio'}</strong>
-          <p>{thread?'Describe your scene in the conversation. Watch it take shape and point out changes on the canvas.':'Choose a project below or start a scratch task.'}</p>
-          {#if !thread}<button class="z-btn" onclick={()=>show('scratch')}>Start a scratch task</button>{/if}
-        </div>
-      {/if}
+    <div class={['body z-fill',{home,initializing}]}>
       {#if !home && thread}
         {#key thread.id + ':' + historyEpoch}
-          <Timeline rewind={(message,mode)=>{rewind={message,mode}}} {thread} {outgoing} {requestFocus} openBranch={child=>{workspace.append([child]);void open(child.id);void workspace.refresh()}} reviewTurn={id=>revealPanel('changes',id)} reviewFile={(path,line)=>revealPanel('changes',undefined,{path,line})} {notify} jump={workspace.jump} revision={workspace.revision} refresh={workspace.refresh}
+          <Timeline rewind={message=>rewind=message} {thread} {outgoing} reviewTurn={id=>revealPanel('changes',id)} reviewFile={(path,line)=>revealPanel('changes',undefined,{path,line})} {notify} jump={workspace.jump} revision={workspace.revision} refresh={workspace.refresh}
             requests={data.requests.filter(r=>r.threadId===thread?.id)} preview={code=>{html={source:code};revealPanel('visual')}}/>
         {/key}
       {/if}
-      <div class="bottom">
-        {#if (review || resumable) && !thread?.archived}
-          <div class="strip z-flex">
-            <span class="z-fill">{review?'Turn interrupted':thread?.status==='failed'?'Turn failed':'Turn stopped'}</span>
-            {#if review}
-              <button class="z-btn" disabled={recovering} onclick={()=>recover('reconcile')}>Check with Codex</button>
-              <button class="z-btn" disabled={recovering} onclick={()=>show('acknowledge')}>Record uncertainty…</button>
-            {/if}
-            <button class="z-btn" onclick={()=>revealPanel('changes')}>Inspect changes</button>
-            {#if resumable}
-              <button class="z-primary" disabled={recovering||thread?.checkpointPending}
-                title="Continue in this conversation and verify prior work" onclick={()=>recover('resumeTurn')}>Resume turn</button>
-            {/if}
+      {#if !thread && !data.projects.length && !initializing}
+        <section class="welcome">
+          <h1>What should we work on?</h1>
+          <p>Add a project, or start without one.</p>
+          <div class="z-flex">
+            <button class="z-primary z-flex" disabled={creating} onclick={()=>void create()}><Plus size={16}/>Add project</button>
+            <button class="z-btn z-flex" disabled={creating} onclick={startScratch}><MessageSquareDashed size={16}/>Start without a project</button>
           </div>
-        {:else if thread?.archived}
+        </section>
+      {/if}
+      <div class="bottom" hidden={!thread&&!data.projects.length}>
+        {#if home && !initializing && (thread || data.projects.length)}
+          <section class="headline">
+            {#if project && !project.scratch}
+              <h1>What should we build<span>{' in '}<button onclick={()=>composer.chooseProject()}>{project.name}<ChevronDown size={18}/></button></span>?</h1>
+              <button class="small" onclick={()=>composer.chooseProject()}>{project.name}<ChevronDown size={16}/></button>
+              <button class="without" onclick={startScratch}>or start without a project</button>
+            {:else}
+              <h1>What should we work on?</h1>
+              <button onclick={()=>composer.chooseProject()}>No project<ChevronDown size={16}/></button>
+            {/if}
+          </section>
+        {/if}
+        {#if thread?.archived}
           <div class="strip z-flex"><span class="z-fill">Archived task</span><button class="z-btn" onclick={e=>thread&&manage(thread,e.currentTarget)}>Manage</button></div>
         {/if}
-        <Composer {branch} {home} identity={data} parentTitle={origin?.title} projects={data.projects} selectProject={p=>void create(p)} bind:this={composer} {thread} models={data.models} bind:favoriteModels={prefs.favoriteModels} queue={data.queue.filter(q=>q.threadId===thread?.id)}
+        <Composer followUpBehavior={prefs.followUpBehavior} {branch} {home} identity={data} parentTitle={origin?.title} projects={data.projects} selectProject={p=>void create(p)} bind:this={composer} {thread} models={data.models} queue={data.queue.filter(q=>q.threadId===thread?.id)}
           {notify} refresh={workspace.refresh} revision={workspace.revision} {ensure} choose={()=>void create()}
           draftState={(id,label)=>localDrafts.set(id,label)} accountReady={!!(data.connected&&data.account)}
           showPending={(id,message)=>{if(message)outbox.set(id,message);else outbox.delete(id)}}
@@ -741,7 +687,7 @@
       </div>
     </div>
   </main>
-  {#if panel&&thread&&!studio}
+  {#if panel&&thread}
     {#if floating}<button class="scrim" aria-label="Dismiss panel" onclick={closePanel}></button>{/if}
     <aside bind:this={drawer} aria-label={selected?.name} class={{overlay:floating}} style:width={panelWidth+'px'}>
       <input class="resize" aria-label="Panel width" type="range" min="340" max="760" step="8" value={panelWidth} oninput={e=>prefs.width=e.currentTarget.valueAsNumber}
@@ -776,30 +722,20 @@
   {/if}
 </div>
 {#if rewind}
-  <Rewind message={rewind.message} mode={rewind.mode} prepare={(id,editing)=>composer.prepareRewind(id,editing)}
+  <Rewind message={rewind} prepare={(id,editing)=>composer.prepareRewind(id,editing)}
     done={rewound} cancel={()=>{rewind=undefined}}/>
 {/if}
 {#if overlay==='search'}
-  <Palette data={navigation} {commands} close={dismiss} {open} choose={id=>void create(data.projects.find(p=>p.id===id))}/>
+  <Palette active={workspace.active} data={navigation} {commands} close={dismiss} {open} choose={id=>void create(data.projects.find(p=>p.id===id))}/>
 {:else if overlay==='settings'}
-  <Settings {data} {connectOnOpen} bind:prefs bind:loginId active={thread?.id} close={dismiss} refresh={workspace.refresh} {notify}/>
+  <Settings {data} {connectOnOpen} {usageOnOpen} bind:prefs bind:loginId active={thread?.id} close={dismiss} refresh={workspace.refresh} {notify}/>
 {:else if overlay==='manage'&&target&&anchor}
   {#key anchor}
-    <Manage {target} {hideProject} {anchor} {point} {notify} close={dismiss} refresh={workspace.refresh} {remove}/>
+    <Manage {target} start={p=>void create(p)} markUnread={id=>prefs.unread=[...new Set([...prefs.unread,id])]} {anchor} {point} {notify} close={dismiss} refresh={workspace.refresh} {remove}/>
   {/key}
-{:else if overlay==='scratch'}
-  <Modal title="Start a scratch task" close={()=>!creating&&dismiss()}>
-    <p class="z-mute">Zero will create a folder in local app data. You can keep it as a project later.</p>
-    <form class="z-flex" onsubmit={e=>{e.preventDefault();void create(undefined,undefined,scratch.trim())}}>
-      <input data-focus class="z-field z-fill" aria-label="Scratch folder name" maxlength="100" placeholder="Folder name" bind:value={scratch}/>
-      <button class="z-primary" disabled={creating||!scratch.trim()}>Create folder</button>
-    </form>
-    {#if dialogError}<p role="alert">{dialogError}</p>{/if}
-  </Modal>
 {:else if overlay==='close'}
   <Modal title={workRunning?'Tasks are still running':'Close Zero?'} close={()=>finish('cancel')}>
     {#if workRunning}<p>Keep Zero in the system tray to let tasks finish. Quitting will stop them.</p>{/if}
-    {#if closingStudio}<p class="z-danger">Quitting closes the live Blender session. You can resume from the last saved version.</p>{/if}
     {#if unbound}<p class="z-danger">You have a draft without a folder. Closing will discard it. Cancel and choose a folder to save it.</p>{/if}
     {#if dialogError}<p role="alert">{dialogError}</p>{/if}
     <div class="z-flex">
@@ -809,89 +745,67 @@
       {#if workRunning}<button class="z-primary" disabled={closing} onclick={()=>finish('tray')}>Keep running</button>{/if}
     </div>
   </Modal>
-{:else if overlay==='acknowledge'}
-  <Modal title="Record an uncertain result?" close={dismiss}>
-    <p>Only continue after reviewing the task and files. Some operations may have completed. Zero cannot undo them or verify their outcome.</p>
-    {#if dialogError}<p role="alert">{dialogError}</p>{/if}
-    <div class="z-flex">
-      <button class="z-btn" data-focus onclick={dismiss}>Cancel</button>
-      <button class="z-btn" disabled={recovering} onclick={()=>{dismiss();revealPanel('changes')}}>Inspect changes</button>
-      <button class="z-btn" disabled={recovering} onclick={()=>recover('acknowledge')}>Record uncertainty</button>
-      {#if resumable}<button class="z-primary" disabled={recovering} onclick={()=>recover('resumeTurn',true)}>Record and resume</button>{/if}
-    </div>
-  </Modal>
 {/if}
 {#if toast}
   <div class="toast z-flex" role="status"><span class="z-fill">{toast}</span>
-    {#if backup}
-      <button class="z-btn" title={backup} onclick={()=>call('shell','reveal',{path:backup}).catch(e=>notify(reason(e)))}>Show backup</button>
-    {/if}
     <button class="z-icon" aria-label="Dismiss" onclick={()=>toast=''}><X size={15}/></button></div>
 {/if}
 <style>
-  .pending-input {color:var(--accent);background:var(--hover);white-space:nowrap;font-size:13px}
-  .app {--bar:46px;display:flex; height:100%; isolation:isolate; padding:var(--bar) 6px 6px 0; background:var(--panel)}
+  .app {--bar:40px;display:flex; height:100%; isolation:isolate; padding:var(--bar) 0 0; background:var(--panel)}
   main,.body,aside {display:flex; flex-direction:column; min-height:0; background:var(--bg)}
-  main {container-type:inline-size; --gutter:clamp(16px,3cqw,32px);margin-left:6px}
-  .sidebar + main {margin-left:0}
-  main,aside {border:1px solid var(--line); border-radius:11px; overflow:hidden;box-shadow:0 1px 2px #00000006}
+  main {--chat-content-max-width:736px;container-type:inline-size; --gutter:20px;margin-left:0}
+  .sidebar + main,aside {border-left:1px solid var(--line)}
+  main,aside {border-top:1px solid var(--line); overflow:hidden}
   .body {position:relative;isolation:isolate}
-  /* Keep the conversation usable next to the persistent card. */
-  @container (min-width: 760px) {
-    .app:has(:global(.thread-details:not([hidden]))) .body {margin-right:326px}
-  }
   .sidebar {position:relative;width:var(--sidebar-width); flex:none; max-width:92vw}
   .resize.nav-resize {left:auto;right:-4px}
   .top {position:fixed;inset:0 0 auto;height:var(--bar);padding:0 8px;gap:3px;user-select:none;z-index:4}
-  .brand {flex:none;gap:7px;padding-right:8px}
-  .brand.expanded {width:calc(var(--sidebar-width) - 11px)}
-  .brand strong {font:650 16px var(--display);letter-spacing:-.7px;margin-right:auto}
-  .brand img {margin-left:3px}
-  .thread-title {min-width:0;max-width:70%;font-size:13px;font-weight:550;border-radius:6px;padding:6px 9px;gap:6px}
-  .thread-title :global(svg) {color:var(--muted)}
+  .brand {flex:none;gap:0;padding-right:8px}
+  .top {background:var(--bg)}
+  .brand.expanded {background:var(--panel);height:100%;margin-left:-8px;padding-left:8px;border-right:1px solid var(--line)}
+  .breadcrumb,.divider {color:var(--muted);font-size:14px}
+  .breadcrumb {margin:0 6px 0 12px;max-width:25%}
+  .divider {opacity:.5}
+  .brand.expanded {width:var(--sidebar-width)}
+  .brand strong {font:500 14px var(--display);margin-left:8px;margin-right:auto}
+  .thread-title {min-width:0;max-width:70%;font-size:14px;font-weight:500;border-radius:6px;padding:6px 9px;gap:6px}
+  .thread-title :global(svg) {color:var(--muted);opacity:0}
+  .thread-title:hover :global(svg) {opacity:1}
   button.thread-title:is(:hover,:global([aria-expanded=true])) {background:var(--hover)}
   .top > .z-fill {flex:1 0 32px;align-self:stretch}
-  .scratch {padding:5px 7px; border-radius:6px; font-size:12px; color:var(--muted);white-space:nowrap}
-  .scratch:hover {background:var(--hover); color:var(--text)}
   .origin {color:var(--muted); font-size:12px; align-self:flex-start; margin:6px 24px; max-width:calc(100% - 48px)}
   .origin:hover {color:var(--accent)}
-  .studio-toggle {margin-right:4px;font-size:12px;gap:6px;flex:none}
-  .studio-toggle.chosen {border-color:var(--accent-soft)}
-  .stage {container-type:inline-size;display:flex;overflow:hidden;border:1px solid var(--line);border-radius:11px;margin-left:6px;background:var(--bg)}
-  .studio main {flex:0 0 clamp(314px,30vw,540px);--reading:14px}
-  .studio .body.home::before {display:none}
-  .studio .body.home::after {order:1}
-  .studio .bottom {order:2}
-  .studio-agent {padding:0 15px;height:46px;border-bottom:1px solid var(--line);font-weight:580;font-size:13px;flex:none}
-  .studio-agent .z-clip {color:var(--muted);font-weight:450;font-size:12px}
-  .studio-hint {margin:22px 18px;font-size:14px}
-  .studio-hint p {font-size:13px;line-height:1.6;color:var(--muted);margin-top:7px}
   .state {color:var(--muted); font-size:12px; white-space:nowrap; margin-right:11px}
   .state.z-danger {color:var(--danger)}
-  .state.hot,.chosen {color:var(--accent)}
-  .chosen {background:var(--accent-soft)}
+  .state.hot {color:var(--accent)}
   .bottom {padding:10px var(--gutter) 16px; flex:none; max-height:68vh; overflow-x:hidden; overflow-y:auto; overscroll-behavior:none}
-  .home {overflow-x:hidden; overflow-y:auto; overscroll-behavior:none; --column:730px}
-  .illustrated {
-    --shade:linear-gradient(180deg,#0c123008 10%,#05071a12 23%,#040716a8 50%,#050612ef 100%);
-    background:var(--shade),url('/observatory.webp') center top / cover no-repeat,var(--bg)
+  .home {overflow-x:hidden; overflow-y:auto; overscroll-behavior:none; --column:736px}
+  .home:has(.headline)::before {content:'';flex:0 0 max(8rem,50% - 5rem)}
+  .welcome,.headline {text-align:center;align-self:center}
+  .welcome {margin:auto;max-width:512px;padding:32px}
+  .welcome h1,.headline h1 {margin:0;font-size:30px;line-height:36px;font-weight:600;letter-spacing:-.025em}
+  .welcome p,.without {color:var(--muted);margin:8px 0 0;font-size:14px}
+  .welcome div {justify-content:center;gap:8px;flex-wrap:wrap;margin-top:24px}
+  .welcome button {gap:6px;padding:8px 14px}
+  .headline {position:absolute;bottom:100%;left:0;right:0;padding:0 12px 6px}
+  .headline h1 {font-weight:400}
+  .headline button {display:inline-flex;align-items:center;gap:4px;max-width:100%;font-weight:500;overflow-wrap:anywhere}
+  .headline button:hover {text-decoration:underline}
+  .headline .without {display:block;margin:8px auto 0;font-weight:400}
+  .headline .small {display:none}
+  @media(max-width:1023px) {
+    .headline h1 span {display:none}
+    .headline .small {display:inline-flex}
   }
-  .home::before,.home::after {content:'';flex:1 0 32px}
-  .home.illustrated::before {flex-grow:1.35}
-  .home :global(textarea) {min-height:67px}
-  .home .bottom {max-height:none;overflow:visible;animation:z-in .18s ease-out}
+  @media(max-height:544px) {.home:has(.headline)::before {flex-basis:max(8rem,100% - 12rem)}}
+  .home .bottom {position:relative;max-height:none;overflow:visible;animation:z-in .18s ease-out}
   /* A restored thread should never flash the bright empty workspace. */
   .body.initializing {background:var(--bg)}
   .initializing .bottom {opacity:0; animation:none; pointer-events:none}
-  .home.illustrated :global(.context) {color:#fff; text-shadow:0 1px 3px #04071970}
-  .illustrated :global(.context kbd) {color:white;background:#ffffff20}
-  .illustrated :global(.context button.inline:is(:hover,[aria-expanded=true])) {background:#ffffff21;color:white}
-  .illustrated :global(.box) {box-shadow:0 12px 34px #04071644,0 2px 4px #04071621}
-  .illustrated :global(.warning) {background:var(--raised);border-radius:8px}
   .strip {max-width:var(--column); width:100%; margin:0 auto 10px; flex-wrap:wrap; padding:9px 12px; background:var(--panel); border-radius:10px; font-size:13px; overflow-wrap:anywhere}
   .scrim {position:fixed; inset:var(--bar) 0 0; z-index:2; background:#0e16152c; cursor:default}
   .overlay {position:fixed; inset:var(--bar) auto 0 0; z-index:3; box-shadow:var(--shadow); animation:z-in .14s ease-out}
-  aside {position:relative; margin-left:5px; flex:none; min-width:min(340px,100vw); max-width:100vw; animation:z-slide .16s ease-out}
+  aside {position:relative; margin-left:0; flex:none; min-width:min(340px,100vw); max-width:100vw; animation:z-slide .16s ease-out}
   aside.overlay {left:auto; right:0; max-width:min(94vw,760px)}
   .panel-title {min-height:44px; font-size:13px; border-bottom:1px solid var(--line); justify-content:space-between; padding:0 12px 0 18px}
   .panel-title.compact {position:absolute; right:8px; top:7px; min-height:0; padding:0; border:0; z-index:1}
@@ -902,6 +816,12 @@
   .resize::-webkit-slider-thumb {appearance:none}
   .toast {position:fixed; left:50%; bottom:20px; transform:translateX(-50%); padding:6px 7px 6px 16px; max-width:min(92vw,660px); max-height:40vh; overflow:auto; border:1px solid var(--line); border-radius:12px; background:var(--raised); box-shadow:var(--shadow); z-index:10; font-size:13px; overflow-wrap:anywhere}
   p[role=alert] {color:var(--danger); overflow-wrap:anywhere}
+  @media (max-width:560px) {
+    .breadcrumb,.divider,.top .brand .z-icon[aria-label="Search"] {display:none}
+    .top > .z-fill {flex-basis:0}
+    .top {padding:0}
+    .thread-title {flex:1; padding-inline:4px;gap:0}
+  }
   @media (max-width:1000px) {
     .state{display:none}
     .top {gap:0}

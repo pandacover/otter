@@ -4,7 +4,7 @@
   import ArrowDown from 'lucide-svelte/icons/arrow-down'
   import RefreshCcw from 'lucide-svelte/icons/refresh-ccw'
   import { call, on } from './bridge'
-  import { labels, reason, type Message, type PendingRequest, type SessionEvent, type Thread, type RewindMode } from './session'
+  import { labels, reason, type Message, type PendingRequest, type SessionEvent, type Thread } from './session'
   import { elapsed, groupMessages, groupSteps, merge, pageSize, positions, toolFailed, toolHeadline, toolRunning, toolSummary, workTitle, type Anchor, type Page } from './timeline/history'
   import { ChevronRight, CodeXml, Hammer } from 'lucide-svelte'
   import { workspaceLine, workspacePath } from './timeline/files'
@@ -12,15 +12,13 @@
   import Item, { clock, toolIcon } from './timeline/Item.svelte'
   import Approval from './timeline/Approval.svelte'
 
-  let { thread, outgoing, openBranch, rewind, requestFocus, notify, jump, revision, preview, refresh, requests, reviewFile, reviewTurn }: {
+  let { thread, outgoing, rewind, notify, jump, revision, preview, refresh, requests, reviewFile, reviewTurn }: {
     outgoing?: Message
     reviewTurn?: (id: number) => void
     reviewFile?: (path:string,line?:number)=>void
     thread: Thread
     notify: (s: string) => void
-    openBranch?: (t:Thread)=>void
-    rewind?: (message:Message,mode:RewindMode)=>void
-    requestFocus?: {id:string}
+    rewind?: (message:Message)=>void
     jump?: { seq: number; nonce: number }
     revision: number
     preview: (html: string) => void
@@ -34,7 +32,7 @@
   let column: HTMLDivElement
   let messages = $state.raw<Message[]>([])
   const provisional = $derived(outgoing && !messages.some(m=>m.operationId===outgoing?.operationId) ? outgoing : undefined)
-  type Summary = {expired?:boolean; id:number; runId:string; count?:number; limited?:boolean; complete:boolean}
+  type Summary = {id:number; runId:string; count?:number; complete:boolean}
   let summaries = $state.raw<Summary[]>([])
   const folder = $derived(thread.cwd)
   const taskStatus = $derived(thread.status)
@@ -106,32 +104,7 @@
   })
   let mounted = $state(false)
   let disposed = false
-  let focusedRequest: {id:string} | undefined
   let generation = 0
-  let branching = $state(false)
-  async function branchAt(message:Message,action:RewindMode|'fork') {
-    if (branching) return
-    if (action !== 'fork') return rewind?.(message, action)
-    branching = true
-    try {
-      const child = await call<Thread>('session','branchAt',{threadId:id,messageId:message.id,edit:false})
-      if (!disposed) openBranch?.(child)
-      else refresh()
-    } catch (e) { notify(reason(e)) }
-    finally { branching = false }
-  }
-  $effect(() => {
-    const request = requestFocus
-    if (!request || focusedRequest===request || loading || !mounted) return
-    untrack(() => {
-      const block = Array.from(column.querySelectorAll<HTMLElement>('[data-request]')).find(el=>el.dataset.request===request.id)
-      if (!block) return
-      focusedRequest = request
-      following = false
-      block.scrollIntoView({block:'center'})
-      block.querySelector<HTMLElement>('input, button:not(:disabled)')?.focus({preventScroll:true})
-    })
-  })
   let animation = 0
   let remember = 0
   let lastNonce: number | undefined
@@ -451,16 +424,14 @@
             {/if}
           </details>
         {:else}
-          <Item branchAt={openBranch ? branchAt : undefined} message={first} final={group.final} {file} {copy} {preview} pause={() => following = false} highlighted={highlighted === first.seq}/>
+          <Item {rewind} message={first} final={group.final} {file} {copy} {preview} pause={() => following = false} highlighted={highlighted === first.seq}/>
         {/if}
         {#if first.runId && (i+1 < groups.length ? groups[i+1].first.runId !== first.runId : !newer)}
           {const summary = $derived(summaries.find(s=>s.runId === first.runId))}
-          {#if summary?.expired}
-            <p class="z-mute expired">Checkpoint expired · Last eight kept per task and folder</p>
-          {:else if summary && !(thread.checkpointPending && summary.runId===thread.runId) && (summary.count || summary.limited || (!summary.complete && (summary.runId!==thread.runId || !['starting','running','stopping','waiting'].includes(thread.status))))}
+          {#if summary?.complete && summary.count}
             <button class="review z-flex" onclick={()=>reviewTurn?.(summary.id)}>
               <CodeXml size={15}/>
-              <span class="z-fill">{summary.complete ? summary.count+' '+(summary.count===1?'file':'files')+' changed during turn' : 'Compare starting files with current files'}{summary.limited?' · Limited coverage':''}</span>
+              <span class="z-fill">{summary.count} {summary.count===1?'file':'files'} changed</span>
               Review<ChevronRight size={14}/>
             </button>
           {/if}
@@ -521,7 +492,6 @@
 {/if}
 
 <style>
-  .expired {font-size:12px; padding:4px 0}
   .duration {margin-top:20px; padding:8px 0 10px; color:var(--muted); border-bottom:1px solid var(--line); line-height:1.4}
   .commands > summary {list-style:none; color:var(--muted); line-height:1.4; min-height:1.95em; gap:6px; cursor:pointer}
   .commands > summary:hover,.commands > summary:focus-visible {color:var(--text)}

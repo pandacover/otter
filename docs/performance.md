@@ -1,6 +1,6 @@
 # Windows performance lab
 
-Measure the same release binary in each mode. The [performance plan](../IMPLEMENTATION_PLAN.md#performance-lab) defines the product gates. Short runs detect instrumentation failures. They cannot certify a release.
+Measure the same release binary in each mode. Short runs detect instrumentation failures. They cannot certify a release.
 
 The sampler rechecks the entire inventory when Windows reports a WebView2 process that exited during enumeration. Other missing process data still invalidates the run. A host stall over one second increments `lateSamples` and disqualifies that run from passing, while preserving the remaining measurements for diagnosis.
 
@@ -49,9 +49,9 @@ Use `-Exe` for an installed copy and `-Installer` to record the actual delivered
 
 Only the benchmark child receives `ZERO_BENCH`, `ZERO_BENCH_DIR` and an isolated WebView2 profile. Each trial has fresh marker files. The application seeds 20 projects, 1,000 threads and 100,000 messages with a 10,000-message active thread in C and D. The harness checks the resulting counts. The external timer starts before process creation and stops when the app publishes its ready marker. Counts are checked afterwards. Verify actual composer input separately before certifying startup. The harness requests shutdown through the trial's quit marker.
 
-Each timestamped report contains the host metadata, executable hash, trial summaries, raw JSON Lines and aggregate results. The first record in each series is a CPU baseline. Read `privateMB` for the host plus its UI and `combinedMB` to include Codex and external children. Each process includes private working set, private commit and total working set in bytes. Never sum the latter into private memory. The sampler follows descendants and matches the dedicated [WebView2 profile](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model). A missing renderer, minimized window, failed counter read or retained tray webview invalidates the run.
+Each timestamped report contains the host metadata, executable hash, trial summaries, raw JSON Lines and aggregate results. The first record in each series is a CPU baseline. Read `privateMB` for the host plus its UI and `combinedMB` to include Codex and external children. Each process includes private working set, private commit and total working set in bytes. Never sum the latter into private memory. The sampler follows descendants and matches the dedicated [WebView2 profile](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model). Record whether the window is visible or in the tray. The tray keeps the webview alive.
 
-Use the highest nearest-rank p95 over five 120-second windows after 60 seconds of settling. Visible idle must stay below 80 decimal MB. Tray idle must stay below 20 MB. Mean CPU per window must stay below 0.1% of machine capacity. CPU uses observed kernel and user time deltas, normalized by elapsed time and logical processor count. One-second inventory sampling can miss short-lived processes, so use a profiler for active builds and burst analysis. The warm startup p95 limit is 300 ms. Every individual cold run must stay below 800 ms. Verify distinct boot times in the metadata. Passing short samples alone does not satisfy these gates.
+Record the p95 over repeated windows, including the host and its renderer processes. Report startup and steady-state measurements separately.
 
 ## UI latency and retained memory
 

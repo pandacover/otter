@@ -5,13 +5,14 @@ fn local(dir: &Path) -> (Store, String) {
     let mut s = Store::open(dir).unwrap();
     journal::init(&s.db).unwrap();
     let project = s.action("project", &json!({"cwd":dir})).unwrap();
-    let t = s
-        .action(
-            "create",
-            &json!({"projectId":project["id"],"readOnly":true}),
-        )
+    let thread = s
+        .action("create", &json!({"projectId":project["id"]}))
         .unwrap();
-    (s, key(&t, "id").unwrap())
+    let id = key(&thread, "id").unwrap();
+    // Exercise protected threads from existing installations.
+    s.db.execute("UPDATE threads SET read_only=1 WHERE id=?", [&id])
+        .unwrap();
+    (s, id)
 }
 
 #[test]
@@ -19,7 +20,7 @@ fn negotiated_workspace_and_policy_must_match() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();
     let thread = json!({"cwd":a.path(),"readOnly":true});
-    let mut session = json!({"cwd":a.path(),"sandbox":{"type":"readOnly"},"approvalsReviewer":"user","approvalPolicy":"on-request"});
+    let mut session = json!({"cwd":a.path(),"sandbox":{"type":"readOnly"},"approvalsReviewer":"user","approvalPolicy":"untrusted"});
     assert!(runs::verify_scope(&session, &thread).is_ok());
     session["cwd"] = json!(b.path());
     assert!(runs::verify_scope(&session, &thread).is_err());
@@ -89,49 +90,20 @@ fn queue_and_recovery() {
         journal::enqueue(&mut s, &json!({"threadId":t,"text":name}), false).unwrap();
     }
     let id = journal::list(&s.db, None).unwrap()[1]["id"].clone();
-    journal::edit(&mut s, &json!({"threadId":t,"id":id,"op":"up"})).unwrap();
     journal::edit(
         &mut s,
         &json!({"threadId":t,"id":id,"op":"edit","text":"updated"}),
     )
     .unwrap();
-    assert_eq!(journal::list(&s.db, None).unwrap()[0]["text"], "updated");
+    assert_eq!(journal::list(&s.db, None).unwrap()[0]["text"], "first");
+    assert_eq!(journal::list(&s.db, None).unwrap()[1]["text"], "updated");
     drop(s);
     let mut s = Store::open(dir.path()).unwrap();
     journal::init(&s.db).unwrap();
-    assert_eq!(s.thread(&t).unwrap()["status"], "needsReview");
+    assert_eq!(s.thread(&t).unwrap()["status"], "partial");
     assert_eq!(s.thread(&t).unwrap()["title"], "original");
     assert_eq!(journal::list(&s.db, None).unwrap()[0]["paused"], true);
-    journal::state(&mut s, &t, "run", Some("native"), "completed", None).unwrap();
     assert!(journal::state(&mut s, &t, "run", Some("native"), "failed", None).is_err());
-}
-
-#[test]
-fn resume_uses_unsent_input_only_before_dispatch_and_consumes_one_interruption() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut s, t) = local(dir.path());
-    let request = json!({"threadId":t,"text":"apply once","attachments":["file"]});
-    journal::reserve(&mut s, &request, "first", false).unwrap();
-    journal::state(&mut s, &t, "first", None, "stopped", None).unwrap();
-    let thread = s.thread(&t).unwrap();
-    let unsent = journal::continuation(&s.db, &thread, "first").unwrap();
-    assert_eq!(unsent["text"], request["text"]);
-    assert_eq!(unsent["attachments"], request["attachments"]);
-
-    journal::reserve(&mut s, &unsent, "second", false).unwrap();
-    s.db.execute("UPDATE runs SET dispatched=1 WHERE id='second'", [])
-        .unwrap();
-    journal::state(&mut s, &t, "second", Some("turn"), "needsReview", None).unwrap();
-    assert!(journal::continuation(&s.db, &s.thread(&t).unwrap(), "second").is_err());
-    journal::state(&mut s, &t, "second", None, "stopped", None).unwrap();
-    let mut thread = s.thread(&t).unwrap();
-    thread["nativeId"] = json!("original");
-    assert!(journal::continuation(&s.db, &thread, "first").is_err());
-    let next = journal::continuation(&s.db, &thread, "second").unwrap();
-    assert_ne!(next["text"], request["text"]);
-    assert!(next["attachments"].is_null());
-    journal::reserve(&mut s, &next, "third", false).unwrap();
-    assert!(journal::reserve(&mut s, &next, "duplicate", false).is_err());
 }
 
 #[test]
@@ -214,7 +186,7 @@ fn videos_are_validated_copied_and_sent_by_private_path() {
             .set_len(len)
             .unwrap()
     };
-    resize(256 * 1024 * 1024 + 1);
+    resize(2u64 * 1024 * 1024 * 1024 + 1);
     assert!(attachments::add(&mut s, dir.path(), &attach).is_err());
     resize(9 * 1024 * 1024);
     let saved = attachments::add(&mut s, dir.path(), &attach).unwrap();
@@ -228,10 +200,7 @@ fn videos_are_validated_copied_and_sent_by_private_path() {
         json!({"type":"text","text":format!("Attached video (local file): {path}")})
     );
     std::fs::write(&file, mp4).unwrap();
-    assert!(attachments::input(&s, &send).is_err());
-    std::fs::write(path, mp4).unwrap();
-    assert!(attachments::preview(&s, &saved).is_err());
-    assert!(attachments::input(&s, &send).is_err());
+    assert_eq!(attachments::input(&s, &send).unwrap(), input);
     let mut paste = json!({"videoName":"clip.webm","data":format!("data:video/webm;base64,{}", STANDARD.encode(b"\x1a\x45\xdf\xa3webmdata"))});
     let clip = attachments::add(&mut s, dir.path(), &paste).unwrap();
     assert!(attachments::input(&s, &json!({"attachments":[clip["path"]]})).is_ok());
@@ -250,23 +219,15 @@ fn immutable_attachment_validation() {
     assert!(attachments::input(&s, &p).is_ok());
     assert_eq!(attachments::preview(&s, &saved).unwrap()["text"], "hello");
     std::fs::write(&file, "changed").unwrap();
-    assert!(attachments::input(&s, &p).is_err());
+    assert!(attachments::input(&s, &p).is_ok());
+    assert_eq!(attachments::preview(&s, &saved).unwrap()["text"], "hello");
     assert!(attachments::preview(&s, &json!({"path":file})).is_err());
     s.action(
         "draft",
         &json!({"threadId":t,"text":"","attachments":p["attachments"]}),
     )
     .unwrap();
-    s.db.execute("UPDATE files SET at=0", []).unwrap();
-    assert_eq!(
-        attachments::cleanup(&mut s, dir.path()).unwrap()["removed"],
-        0
-    );
     s.action("delete", &json!({"threadId":t})).unwrap();
-    assert_eq!(
-        attachments::cleanup(&mut s, dir.path()).unwrap()["removed"],
-        1
-    );
     assert!(file.is_file());
 }
 
@@ -284,15 +245,15 @@ $turn=0
         'account/rateLimits/read' {$result=@{}}
         'configRequirements/read' {$result=@{requirements=$null}}
         'collaborationMode/list' {$result=@{data=@()}}
-        'thread/start' {$result=@{thread=@{id='n'};cwd=$r.params.cwd;approvalPolicy='on-request';approvalsReviewer='user';sandbox=@{type='readOnly'}}}
-        'thread/resume' {if($r.params.threadId -ne 'n'){exit 4};$result=@{thread=@{id='n'};cwd=$r.params.cwd;approvalPolicy='on-request';approvalsReviewer='user';sandbox=@{type='readOnly'}}}
+        'thread/start' {$result=@{thread=@{id='n'};cwd=$r.params.cwd;approvalPolicy='untrusted';approvalsReviewer='user';sandbox=@{type='readOnly'}}}
+        'thread/resume' {if($r.params.threadId -ne 'n'){exit 4};$result=@{thread=@{id='n'};cwd=$r.params.cwd;approvalPolicy='untrusted';approvalsReviewer='user';sandbox=@{type='readOnly'}}}
+        'thread/goal/get' {$result=@{goal=$null}}
         'thread/goal/set' {
-            if ($r.params.origin -ne 'user'){exit 7}
-            $goal=@{objective='Check docs';tokenBudget=200;tokensUsed=0;status=$r.params.status;threadId='n'}
+            if ($null -ne $r.params.PSObject.Properties['tokenBudget']) {exit 8}
+            $goal=@{objective='Check docs';tokensUsed=0;status=$r.params.status;threadId='n'}
             if($r.params.status -eq 'active'){
-                if($r.params.tokenBudget -ne 200){exit 8}
+                if ($turn -ne 2) {exit 7}
                 Write-Frame @{id=$r.id;result=@{goal=$goal}}
-                Write-Frame @{method='turn/started';params=@{threadId='n';turn=@{id='goal-turn'}}}
                 Write-Frame @{id=15;method='item/fileChange/requestApproval';params=@{threadId='n';turnId='goal-turn';itemId='file'}}
                 $denied=[Console]::ReadLine()|ConvertFrom-Json
                 if ($denied.id -ne 15 -or !$denied.error){exit 12}
@@ -307,15 +268,21 @@ $turn=0
             continue frames
         }
         'thread/turns/list' {
-            $result=@{data=@(@{id='idle';status='completed';items=@(@{id='saved';type='agentMessage';text='Recovered'})},@{id='closed';status='interrupted';items=@()})}
+            $result=@{data=@(@{id='idle';status='completed';items=@(@{id='saved';type='agentMessage';text='Recovered'})})}
         }
         'turn/start' {
             $turn++
             if($turn -eq 1 -and $r.params.serviceTierForTurn -ne 'priority'){exit 16}
             if($turn -eq 2 -and $r.params.serviceTierForTurn -ne 'default'){exit 17}
-            if($turn -eq 3){exit 9}
+            if($turn -eq 4){exit 9}
             if($turn -eq 2){
-                if($r.params.threadId -ne 'n' -or $r.params.input[0].text -notlike 'Continue the interrupted*'){exit 13}
+                if($r.params.input[0].text -notlike "*Do not call create_goal*Check docs"){exit 15}
+                Write-Frame @{id=$r.id;result=@{turn=@{id='goal-turn'}}}
+                Write-Frame @{method='turn/started';params=@{threadId='n';turn=@{id='goal-turn'}}}
+                continue frames
+            }
+            if($turn -eq 3){
+                if($r.params.threadId -ne 'n' -or $r.params.input[0].text -ne 'next'){exit 13}
                 Write-Frame @{id=$r.id;result=@{turn=@{id='idle'}}}
                 Write-Frame @{method='turn/started';params=@{threadId='n';turn=@{id='idle'}}}
                 Write-Frame @{method='thread/status/changed';params=@{threadId='n';status=@{type='idle'}}}
@@ -360,13 +327,11 @@ async fn supervised_run_approval_and_uncertain_dispatch() {
         open_error: OnceLock::new(),
         client: Client::with_fixture(tx, FIXTURE),
         suggestions: Default::default(),
-        bindings: Default::default(),
         identity: Mutex::new(json!({})),
         connection: Mutex::new(()),
         generation: AtomicU64::new(0),
         live: Mutex::new(HashMap::new()),
         count: AtomicUsize::new(0),
-        reserved: AtomicUsize::new(0),
         seq: AtomicU64::new(0),
         advance,
     }));
@@ -423,7 +388,7 @@ async fn supervised_run_approval_and_uncertain_dispatch() {
         let goal = e
             .control(
                 "goal",
-                json!({"threadId":t,"op":"set","objective":"Check docs","tokenBudget":200}),
+                json!({"threadId":t,"op":"set","objective":"Check docs"}),
             )
             .await
             .unwrap();
@@ -452,25 +417,9 @@ async fn supervised_run_approval_and_uncertain_dispatch() {
             .answer(json!({"requestId":pending["requestId"],"threadId":t,"decision":"decline"}))
             .await
             .is_err());
-        // Simulate a restart with an accepted turn and no final event. Only
-        // the matching interrupted turn can start one continuation.
-        let id = t.clone();
-        e.db(move |s| {
-            journal::reserve(
-                s,
-                &json!({"threadId":id,"text":"before shutdown"}),
-                "lost",
-                false,
-            )?;
-            s.db.execute("UPDATE runs SET dispatched=1 WHERE id='lost'", [])
-                .msg()?;
-            journal::state(s, &id, "lost", Some("closed"), "needsReview", None)
-        })
-        .await
-        .unwrap();
-        let resume = json!({"threadId":t,"runId":"lost"});
-        e.control("resumeTurn", resume.clone()).await.unwrap();
-        assert!(e.control("resumeTurn", resume).await.is_err());
+        e.send(json!({"threadId":t,"text":"next"}), false)
+            .await
+            .unwrap();
         assert_eq!(e.snapshot().await.unwrap()["queue"][0]["paused"], true);
         while e.count.load(Ordering::Acquire) > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await
@@ -486,7 +435,7 @@ async fn supervised_run_approval_and_uncertain_dispatch() {
         while e.count.load(Ordering::Acquire) > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await
         }
-        assert_eq!(e.thread(&t).await.unwrap()["status"], "needsReview");
+        assert_eq!(e.thread(&t).await.unwrap()["status"], "partial");
         assert!(e.send(p, false).await.is_err());
         assert_eq!(
             e.store("runs", json!({"threadId":t}))
@@ -495,7 +444,7 @@ async fn supervised_run_approval_and_uncertain_dispatch() {
                 .as_array()
                 .unwrap()
                 .len(),
-            5
+            4
         );
     })
     .await

@@ -24,14 +24,16 @@ pub(super) fn init(db: &Connection) -> R<()> {
             '$.checkpointError','Zero closed before checkpoint saving was confirmed. Review changes before restoring files.')
             WHERE json_extract(extra,'$.checkpointPending')=1;
         UPDATE decisions SET state='expired' WHERE state='pending';
-        UPDATE runs SET status='needsReview',error='Zero closed before the outcome was saved.' WHERE ended IS NULL;
+        UPDATE runs SET status='partial',ended=coalesce(ended,unixepoch()*1000),
+            error=coalesce(error,'The connection closed before the outcome was saved.')
+            WHERE ended IS NULL OR status='needsReview';
         UPDATE messages SET extra=json_set(extra,'$.status',
             CASE WHEN EXISTS(SELECT 1 FROM runs WHERE id=json_extract(messages.extra,'$.runId')
                   AND thread=messages.thread_id AND status='stopped') THEN 'interrupted' ELSE 'incomplete' END,
             '$.pending',json('false'))
             WHERE role='tool' AND json_extract(extra,'$.status') IN ('running','inProgress');
         COMMIT;").msg()?;
-    orchestration::init(db)
+    Ok(())
 }
 
 pub(super) fn list(db: &Connection, thread: Option<&str>) -> R<Value> {
@@ -134,6 +136,7 @@ pub(super) fn take_for_steer(
     let current = s.thread(thread)?;
     if current["archived"] == true
         || item["cwd"] != current["cwd"]
+        || (item["readOnly"] == true) != (current["readOnly"] == true)
         || permissions::mode(&item) != permissions::mode(&current)
         || (item["plan"] == true) != (current["plan"] == true)
     {
@@ -209,15 +212,7 @@ pub(super) fn edit(s: &mut Store, p: &Value) -> R<()> {
         }
         _ => {
             let id = key(p, "id")?;
-            let order: i64 = tx
-                .query_row(
-                    "SELECT ordering FROM queue WHERE thread=? AND id=?",
-                    params![t, id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .msg()?
-                .ok_or("This message is no longer queued.")?;
+            queued_item(&tx, &t, &id)?;
             match op.as_str() {
                 "remove" => {
                     tx.execute("DELETE FROM queue WHERE id=?", [id]).msg()?;
@@ -236,8 +231,8 @@ pub(super) fn edit(s: &mut Store, p: &Value) -> R<()> {
                 }
                 "edit" => {
                     let text = key(p, "text")?;
-                    if text.len() > 2 * 1024 * 1024 {
-                        return Err("Message exceeds 2 MiB.".into());
+                    if text.encode_utf16().count() > 120_000 {
+                        return Err("Message exceeds 120,000 characters.".into());
                     }
                     tx.execute(
                         "UPDATE queue SET body=json_set(body,'$.text',?) WHERE id=?",
@@ -245,90 +240,11 @@ pub(super) fn edit(s: &mut Store, p: &Value) -> R<()> {
                     )
                     .msg()?;
                 }
-                "up" | "down" => {
-                    let sql = if op == "up" {
-                        "SELECT max(ordering) FROM queue WHERE thread=? AND ordering<?"
-                    } else {
-                        "SELECT min(ordering) FROM queue WHERE thread=? AND ordering>?"
-                    };
-                    if let Some(next) = tx
-                        .query_row(sql, params![t, order], |r| r.get::<_, Option<i64>>(0))
-                        .msg()?
-                    {
-                        for (a, b) in [(order, -1), (next, order), (-1, next)] {
-                            tx.execute(
-                                "UPDATE queue SET ordering=? WHERE ordering=?",
-                                params![b, a],
-                            )
-                            .msg()?;
-                        }
-                    }
-                }
                 _ => return Err("Unknown queue operation.".into()),
             }
         }
     }
     tx.commit().msg()
-}
-
-pub(super) fn unsent(db: &Connection, thread: &str, run: &str) -> R<bool> {
-    db.query_row(
-        "SELECT dispatched=0 FROM runs WHERE id=? AND thread=? AND status='needsReview'",
-        params![run, thread],
-        |row| row.get(0),
-    )
-    .msg()
-}
-
-// Only a turn that never crossed the dispatch boundary can reuse its input.
-// A dispatched turn may have applied changes even if its reply was lost.
-pub(super) fn continuation(db: &Connection, thread: &Value, run: &str) -> R<Value> {
-    if thread["runId"] != run
-        || !matches!(
-            thread["status"].as_str(),
-            Some("stopped" | "partial" | "failed")
-        )
-    {
-        return Err("This turn changed. Check the latest activity before resuming.".into());
-    }
-    let t = key(thread, "id")?;
-    let (sent, text, extra) = db
-        .query_row(
-            "SELECT r.dispatched,m.text,m.extra FROM runs r
-             JOIN messages m ON m.id=r.id AND m.thread_id=r.thread AND m.role='user'
-             WHERE r.thread=? AND r.id=? AND r.status=? AND r.ended IS NOT NULL",
-            params![t, run, thread["status"].as_str()],
-            |row| {
-                Ok((
-                    row.get::<_, bool>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .msg()?;
-    let meta: Value = serde_json::from_str(&extra).msg()?;
-    let mut input = json!({"threadId":t, "mode":"send", "operationId":format!("resume:{run}")});
-    if sent {
-        key(thread, "nativeId").map_err(|_| "The original Codex conversation is unavailable.")?;
-        input["text"] = json!("Continue the interrupted task from where you left off. Check the current workspace and prior tool results first. Preserve completed work and verify uncertain operations before retrying them.");
-    } else {
-        input["text"] = json!(text);
-        input["attachments"] = meta["attachments"].clone();
-    }
-    if meta["goalOp"].is_string() {
-        if sent || meta["goalOp"] == "resume" {
-            if thread["goal"]["status"] != "paused" || thread["goal"]["objective"] != text {
-                return Err("Review the current goal in Activity before resuming.".into());
-            }
-            input["goalOp"] = json!("resume");
-        } else {
-            input["goalOp"] = json!("set");
-        }
-        input["text"] = json!(text);
-        input["tokenBudget"] = meta["tokenBudget"].clone();
-    }
-    Ok(input)
 }
 
 pub(super) fn reserve(s: &mut Store, p: &Value, run: &str, queued: bool) -> R<Value> {
@@ -348,9 +264,6 @@ pub(super) fn reserve(s: &mut Store, p: &Value, run: &str, queued: bool) -> R<Va
     } else {
         record(&tx, p, "send")?
     }
-    if let Some(job) = p["teamJob"].as_str() {
-        orchestration::bind_run(&tx, job, &thread, run)?;
-    }
     let text = p["text"].as_str().unwrap_or_default();
     let excerpt = text
         .split_whitespace()
@@ -363,13 +276,15 @@ pub(super) fn reserve(s: &mut Store, p: &Value, run: &str, queued: bool) -> R<Va
     } else {
         &title
     };
-    tx.execute("UPDATE threads SET title=? WHERE id=? AND title='New task' AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id=? AND role='user')",
+    tx.execute("UPDATE threads SET title=? WHERE id=? AND title IN ('New thread','New task') AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id=? AND role='user')",
         params![title,thread,thread]).msg()?;
     // Keep the intent even if the process stops as soon as the queue advances.
     let mut message = json!({"runId":run,"attachments":p["attachments"],"operationId":p["operationId"],"serviceTier":p["serviceTier"]});
     if p["goalOp"].is_string() {
         message["goalOp"] = p["goalOp"].clone();
-        message["tokenBudget"] = p["tokenBudget"].clone();
+        if !p["tokenBudget"].is_null() {
+            message["tokenBudget"] = p["tokenBudget"].clone();
+        }
     }
     let seq: i64 = tx.query_row("INSERT INTO messages(id,thread_id,seq,role,text,extra) VALUES(?,?,(SELECT coalesce(max(seq),0)+1 FROM messages WHERE thread_id=?),'user',?,?) RETURNING seq",
         params![run,thread,thread,text,message.to_string()], |row| row.get(0)).msg()?;
@@ -436,7 +351,7 @@ pub(super) fn save_state(
     } else {
         Some(now())
     };
-    if tx.execute("UPDATE runs SET status=?,turn=coalesce(?,turn),ended=?,error=? WHERE id=? AND thread=? AND (ended IS NULL OR status='needsReview')",
+    if tx.execute("UPDATE runs SET status=?,turn=coalesce(?,turn),ended=?,error=? WHERE id=? AND thread=? AND ended IS NULL",
         params![status,turn,ended,error,run,thread]).msg()?!=1{return Err("The task is no longer active.".into())}
     if tx.execute("UPDATE threads SET status=?, updated=?,extra=json_set(extra,'$.error',?,'$.turnId',coalesce(?,json_extract(extra,'$.turnId'))) WHERE id=? AND json_extract(extra,'$.runId')=?",
         params![status,now(),error,turn,thread,run]).msg()?!=1{return Err("This run has been superseded.".into())}
@@ -446,7 +361,7 @@ pub(super) fn save_state(
         if saving {
             tx.execute("UPDATE threads SET extra=json_set(extra,'$.checkpointPending',json('true')) WHERE id=?", [thread]).msg()?;
         }
-        // Reconciliation and interrupted item/completed events can bypass live item cleanup.
+        // Interrupted turns can bypass live item cleanup.
         tx.execute(
             "UPDATE messages SET extra=json_set(extra,'$.status',?,'$.pending',json('false'))
                 WHERE thread_id=? AND role='tool' AND json_extract(extra,'$.runId')=?

@@ -14,6 +14,89 @@ const STEP: Duration = Duration::from_secs(300);
 struct Plan {
     steps: Vec<Step>,
     stop_on_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixed: Option<FixedTime>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FixedTime {
+    time_of_day: String,
+    #[serde(default)]
+    weekdays: Vec<u32>,
+}
+
+impl FixedTime {
+    fn after(&self, time: i64) -> Result<i64> {
+        use chrono::{Datelike, Local, NaiveTime, TimeZone};
+        let clock =
+            NaiveTime::parse_from_str(&self.time_of_day, "%H:%M").context("Choose a local time")?;
+        ensure!(self.weekdays.iter().all(|day| *day < 7), "Invalid weekday");
+        let today = Local
+            .timestamp_opt(time, 0)
+            .single()
+            .context("Invalid date")?
+            .date_naive();
+        for offset in 0..=14 {
+            let date = today + chrono::Days::new(offset);
+            if !self.weekdays.is_empty()
+                && !self
+                    .weekdays
+                    .contains(&date.weekday().num_days_from_sunday())
+            {
+                continue;
+            }
+            // Skip nonexistent local times and use the first occurrence on a fold.
+            if let Some(next) = Local.from_local_datetime(&date.and_time(clock)).earliest() {
+                if next.timestamp() > time {
+                    return Ok(next.timestamp());
+                }
+            }
+        }
+        bail!("No upcoming local time")
+    }
+}
+
+pub(super) fn pause_changed(db: &Connection, project: &str, key: &str) -> Result<()> {
+    db.execute(
+        "UPDATE jobs SET next=NULL WHERE project=? AND next IS NOT NULL AND EXISTS (
+            SELECT 1 FROM json_each(jobs.plan,'$.steps') WHERE json_extract(value,'$.key')=?
+        )",
+        params![project, key],
+    )?;
+    Ok(())
+}
+
+pub(super) fn set_enabled(db: &Connection, project: &str, p: &Value, time: i64) -> Result<String> {
+    let key = field(p, "id")?;
+    let enabled = p["enabled"].as_bool().context("Missing enabled")?;
+    let (body, period, active): (String, i64, bool) = db.query_row(
+        "SELECT plan,interval,next IS NOT NULL FROM jobs WHERE project=? AND id=? AND interval IS NOT NULL",
+        params![project, key],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    ensure!(active != enabled, "Schedule already updated");
+    let next = if enabled {
+        ensure!(period > 0, "Choose a new time to reschedule");
+        let plan = serde_json::from_str::<Plan>(&body)?;
+        validate(db, project, &plan)?;
+        Some(match &plan.fixed {
+            Some(clock) => clock.after(time)?,
+            None => time + period,
+        })
+    } else {
+        None
+    };
+    db.execute(
+        "UPDATE jobs SET next=? WHERE id=? AND project=?",
+        params![next, key, project],
+    )?;
+    Ok(if enabled {
+        "Resumed schedule"
+    } else {
+        "Paused schedule"
+    }
+    .into())
 }
 pub(super) struct Job {
     project: String,
@@ -128,22 +211,37 @@ pub(super) fn save(
     let plan: Plan = serde_json::from_value(p["plan"].clone())?;
     validate(db, project, &plan)?;
     let interval: Option<i64> = serde_json::from_value(p["interval"].clone())?;
-    let mut next = None;
-    if let Some(seconds) = interval {
+    let next = if let Some(seconds) = interval {
         ensure!(
-            (300..=604800).contains(&seconds),
-            "Use an interval from 5 minutes to 7 days"
+            seconds == 0 || (60..=31_536_000).contains(&seconds),
+            "Use an interval from 1 minute to 1 year"
         );
         ensure!(
             p["allowSchedule"].as_bool() == Some(true),
-            "Confirm recurring Windows commands"
+            "Confirm scheduled commands"
         );
-        let first = p["next"].as_i64().unwrap_or(time + seconds);
-        ensure!(
-            (time + 1..=time + 31_536_000).contains(&first),
-            "First run must be within the next year"
-        );
-        next = Some(first);
+        if let Some(clock) = &plan.fixed {
+            ensure!(seconds == 86400, "Invalid fixed-time schedule");
+            Some(clock.after(time)?)
+        } else {
+            let first = p["next"].as_i64().unwrap_or(time + seconds);
+            ensure!(
+                (time + 1..=time + 31_536_000).contains(&first),
+                "First run must be within the next year"
+            );
+            Some(first)
+        }
+    } else {
+        ensure!(plan.fixed.is_none(), "Choose a schedule");
+        None
+    };
+    if let Some(key) = p["id"].as_str() {
+        // Replace atomically in the caller's transaction. A stale due claim
+        // or a stale Run button must never run the newly edited plan.
+        ensure!(db.execute(
+            "DELETE FROM jobs WHERE id=? AND project=? AND NOT EXISTS (SELECT 1 FROM runs WHERE job=?)",
+            params![key, project, key],
+        )? == 1, "Workflow changed or still running");
     }
     db.execute(
         "INSERT INTO jobs(id,project,thread,name,plan,interval,next) VALUES(?,?,?,?,?,?,?)",
@@ -174,10 +272,11 @@ pub(super) fn manual(db: &Connection, project: &str, thread: &str, p: &Value) ->
         let mut step: Step = serde_json::from_value(p["step"].clone())?;
         step.gate = false;
         (
-            step.key.clone(),
+            step.name.clone(),
             Plan {
                 steps: vec![step],
                 stop_on_error: true,
+                fixed: None,
             },
         )
     };
@@ -192,24 +291,43 @@ pub(super) fn manual(db: &Connection, project: &str, thread: &str, p: &Value) ->
 }
 
 pub(super) fn skip_offline(db: &Connection, time: i64) -> Result<()> {
-    let mut stmt = db.prepare("SELECT project,thread,name FROM jobs WHERE next<=?")?;
-    let mut rows = stmt.query([time])?;
-    while let Some(row) = rows.next()? {
+    let mut stmt =
+        db.prepare("SELECT id,project,thread,name,next,interval,plan FROM jobs WHERE next<=?")?;
+    let entries = stmt
+        .query_map([time], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (key, project, thread, name, due, period, body) in entries {
+        let plan: Plan = serde_json::from_str(&body)?;
+        let next = following(&plan, due, period, time)?;
         activity(
             db,
-            &row.get::<_, String>(0)?,
-            &row.get::<_, String>(1)?,
+            &project,
+            &thread,
             "skipped",
-            &row.get::<_, String>(2)?,
-            "Zero was closed at the scheduled time",
+            &name,
+            "The app was closed at the scheduled time",
             time,
         )?;
+        db.execute("UPDATE jobs SET next=? WHERE id=?", params![next, key])?;
     }
-    db.execute(
-        "UPDATE jobs SET next=next+((?1-next)/interval+1)*interval WHERE next<=?1",
-        [time],
-    )?;
     Ok(())
+}
+
+fn following(plan: &Plan, due: i64, period: i64, time: i64) -> Result<Option<i64>> {
+    if let Some(clock) = &plan.fixed {
+        return Ok(Some(clock.after(time)?));
+    }
+    Ok((period > 0).then(|| advance(due, period, time).0))
 }
 
 pub(super) fn next(db: &Connection) -> Result<Option<i64>> {
@@ -248,7 +366,8 @@ fn reserve(
 ) -> Result<Option<Value>> {
     let time = scheduled.map_or_else(now, |(_, _, t)| t);
     if let Some((due, period, _)) = scheduled {
-        let (next, missed) = advance(due, period, time);
+        let next = following(&job.plan, due, period, time)?;
+        let missed = time - due > 45;
         if db.execute(
             "UPDATE jobs SET next=? WHERE id=? AND next=?",
             params![next, job.key, due],
@@ -312,7 +431,7 @@ pub(super) fn start(
     let lease = crate::lease::acquire(Path::new(&job.project));
     let run = id();
     let mut registry = live();
-    ensure!(!EXIT.load(Ordering::SeqCst), "Zero is shutting down");
+    ensure!(!EXIT.load(Ordering::SeqCst), "The app is shutting down");
     let blocked = if registry.len() >= 2 {
         Some("Two automation runs are active")
     } else {
@@ -411,26 +530,22 @@ impl Worker<'_> {
         let mut count = 0;
         for (i, step) in job.plan.steps.iter().enumerate() {
             let n = i + 1;
-            let title = format!("{} · {n}/{} · {}", job.name, job.plan.steps.len(), step.key);
+            let title = format!(
+                "{} · {n}/{} · {}",
+                job.name,
+                job.plan.steps.len(),
+                step.name
+            );
             if self.cancel.load(Ordering::SeqCst) {
                 status = "stopped";
                 break;
             }
-            let mut action = match actions::checked(db, &job.project, step) {
-                Ok(a) => a,
-                Err(e) => {
-                    status = "blocked";
-                    reason = format!("{title}\n{e:#}");
-                    break;
-                }
-            };
-            let preview = format!(
-                "{}\n{}\n{}\nRevision {}",
-                action.cwd.display(),
-                action.executable.display(),
-                serde_json::to_string(&action.definition.args)?,
-                action.revision
-            );
+            if let Err(e) = actions::checked(db, &job.project, step) {
+                status = "blocked";
+                reason = format!("{title}\n{e:#}");
+                break;
+            }
+            let preview = format!("{}\nPowerShell\n{}", job.project, step.command);
             if step.gate {
                 self.record(db, n, "waiting", &title, &preview, false)?;
                 if self
@@ -445,14 +560,11 @@ impl Worker<'_> {
                     status = "stopped";
                     break;
                 }
-                action = match actions::checked(db, &job.project, step) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        status = "blocked";
-                        reason = format!("{title}\n{e:#}");
-                        break;
-                    }
-                };
+                if let Err(e) = actions::checked(db, &job.project, step) {
+                    status = "blocked";
+                    reason = format!("{title}\n{e:#}");
+                    break;
+                }
             }
             self.record(db, n, "running", &title, &preview, false)?;
             let budget = STEP.min(TOTAL.saturating_sub(started.elapsed()));
@@ -464,17 +576,12 @@ impl Worker<'_> {
                 status = "stopped";
                 break;
             }
-            let outcome = process::execute(
-                &action.executable,
-                &action.definition.args,
-                &action.cwd,
-                budget,
-                self.cancel,
-            )
-            .unwrap_or_else(|e| process::Outcome {
-                status: "failed",
-                detail: format!("Could not launch. {e:#}"),
-            });
+            let outcome =
+                process::script(&step.command, Path::new(&job.project), budget, self.cancel)
+                    .unwrap_or_else(|e| process::Outcome {
+                        status: "failed",
+                        detail: format!("Could not launch. {e:#}"),
+                    });
             self.record(
                 db,
                 n,
@@ -498,7 +605,7 @@ impl Worker<'_> {
             .steps
             .iter()
             .skip(count)
-            .map(|s| format!("\nSkipped {}", s.key))
+            .map(|s| format!("\nSkipped {}", s.name))
             .collect::<String>();
         self.record(
             db,
@@ -522,21 +629,19 @@ mod scheduler_tests {
         let project = actions::root(dir.path().to_str().unwrap())?;
         let mut db = connect(dir.path())?;
         migrate(&mut db)?;
-        let exe = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/where.exe");
-        for (name, arg) in [("A", "/invalid-switch"), ("B", "/?")] {
-            let def = serde_json::from_value(json!({"name": name,"exe":exe,"args":[arg]}))?;
-            actions::save(&db, &project, def)?;
+        for (name, command) in [("A", "exit 1"), ("B", "exit 0")] {
+            let def = serde_json::from_value(json!({"name": name, "command": command}))?;
+            actions::save(&db, &project, None, def)?;
         }
-        for a in actions::list(&db, &project)?.0 {
-            actions::trust(&db, &project, &a.key, &a.revision)?;
-        }
-        let steps = actions::list(&db, &project)?
-            .0
-            .into_iter()
+        let catalog = actions::list(&db, &project)?;
+        let steps = catalog["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
             .map(|a| Step {
-                key: a.key,
-                revision: a.revision,
-                grant: a.grant.unwrap(),
+                key: a["key"].as_str().unwrap().into(),
+                name: a["definition"]["name"].as_str().unwrap().into(),
+                command: a["definition"]["command"].as_str().unwrap().into(),
                 gate: false,
             })
             .collect();
@@ -548,6 +653,7 @@ mod scheduler_tests {
             plan: Plan {
                 steps,
                 stop_on_error: true,
+                fixed: None,
             },
         };
         for (stop, expected, completed) in [(true, "failed", 0), (false, "partial", 1)] {
@@ -581,7 +687,7 @@ mod scheduler_tests {
     fn fixture() -> Result<(Connection, Job)> {
         let mut db = Connection::open_in_memory()?;
         migrate(&mut db)?;
-        db.execute("INSERT INTO jobs(id,project,thread,name,plan,interval,next) VALUES('schedule','p','t','Build','{}',300,900)",[])?;
+        db.execute("INSERT INTO jobs(id,project,thread,name,plan,interval,next) VALUES('schedule','p','t','Build','{\"steps\":[],\"stopOnError\":true}',300,900)",[])?;
         Ok((
             db,
             Job {
@@ -592,10 +698,34 @@ mod scheduler_tests {
                 plan: Plan {
                     steps: vec![],
                     stop_on_error: true,
+                    fixed: None,
                 },
             },
         ))
     }
+    #[test]
+    fn once_and_local_weekday_schedules() -> Result<()> {
+        use chrono::{Datelike, Local, TimeZone, Timelike};
+        let (db, mut job) = fixture()?;
+        assert_eq!(following(&job.plan, 900, 0, 900)?, None);
+        db.execute("UPDATE jobs SET interval=0", [])?;
+        skip_offline(&db, 901)?;
+        assert_eq!(next(&db)?, None);
+
+        let anchor = 1_800_000_000;
+        job.plan.fixed = Some(FixedTime {
+            time_of_day: "09:30".into(),
+            weekdays: vec![1, 3],
+        });
+        let next_at = following(&job.plan, anchor, 86400, anchor)?.unwrap();
+        assert!(next_at > anchor);
+        let local = Local.timestamp_opt(next_at, 0).unwrap();
+        assert_eq!((local.hour(), local.minute()), (9, 30));
+        assert!(matches!(local.weekday().num_days_from_sunday(), 1 | 3));
+        assert!(following(&job.plan, next_at, 86400, next_at)?.unwrap() > next_at);
+        Ok(())
+    }
+
     #[test]
     fn sleep_dst_and_clock_rollback_do_not_replay() -> Result<()> {
         let (db, job) = fixture()?;
@@ -636,7 +766,7 @@ mod scheduler_tests {
         let dir = tempfile::tempdir()?;
         let mut db = connect(dir.path())?;
         migrate(&mut db)?;
-        db.execute("INSERT INTO jobs(id,project,thread,name,plan,interval,next) VALUES('schedule','p','t','Build','{}',300,900)",[])?;
+        db.execute("INSERT INTO jobs(id,project,thread,name,plan,interval,next) VALUES('schedule','p','t','Build','{\"steps\":[],\"stopOnError\":true}',300,900)",[])?;
         let barrier = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
             for run in ["first", "second"] {

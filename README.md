@@ -1,25 +1,21 @@
 # Zero
 
-A Windows desktop workspace for Codex. Keep tasks organized by project, steer active work, review changes and return to a conversation after the window has closed.
+A Windows desktop workspace for Codex, built with Svelte, Rust and Tauri.
 
-[Download for Windows x64](https://github.com/pandacover/otter/releases/latest) · [Product requirements](PRD.md) · [Implementation plan](IMPLEMENTATION_PLAN.md)
+[Download for Windows x64](https://github.com/pandacover/otter/releases/latest)
 
 ## First run
 
-1. Install the current-user Windows package. Zero needs the Microsoft Edge WebView2 runtime and a working [Codex CLI](https://developers.openai.com/codex/cli/) installation. Verify that `codex --version` works in a fresh Windows session.
-2. Open **Settings → Codex → Connect**. Zero uses the existing sign-in or lets Codex start a browser login. A missing CLI or unavailable account leaves local history accessible.
-3. Open a project folder or create a scratch task. Choose the permission scope, model and effort before sending. For Git features, open the repository root.
-4. Use **Ctrl+K** to search, **Activity** to check progress and **Changes and files** to review work. A finished turn and a passing build are different outcomes.
-5. Use **Settings → About → Check for updates** to install a newer signed Windows version and restart in place. The initial installer is not Authenticode signed. See [updates and signature verification](docs/updates.md).
+1. Install WebView2 and the [Codex CLI](https://developers.openai.com/codex/cli/). Check that `codex --version` runs from a fresh terminal.
+2. Open **Settings → Providers** to check your Codex connection. The provider uses the CLI's normal configuration and sign-in. Prior sessions from the app-specific Codex home may need a new thread to continue.
+3. Add a project or start without one. Use **Ctrl+K** for commands and search, **Ctrl+N** for a new thread and **Ctrl+D** for diffs. Select a repository root to enable Git checkpoints.
+4. Choose a model with **Ctrl+Shift+M** and permissions with **Ctrl+Shift+A**. Use **Ctrl+S** to stash a draft across threads. While a turn runs, **Ctrl+Enter** switches between steering and queueing for one message with the default send shortcut.
 
-## Working safely
+## Data and permissions
 
-- When Zero asks about closing, **Keep running** moves live work into the Windows tray. Quitting stops the app and pauses schedules. Use **Needs review** to examine an interrupted operation before deciding whether to repeat it.
-- Local projects, drafts, attachments and logs use your Windows account's filesystem permissions. They may contain sensitive content. Codex processes prompts through your configured account. Removing local history does not remove Git data or Codex history.
-- [Git and review](docs/git.md) explains worktrees, checkpoint coverage and selective restoration. GitHub operations require the authenticated GitHub CLI. Back up important files separately.
-- [Automation](docs/automation.md) covers project instructions, executable trust, schedules and PR watches. Approved Windows actions run as your Windows user outside the Codex sandbox.
-- [Blender Studio](docs/studio.md) lets you direct 3D work from the conversation. Watch the agent edit a live scene, mark what you want changed, and revisit earlier versions and design decisions.
-- [Visual workspace](docs/visual.md) covers browser previews, restricted HTML, element selection and capture. Review anything you attach before sending.
+[Conversations and drafts](docs/session.md) are local. Codex processes submitted messages and attachments through your configured provider. Review [file changes](docs/git.md) before reverting. [Project actions](docs/automation.md) run with your Windows account. Review imported commands before running them. [Preview and capture](docs/visual.md) covers screenshots, video and page selection.
+
+This version targets the shared desktop workflows in [T3 Code at 890b3d0](https://github.com/pingdotgg/t3code/tree/890b3d0835437944f9bfcb6c26437706b5d62a4a). The local storage model, embedded WebView2 navigation and some Git and automation flows differ. See [third-party notices](public/THIRD_PARTY_NOTICES.txt).
 
 ## Build on Windows
 
@@ -46,7 +42,5 @@ Build outputs are under `target/release/bundle/nsis`. The [Windows workflow](.gi
 ## Verification
 
 [Native smoke tests](tools/smoke/README.md) exercise the desktop against a disposable Codex simulator. [Performance measurements](docs/performance.md) track the complete WebView2 group with synthetic histories. [Session contracts](docs/session.md) describe the local bridge. Production builds should never include the smoke-test feature.
-
-This is an early release. The 80 MB visible idle target is still under investigation. The first release does not establish upgrade compatibility with an older public build. No mobile app, integrated terminal or embedded editor is included.
 
 Licensed under [Apache 2.0](LICENSE).

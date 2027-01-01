@@ -1,6 +1,6 @@
 # Windows desktop smoke test
 
-Run on an interactive Windows desktop with Node.js, Bun, Rust, WebView2 and the Windows build tools available. From the repository root, build the frontend and the opt-in native test binary.
+Run on Windows with Node.js, Bun, Rust, WebView2 and the Windows build tools available. From the repository root, build the frontend and the opt-in native test binary.
 
 ~~~powershell
 bun install --frozen-lockfile
@@ -9,16 +9,11 @@ cargo build --locked --features custom-protocol,smoke-test
 node tools/smoke/native.mjs --exe target/debug/zero.exe
 ~~~
 
-Add `--studio` to run the Studio journey alone. It requires Blender in the
-standard Windows install location. A local fixture starts Studio through
-the native agent tool, edits the cube and saves a checkpoint. The test sends
-a comment to the running turn and checks that the canvas stays connected.
-
 The harness refuses a binary without the test-only profile setting. It checks the runtime profile before issuing task commands. Never distribute a build with the smoke-test feature enabled.
 
-The test starts Zero three times with a disposable app directory and a new WebView2 profile for each launch. Playwright attaches only to that launch's ephemeral loopback endpoint. A local copy of the Node executable named codex.exe runs the fixture over stdio. The test child environment excludes API credentials and normal user tool paths. The fixture never runs the command shown in the approval card.
+The test starts Zero three times with its window hidden using a disposable app directory and a new WebView2 profile for each launch. Playwright attaches only to that launch's ephemeral loopback endpoint. A local copy of the Node executable named codex.exe runs the fixture over stdio. The test child environment excludes API credentials and normal user tool paths. The fixture never runs the command shown in the approval card.
 
-The first launch connects to the local fixture, creates a scratch task, exercises all five permission choices across the journey, checks Plan and Build payloads, streams a response, confirms an approval, steers a turn, promotes a queued follow-up and stops with another prompt pending. It edits an earlier message into a separate draft and returns to the original task. The second launch verifies saved history, resumes the same native thread, checks read-only denial, then loses the fixture process mid-turn. The final launch verifies that unresolved work remains visible and that no turn or queued instruction ran twice. Both light and dark appearance settings are exercised.
+The first launch connects to the fixture, starts a thread without a project, selects all four permission modes, streams a response, confirms an approval, steers, sends a queued message, interrupts and forks. The next launches check history, supervised decline, recovery after disconnection and absence of duplicate sends.
 
 Use `--keep` to retain evidence under the printed Windows temporary directory. Failures preserve evidence automatically. The application is closed before the next launch. Run `node tools/smoke/native.mjs --self-test` to check the simulator alone.
 

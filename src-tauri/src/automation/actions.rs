@@ -1,40 +1,93 @@
 use super::*;
-use sha2::{Digest, Sha256};
-use std::{
-    fs,
-    io::{BufReader, Read},
-};
+use std::{fs, io::Read};
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Icon {
+    #[default]
+    Play,
+    Test,
+    Lint,
+    Configure,
+    Build,
+    Debug,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Definition {
     pub name: String,
-    pub exe: String,
+    pub command: String,
     #[serde(default)]
-    pub args: Vec<String>,
+    icon: Icon,
     #[serde(default)]
-    pub folder: String,
+    run_on_worktree_create: bool,
     #[serde(default)]
-    pub inputs: Vec<String>,
+    run_on_settle: bool,
+    #[serde(default)]
+    stop_on_settle: bool,
+    #[serde(default = "async_default")]
+    r#async: bool,
+    #[serde(
+        default,
+        deserialize_with = "preview",
+        skip_serializing_if = "Option::is_none"
+    )]
+    preview_url: Option<String>,
+    #[serde(default)]
+    auto_open_preview: bool,
+}
+
+fn async_default() -> bool {
+    true
+}
+
+fn preview<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+impl Definition {
+    fn normalize(mut self) -> Result<Self> {
+        self.name = self.name.trim().to_owned();
+        self.command = self.command.trim().to_owned();
+        ensure!(!self.name.is_empty(), "Name is required.");
+        ensure!(!self.command.is_empty(), "Command is required.");
+        // Invisible direction overrides and control characters can disguise what will run.
+        for text in [&self.name, &self.command] {
+            ensure!(
+                !text
+                    .chars()
+                    .any(|c| (c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+                        || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
+                "Action contains unsupported control characters"
+            );
+        }
+        if let Some(url) = &mut self.preview_url {
+            *url = url.trim().to_owned();
+            ensure!(!url.is_empty(), "Preview URL cannot be blank");
+        } else {
+            self.auto_open_preview = false;
+        }
+        if !self.run_on_worktree_create {
+            self.r#async = true;
+        }
+        Ok(self)
+    }
 }
 
 #[derive(Serialize)]
 pub(super) struct Action {
     pub key: String,
-    pub source: String,
     pub definition: Definition,
-    pub executable: PathBuf,
-    pub cwd: PathBuf,
-    pub files: Vec<PathBuf>,
-    pub revision: String,
-    pub grant: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Step {
     pub key: String,
-    pub revision: String,
-    pub grant: String,
+    pub name: String,
+    pub command: String,
     pub gate: bool,
 }
 
@@ -58,273 +111,201 @@ fn scoped(root: &Path, path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn relative(name: &str) -> bool {
-    !name.contains(':')
-        && Path::new(name).components().all(|part| {
-            matches!(
-                part,
-                std::path::Component::CurDir | std::path::Component::Normal(_)
-            )
-        })
-}
-
-fn contents(root: &Path, path: &Path) -> Result<Vec<u8>> {
-    let path = scoped(root, path)?;
-    ensure!(path.is_file(), "Expected a regular file");
-    let mut bytes = Vec::new();
-    fs::File::open(path)?.take(65537).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 65536, "Action file exceeds 64 KiB");
-    Ok(bytes)
-}
-
-fn definitions(root: &Path) -> Result<(Vec<Definition>, Vec<u8>)> {
-    let file = root.join(".zero/actions.json");
-    if !file.try_exists()? {
-        return Ok((vec![], vec![]));
-    }
-    let source = contents(root, &file)?;
-    let defs: Vec<Definition> = serde_json::from_slice(&source)?;
-    ensure!(defs.len() <= 32, "At most 32 repository actions");
-    let mut names = std::collections::HashSet::new();
-    for def in &defs {
-        ensure!(names.insert(&def.name), "Duplicate action name")
-    }
-    Ok((defs, source))
-}
-
-fn program(name: &str) -> Result<PathBuf> {
-    let path = Path::new(name);
-    let path = if path.is_absolute() {
-        path.to_owned()
-    } else {
-        ensure!(
-            path.file_name() == Some(path.as_os_str()),
-            "Use an executable name or an absolute path"
-        );
-        let name = if path.extension().is_none() {
-            path.with_extension("exe")
-        } else {
-            path.to_owned()
-        };
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .filter(|p| p.is_absolute())
-            .map(|p| p.join(&name))
-            .find(|p| p.is_file())
-            .context("Executable missing from PATH")?
-    }
-    .canonicalize()?;
-    ensure!(
-        path.extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("exe")),
-        "Choose a Windows .exe program"
-    );
-    Ok(path)
-}
-
-fn digest_file(hash: &mut Sha256, path: &Path) -> Result<()> {
-    let file = fs::File::open(path)?;
-    let meta = file.metadata()?;
-    ensure!(
-        meta.is_file() && meta.len() <= 512 * 1024 * 1024,
-        "Expected a file up to 512 MiB"
-    );
-    let mut reader = BufReader::new(file);
-    let mut digest = Sha256::new();
-    std::io::copy(&mut reader, &mut digest)?;
-    hash.update(serde_json::to_vec(path)?);
-    hash.update(digest.finalize());
-    Ok(())
-}
-
-fn resolve(
-    db: &Connection,
-    project: &str,
-    def: Definition,
-    source: &str,
-    raw: &[u8],
-) -> Result<Action> {
-    label(&def.name)?;
-    ensure!(
-        def.args.len() <= 64 && def.inputs.len() <= 16 && serde_json::to_vec(&def)?.len() <= 16384,
-        "Action exceeds size limit"
-    );
-    ensure!(
-        !def.args.iter().any(|s| s.contains('\0')),
-        "Invalid argument"
-    );
-    let root = Path::new(project);
-    ensure!(relative(&def.folder), "Use a project-relative folder");
-    ensure!(
-        source != "Repository"
-            || (relative(&def.exe) && Path::new(&def.exe).file_name() == Some(def.exe.as_ref())),
-        "Repository programs must be .exe names on PATH"
-    );
-    ensure!(
-        !def.exe.starts_with(['\\', '/']),
-        "Network and device paths aren't supported"
-    );
-    let cwd = scoped(root, &root.join(&def.folder))?;
-    ensure!(cwd.is_dir(), "Missing action folder");
-    let executable = program(&def.exe)?;
-    let key = format!("{source}/{}", def.name);
-    let mut hash = Sha256::new();
-    hash.update(serde_json::to_vec(&(project, &key, &cwd, &def))?);
-    hash.update(Sha256::digest(raw));
-    digest_file(&mut hash, &executable)?;
-    let mut files = Vec::new();
-    for input in &def.inputs {
-        ensure!(relative(input), "Use project-relative input paths");
-        files.push(scoped(root, &cwd.join(input))?);
-    }
-    // Bind direct script arguments and common package scripts even without explicit inputs.
-    for arg in def.args.iter().map(String::as_str).chain(["package.json"]) {
-        if arg.is_empty() || arg.starts_with('-') || arg.contains(['\n', '\r']) || !relative(arg) {
+// Strip comments outside strings, replacing them with whitespace so tokens
+// cannot join. Hold the last comma until the next non-whitespace byte.
+fn jsonc(source: &str) -> Result<Vec<u8>> {
+    let mut bytes = source.trim_start_matches('\u{feff}').bytes().peekable();
+    let mut out = Vec::with_capacity(source.len());
+    let mut previous = None;
+    let mut comma = None;
+    while let Some(b) = bytes.next() {
+        if b == b'/' && bytes.peek() == Some(&b'/') {
+            for c in bytes.by_ref() {
+                if matches!(c, b'\r' | b'\n') {
+                    break;
+                }
+            }
+            out.push(b' ');
             continue;
         }
-        let path = cwd.join(arg);
-        if path.is_file() {
-            files.push(scoped(root, &path)?);
+        if b == b'/' && bytes.peek() == Some(&b'*') {
+            bytes.next();
+            loop {
+                if bytes.next().context("Unclosed comment")? == b'*' && bytes.peek() == Some(&b'/')
+                {
+                    bytes.next();
+                    break;
+                }
+            }
+            out.push(b' ');
+            continue;
+        }
+        if !b.is_ascii_whitespace() {
+            if let Some(at) = comma.take() {
+                if matches!(b, b']' | b'}') {
+                    out[at] = b' ';
+                }
+            }
+            if b == b',' && !matches!(previous, None | Some(b'[' | b'{' | b',')) {
+                comma = Some(out.len());
+            }
+            previous = Some(b);
+        }
+        out.push(b);
+        if b == b'"' {
+            loop {
+                let c = bytes.next().context("Unclosed string")?;
+                out.push(c);
+                match c {
+                    b'\\' => out.push(bytes.next().context("Incomplete escape")?),
+                    b'"' => break,
+                    _ => {}
+                }
+            }
         }
     }
-    files.sort();
-    files.dedup();
-    for path in &files {
-        digest_file(&mut hash, path)?
-    }
-    let revision = format!("{:x}", hash.finalize());
-    let grant = db
-        .query_row(
-            "SELECT token FROM grants WHERE project=? AND key=? AND revision=?",
-            params![project, key, revision],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(Action {
-        key,
-        source: source.into(),
-        definition: def,
-        executable,
-        cwd,
-        files,
-        revision,
-        grant,
-    })
+    Ok(out)
 }
 
-pub(super) fn list(db: &Connection, project: &str) -> Result<(Vec<Action>, Vec<Value>)> {
-    // Only revoke tokens observed before the scan. A concurrent review may
-    // already have approved a newer revision by the time hashing finishes.
-    let prior = db
-        .prepare("SELECT key,token FROM grants WHERE project=?")?
+fn definitions(root: &Path) -> Result<Vec<Definition>> {
+    let file = root.join("t3.json");
+    if !file.try_exists()? {
+        return Ok(vec![]);
+    }
+    let file = scoped(root, &file)?;
+    ensure!(file.is_file(), "Expected a regular file");
+    let mut source = String::new();
+    fs::File::open(file)?
+        .take(1_048_577)
+        .read_to_string(&mut source)?;
+    ensure!(source.len() <= 1_048_576, "t3.json exceeds 1 MiB");
+    let value: Value = serde_json::from_slice(&jsonc(&source)?)?;
+    let fields = value.as_object().context("Expected a project object")?;
+    for (key, max) in [("iconPath", 512), ("worktreeSparsePatternsPath", 512)] {
+        if let Some(path) = fields.get(key) {
+            let path = path.as_str().context("Expected a path")?;
+            ensure!(
+                !path.trim().is_empty() && path.encode_utf16().count() <= max,
+                "Invalid {key}"
+            );
+        }
+    }
+    if let Some(mode) = fields.get("defaultThreadEnvMode") {
+        ensure!(
+            matches!(mode.as_str(), Some("worktree" | "local")),
+            "Invalid thread mode"
+        );
+    }
+    if let Some(mode) = fields.get("worktreeSubmodules") {
+        ensure!(
+            matches!(mode.as_str(), Some("none" | "top-level" | "recursive")),
+            "Invalid submodule mode"
+        );
+    }
+    if let Some(schema) = fields.get("$schema") {
+        ensure!(schema.is_string(), "Invalid schema URL");
+    }
+    if let Some(ignore) = fields.get("ignoreRepositories") {
+        ensure!(
+            ignore
+                .as_array()
+                .is_some_and(|a| a.iter().all(Value::is_string)),
+            "Expected repository paths"
+        );
+    }
+    if let Some(layout) = fields.get("worktreeLayout") {
+        for key in ["create", "remove"] {
+            if key == "create" || layout.get(key).is_some() {
+                let cmd = field(layout, key)?;
+                ensure!(
+                    !cmd.trim().is_empty() && cmd.encode_utf16().count() <= 4096,
+                    "Invalid worktree command"
+                );
+            }
+        }
+    }
+    let Some(scripts) = fields.get("scripts") else {
+        return Ok(vec![]);
+    };
+    let scripts = scripts.as_array().context("Expected a scripts array")?;
+    ensure!(scripts.len() <= 50, "At most 50 scripts");
+    scripts
+        .iter()
+        .map(|v| Definition::deserialize(v)?.normalize())
+        .collect()
+}
+
+pub(super) fn list(db: &Connection, project: &str) -> Result<Value> {
+    let mut actions = Vec::new();
+    for row in db
+        .prepare("SELECT id, body FROM scripts WHERE project=? ORDER BY rowid")?
         .query_map([project], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut actions = vec![];
-    let mut errors = vec![];
-    let mut add = |def: Definition, source: &str, raw: &[u8]| {
-        let name = def.name.clone();
-        match resolve(db, project, def, source, raw) {
-            Ok(action) => actions.push(action),
-            Err(err) => errors.push(json!({"source":source,"name":name,"message":err.to_string()})),
-        }
-    };
-    for row in db
-        .prepare("SELECT body FROM local_actions WHERE project=? ORDER BY name")?
-        .query_map([project], |r| r.get::<_, String>(0))?
     {
-        add(serde_json::from_str(&row?)?, "Local", &[]);
+        let (key, body) = row?;
+        actions.push(Action {
+            key,
+            definition: serde_json::from_str(&body)?,
+        });
     }
-    match definitions(Path::new(project)) {
-        Ok((defs, bytes)) => {
-            for def in defs {
-                add(def, "Repository", &bytes)
-            }
-        }
-        Err(err) => errors.push(
-            json!({"source":"Repository","name":".zero/actions.json","message":err.to_string()}),
-        ),
-    }
-    for (key, token) in prior {
-        if !actions
-            .iter()
-            .any(|a| a.key == key && a.grant.as_ref() == Some(&token))
-        {
-            revoke_token(db, project, &key, &token)?;
-        }
-    }
-    Ok((actions, errors))
+    let (mut imports, error) = match definitions(Path::new(project)) {
+        Ok(defs) => (defs, None),
+        Err(e) => (vec![], Some(e.to_string())),
+    };
+    imports.retain(|d| {
+        !actions.iter().any(|a| {
+            a.definition.name.to_lowercase() == d.name.to_lowercase()
+                || a.definition.command == d.command
+        })
+    });
+    Ok(json!({"actions":actions,"imports":imports,"error":error}))
 }
 
-fn revoke_token(db: &Connection, project: &str, key: &str, token: &str) -> Result<()> {
-    db.execute(
-        "DELETE FROM grants WHERE project=? AND key=? AND token=?",
-        params![project, key, token],
-    )?;
-    Ok(())
-}
-
-fn current(db: &Connection, project: &str, key: &str, revision: &str) -> Result<Action> {
+// A plan can refer only to a user-saved action. Never resolve commands from
+// repository files by name, even after a restart or while awaiting approval.
+pub(super) fn checked(db: &Connection, project: &str, step: &Step) -> Result<()> {
     ensure!(root(project)? == project, "The project moved");
-    let action = if let Some(name) = key.strip_prefix("Local/") {
-        let raw: String = db.query_row(
-            "SELECT body FROM local_actions WHERE project=? AND name=?",
-            params![project, name],
+    let raw: String = db
+        .query_row(
+            "SELECT body FROM scripts WHERE project=? AND id=?",
+            params![project, step.key],
             |r| r.get(0),
-        )?;
-        resolve(db, project, serde_json::from_str(&raw)?, "Local", &[])?
-    } else {
-        let name = key.strip_prefix("Repository/").context("Unknown source")?;
-        let (defs, raw) = definitions(Path::new(project))?;
-        let def = defs
-            .into_iter()
-            .find(|d| d.name == name)
-            .context("Action removed")?;
-        resolve(db, project, def, "Repository", &raw)?
-    };
+        )
+        .optional()?
+        .context("Action removed. Review the workflow.")?;
+    let def = serde_json::from_str::<Definition>(&raw)?.normalize()?;
     ensure!(
-        action.revision == revision,
-        "{key} changed. Refresh and review it again."
+        def.command == step.command && def.name == step.name,
+        "Action changed. Review the command again."
     );
-    Ok(action)
-}
-
-pub(super) fn checked(db: &Connection, project: &str, step: &Step) -> Result<Action> {
-    let a = match current(db, project, &step.key, &step.revision) {
-        Ok(action) => action,
-        Err(error) => {
-            revoke_token(db, project, &step.key, &step.grant)?;
-            return Err(error);
-        }
-    };
-    ensure!(
-        a.grant.as_ref() == Some(&step.grant),
-        "Review {} before running",
-        step.key
-    );
-    Ok(a)
-}
-
-pub(super) fn save(db: &Connection, project: &str, def: Definition) -> Result<()> {
-    let a = resolve(db, project, def, "Local", &[])?;
-    db.execute(
-        "INSERT INTO local_actions(project,name,body) VALUES(?,?,?)",
-        params![
-            project,
-            a.definition.name,
-            serde_json::to_string(&a.definition)?
-        ],
-    )
-    .context("Choose an unused action name")?;
     Ok(())
 }
 
-pub(super) fn trust(db: &Connection, project: &str, key: &str, revision: &str) -> Result<()> {
-    current(db, project, key, revision)?;
-    db.execute(
-        "INSERT OR REPLACE INTO grants VALUES(?,?,?,?)",
-        params![project, key, revision, id()],
-    )?;
+pub(super) fn save(
+    db: &Connection,
+    project: &str,
+    key: Option<&str>,
+    def: Definition,
+) -> Result<()> {
+    let def = def.normalize()?;
+    let body = serde_json::to_string(&def)?;
+    if let Some(key) = key {
+        ensure!(
+            db.execute(
+                "UPDATE scripts SET name=?, body=? WHERE project=? AND id=?",
+                params![def.name, body, project, key],
+            )? == 1,
+            "Action no longer exists"
+        );
+        jobs::pause_changed(db, project, key)?;
+    } else {
+        db.execute(
+            "INSERT INTO scripts(id,project,name,body) VALUES(?,?,?,?)",
+            params![id(), project, def.name, body],
+        )
+        .context("Choose an unused action name")?;
+    }
     Ok(())
 }
 

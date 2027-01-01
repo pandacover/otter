@@ -77,7 +77,16 @@ pub(super) fn validate<'a>(p: &Value, identity: &'a Value) -> R<&'a Value> {
     Ok(model)
 }
 pub(super) fn sandbox(thread: &Value) -> Value {
-    permissions::sandbox(thread)
+    let mut params = permissions::sandbox(thread);
+    params["config"] = json!({
+        "tools.update_plan.enabled":true,
+        "mcp_optional_startup_grace_ms":10_000,
+        "features.concurrent_reasoning_summaries":true
+    });
+    if thread["effort"].is_string() {
+        params["config"]["model_reasoning_effort"] = thread["effort"].clone();
+    }
+    params
 }
 
 pub(super) fn verify_scope(session: &Value, thread: &Value) -> R<()> {
@@ -98,49 +107,15 @@ pub(super) fn verify_scope(session: &Value, thread: &Value) -> R<()> {
 }
 
 impl Engine {
-    pub(super) async fn send(&'static self, p: Value, queued: bool) -> R<Value> {
-        self.admit_inner(p, queued, None, None).await
-    }
-
-    pub(super) async fn resume_turn(&'static self, thread: String, prior: String) -> R<Value> {
-        self.admit_inner(json!({"threadId":thread}), false, None, Some(prior))
-            .await
-    }
-
-    pub(super) async fn dispatch_job(&'static self, job: String, target: String) -> R<Value> {
-        self.admit_inner(json!({"threadId":target}), false, Some(job), None)
-            .await
-    }
-
-    async fn admit_inner(
-        &'static self,
-        mut p: Value,
-        queued: bool,
-        job: Option<String>,
-        resume: Option<String>,
-    ) -> R<Value> {
+    pub(super) async fn send(&'static self, mut p: Value, queued: bool) -> R<Value> {
         let t = key(&p, "threadId")?;
         let mut live = self.live.lock().await;
         if super::branch::rewinding(&t) {
             return Err("Wait for this task to finish rewinding.".into());
         }
-        if let Some(id) = job.clone() {
-            p = self.db(move |s| orchestration::prepare(s, &id)).await?;
-            if p.is_null() {
-                return Ok(Value::Null);
-            }
-        }
         let thread = self.thread(&t).await?;
         if thread["archived"] == true {
             return Err("Restore this task before sending a message.".into());
-        }
-        if let Some(prior) = resume {
-            // Check the expected run under the same lock as admission. A double
-            // click or a different sender cannot continue a newer conversation.
-            let current = thread.clone();
-            p = self
-                .db(move |s| journal::continuation(&s.db, &current, &prior))
-                .await?;
         }
         if queued {
             if live.contains_key(&t) {
@@ -158,9 +133,6 @@ impl Engine {
         } else if !p["revision"].is_null() && p["revision"] != thread["revision"] {
             return Err("Draft changed. Review it before sending.".into());
         }
-        if thread["permissionLocked"] == true && thread["readOnly"] != true {
-            return Err("The parent is read-only. Select Read only before continuing.".into());
-        }
         if thread["plan"] == true && p["goalOp"].is_string() {
             return Err("Switch to Build before starting a goal.".into());
         }
@@ -170,10 +142,9 @@ impl Engine {
             {
                 return Err("Task settings changed. Check the current mode before sending.".into());
             }
-            let paths = p["paths"].clone();
             let tier = speed::selection(&p, &thread).msg()?;
-            p = json!({"serviceTier":tier,"teamJob":job,"paths":paths,"threadId":t,"text":p["text"],"attachments":p["attachments"],"model":p["model"],"effort":p["effort"],
-                "permission":permissions::mode(&thread),"plan":thread["plan"]==true,"studioPoints":p["studioPoints"],
+            p = json!({"serviceTier":tier,"threadId":t,"text":p["text"],"attachments":p["attachments"],"model":p["model"],"effort":p["effort"],
+                "permission":permissions::mode(&thread),"plan":thread["plan"]==true,
                 "mode":p["mode"],"goalOp":p["goalOp"],"tokenBudget":p["tokenBudget"],"operationId":p["operationId"],"cwd":thread["cwd"],"readOnly":thread["readOnly"]});
         }
         options(&thread, &mut p);
@@ -208,9 +179,6 @@ impl Engine {
         if thread["goal"]["status"] == "active" {
             return Err("Pause or clear the existing goal before starting another run.".into());
         }
-        if thread["status"] == "needsReview" {
-            return Err("Review the previous run before sending.".into());
-        }
         if queued
             && (p["cwd"] != thread["cwd"]
                 || p["readOnly"] != thread["readOnly"]
@@ -243,11 +211,6 @@ impl Engine {
                 } else {
                     Some(crate::lease::interactive(path)?)
                 };
-                if body["teamJob"].is_string() {
-                    if let Some(l) = &lease {
-                        l.reserve_outputs(&body["paths"])?;
-                    }
-                }
                 attachments::input(s, &body)?;
                 let message = journal::reserve(s, &body, &r, queued)?;
                 Ok((lease, message))
@@ -258,7 +221,7 @@ impl Engine {
         live.insert(
             t.clone(),
             Run {
-                native_tools: None,
+                activating_goal: goal,
                 id: run.clone(),
                 thread: t.clone(),
                 cwd,
@@ -299,7 +262,7 @@ impl Engine {
                         && !err.starts_with("Codex rejected")
                         && !err.starts_with("Codex unavailable")
                     {
-                        "needsReview"
+                        "partial"
                     } else {
                         "failed"
                     }
@@ -308,63 +271,31 @@ impl Engine {
             }
             result
         });
-        // Team jobs are already bound to a durable run. Preserve admission
-        // order for file reservations while provider startup runs in parallel.
-        if job.is_some() {
-            return Ok(Value::Null);
-        }
         start.await.msg()?
     }
 
     async fn start(&'static self, t: &str, run: &str, thread: Value, p: Value) -> R<Value> {
-        let guidance = async {
-            let Some(app) = self.app.clone() else {
-                return Ok(Value::Null);
-            };
-            crate::automation::dispatch(
-                app,
-                self.dir.clone(),
-                "guidance".into(),
-                json!({"cwd":thread["cwd"]}),
-            )
-            .await
-        };
-        let ((generation, account), guide) = tokio::try_join!(self.connect(false), guidance)?;
+        let (generation, account) = self.connect(false).await?;
         let catalog_model = validate(&p, &account)?;
         permissions::check(&thread, &account)?;
-        let mut params = sandbox(&thread);
-        // Native goals start through thread/goal/set without a turn/start.
-        if p["goalOp"].is_string() {
-            params["serviceTier"] = if p["serviceTier"] == "default" {
-                Value::Null
-            } else {
-                p["serviceTier"].clone()
-            };
-        }
-        // The reservation wrote the requested model after we read this row.
-        if p["model"].is_string() {
-            params["model"] = p["model"].clone();
-        }
-        if let Some(text) = guide["text"].as_str().filter(|s| !s.is_empty()) {
-            params["developerInstructions"] = json!(text);
-        }
-        let (session, binding) = self.open_session(generation, t, &thread, params).await?;
+        let mut load = thread.clone();
+        load["model"] = p["model"].clone();
+        load["effort"] = p["effort"].clone();
+        let mut params = sandbox(&load);
+        let method = if let Some(id) = thread["nativeId"].as_str() {
+            params["threadId"] = json!(id);
+            params["excludeTurns"] = json!(true);
+            "thread/resume"
+        } else {
+            params["threadSource"] = json!("user");
+            "thread/start"
+        };
+        let session = self.client.request(generation, method, params).await?;
         let native = key(&session["thread"], "id")?;
         if thread["nativeId"].is_string() && thread["nativeId"] != native {
             return Err("Codex resumed a different thread.".into());
         }
         let ro = thread["readOnly"] == true;
-        if !ro
-            && session["sandbox"]["type"] == "readOnly"
-            && !permissions::matches(&session, &thread)
-        {
-            let id = t.to_owned();
-            self.db(move |s| {
-                s.db.execute("UPDATE threads SET read_only=1,extra=json_set(extra,'$.permission','readOnly') WHERE id=?", [id]).msg()?;
-                Ok(())
-            }).await?;
-            return Err("Codex restricted this task to read-only. No message sent. Check the Windows sandbox and Codex policy before retrying.".into());
-        }
         let model = if p["model"].is_string() {
             &p["model"]
         } else {
@@ -372,20 +303,12 @@ impl Engine {
         };
         let collaboration =
             permissions::collaboration(thread["plan"] == true, &account, model, &p["effort"])?;
-        // The live reservation prevents changing the workspace or policy.
-        // Reuse the verified settings and avoid rewriting an existing binding.
-        let (thread, session) = tokio::task::spawn_blocking(move || {
+        let thread = tokio::task::spawn_blocking(move || {
             verify_scope(&session, &thread)?;
-            Ok::<_, String>((thread, session))
+            Ok::<_, String>(thread)
         })
         .await
         .msg()??;
-        let tools_version = if binding.studio {
-            native_tools::STUDIO_TOOLS_VERSION as i64
-        } else {
-            native_tools::THREAD_TOOLS_VERSION as i64
-        };
-        let tools = self.bind_tools(t, binding, &session, &thread).await;
         let checkpoint = {
             let mut live = self.live.lock().await;
             let r = live
@@ -394,7 +317,6 @@ impl Engine {
                 .ok_or("Cancelled before dispatch.")?;
             r.generation = generation;
             r.native = native.clone();
-            r.native_tools = tools;
             r.checkpoint_params()
         };
         // The two databases are independent. Always finish both tasks: even
@@ -406,8 +328,8 @@ impl Engine {
             let (thread_id, native_id) = (t.to_owned(), native.clone());
             self.db(move |s| {
                 s.db.execute(
-                    "UPDATE threads SET native_id=?,extra=json_set(extra,'$.dynamicToolsVersion',?) WHERE id=?",
-                    params![native_id, tools_version, thread_id],
+                    "UPDATE threads SET native_id=? WHERE id=?",
+                    params![native_id, thread_id],
                 )
                 .msg()?;
                 Ok(())
@@ -476,24 +398,27 @@ impl Engine {
                 Ok(input)
             })
             .await?;
+        let goal = p["goalOp"].is_string();
+        if goal {
+            input = self.prepare_goal(generation, t, &native, &p).await?;
+        }
         {
             let mut live = self.live.lock().await;
             let r = live
                 .get_mut(t)
                 .filter(|r| r.id == run && !r.stopping && !r.finishing)
                 .ok_or("Cancelled before dispatch.")?;
-            if let (Some(note), Some(parts)) = (
-                r._lease.as_ref().and_then(crate::lease::Lease::context),
-                input.as_array_mut(),
-            ) {
-                parts.push(json!({"type":"text","text":note}));
-            }
             r.dispatched = true;
         }
-        if p["goalOp"].is_string() {
-            return self.begin_goal(generation, t, &native, &p).await;
+        let mut params = permissions::turn(&thread);
+        params["threadId"] = json!(native);
+        params["input"] = input;
+        if p["model"].is_string() {
+            params["model"] = p["model"].clone();
         }
-        let mut params = json!({"threadId":native,"input":input,"model":p["model"],"effort":p["effort"],"clientUserMessageId":run});
+        if p["effort"].is_string() {
+            params["effort"] = p["effort"].clone();
+        }
         speed::apply(
             &mut params,
             &p["serviceTier"],
@@ -507,7 +432,7 @@ impl Engine {
             .request(generation, "turn/start", params)
             .await?;
         let id = key(&ack["turn"], "id")?;
-        let stopping = {
+        let (stopping, activate) = {
             let mut live = self.live.lock().await;
             if let Some(r) = live
                 .get_mut(t)
@@ -521,13 +446,74 @@ impl Engine {
                 if let Err(err) = r.save(self).await {
                     self.error(t, err);
                 }
-                r.stopping
+                (r.stopping, r.goal)
             } else {
-                false
+                return Ok(json!({"runId":run,"turnId":id}));
             }
         };
         if stopping {
             self.interrupt(generation, &native, &id).await?;
+        } else if activate {
+            let result = self
+                .client
+                .request(
+                    generation,
+                    "thread/goal/set",
+                    json!({"threadId":native,"status":"active"}),
+                )
+                .await;
+            let mut live = self.live.lock().await;
+            let Some(r) = live.get_mut(t).filter(|r| r.id == run && !r.finishing) else {
+                // A stop can be acknowledged while activation is in flight.
+                drop(live);
+                if result
+                    .as_ref()
+                    .is_ok_and(|v| v["goal"]["status"] == "active")
+                {
+                    self.client
+                        .request(
+                            generation,
+                            "thread/goal/set",
+                            json!({"threadId":native,"status":"paused"}),
+                        )
+                        .await?;
+                }
+                return Ok(Value::Null);
+            };
+            r.activating_goal = false;
+            if r.stopping || !r.goal {
+                drop(live);
+                return self
+                    .client
+                    .request(
+                        generation,
+                        "thread/goal/set",
+                        json!({"threadId":native,"status":"paused"}),
+                    )
+                    .await
+                    .map(|v| v["goal"].clone());
+            }
+            match result {
+                Ok(v) => {
+                    self.patch(t, json!({"goal":v["goal"]})).await?;
+                    if v["goal"]["status"] != "active" {
+                        r.goal = false;
+                        if r.turn.is_none() {
+                            drop(live);
+                            self.finish(t, run, "stopped", None).await?;
+                        }
+                    }
+                    return Ok(v["goal"].clone());
+                }
+                Err(error) => {
+                    r.goal = false;
+                    if r.turn.is_some() {
+                        self.error(t, error);
+                        return Ok(Value::Null);
+                    }
+                    return Err(error);
+                }
+            }
         }
         Ok(json!({"runId":run,"turnId":id}))
     }
@@ -539,7 +525,7 @@ impl Engine {
         status: &str,
         error: Option<String>,
     ) -> R<()> {
-        let (mut checkpoint, saving, turn, partials, tools) = {
+        let (mut checkpoint, saving, turn, partials) = {
             let mut live = self.live.lock().await;
             let Some(r) = live.get_mut(t).filter(|r| r.id == id && !r.finishing) else {
                 return Ok(());
@@ -551,21 +537,8 @@ impl Engine {
                 status == "completed" && matches!(r.checkpoint, Checkpoint::Captured),
                 r.turn.clone(),
                 std::mem::take(&mut r.items),
-                r.native_tools.take(),
             )
         };
-        // A terminal notification may race an in-flight host edit. Wait for
-        // any commit in progress before the after-image or lease release.
-        if let Some(tools) = tools {
-            tools.finish(id).await;
-        }
-        // Collect attribution after a racing native edit has finished.
-        if let Some(params) = &mut checkpoint {
-            let live = self.live.lock().await;
-            if let Some(lease) = live.get(t).and_then(|r| r._lease.as_ref()) {
-                lease.checkpoint(params);
-            }
-        }
         if let Some(p) = checkpoint.take_if(|_| !saving) {
             if let Err(err) = self.git("after", p).await {
                 self.error(t, err)
@@ -578,7 +551,7 @@ impl Engine {
                 self.emit(json!({"kind":"error","threadId":t,"error":err,"unsaved":message}));
             }
         }
-        // Retain the reservation until local evidence is durable. Only the
+        // Hold the turn open until local evidence is durable. Only the
         // SQLite transaction is retried, never Git, a prompt or an approval.
         let mut retry = 0;
         loop {
@@ -674,9 +647,6 @@ impl Engine {
         Ok(())
     }
     pub(super) async fn steer(&self, p: Value) -> R<Value> {
-        self.steer_from(p, None).await
-    }
-    pub(super) async fn steer_from(&self, p: Value, source: Option<(&str, &str)>) -> R<Value> {
         let t = key(&p, "threadId")?;
         let turn = key(&p, "turnId")?;
         let token = uid();
@@ -686,12 +656,6 @@ impl Engine {
                 .get(&t)
                 .filter(|r| r.turn.as_ref() == Some(&turn) && !r.stopping && !r.finishing)
                 .ok_or("The turn changed. Review where to send this draft.")?;
-            if let Some((owner, run)) = source {
-                orchestration::verify_caller(&live, owner, run)?;
-                let (a, b) = (owner.to_string(), t.clone());
-                self.db(move |s| orchestration::check_steer(s, &a, &b))
-                    .await?;
-            }
             let (run, message_id) = (r.id.clone(), token.clone());
             let queued = p["queueId"].is_string();
             let (input, body) = self
@@ -755,9 +719,6 @@ impl Engine {
             return Ok(Value::Null);
         }
         r.stopping = true;
-        if let Some(tools) = &r.native_tools {
-            tools.cancel(&r.id);
-        }
         let (g, native, turn, goal, id) = (
             r.generation,
             r.native.clone(),
@@ -782,7 +743,7 @@ impl Engine {
                 .request(
                     g,
                     "thread/goal/set",
-                    json!({"threadId":native,"status":"paused","origin":"user"}),
+                    json!({"threadId":native,"status":"paused"}),
                 )
                 .await;
             match paused {

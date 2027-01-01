@@ -1,101 +1,131 @@
 <script lang="ts">
-  import { tick } from 'svelte'
-  import { Check, ChevronDown, Search, ShieldCheck } from 'lucide-svelte'
-  import Star from 'lucide-svelte/icons/star'
-  import Plus from 'lucide-svelte/icons/plus'
-  import Minus from 'lucide-svelte/icons/minus'
+  import { onMount, tick } from 'svelte'
+  import { Check, ChevronUp, Lock, PenLine, Search, ShieldCheck, ShieldOff, Zap } from 'lucide-svelte'
   import Flyout from '../Flyout.svelte'
-  import { permissionLabel, permissionMode, permissionOptions } from '../permissions'
-  import type { Identity, Model, Permission, Thread } from '../session'
+  import { permissionMode, permissionOptions } from '../permissions'
+  import { speedOptions, standardTier, type Identity, type Model, type Permission, type Thread } from '../session'
 
-  let { thread, models, model, saved, effort, identity, permissionLock, disabled, locked, taskLocked, configure, favoriteModels = $bindable() }: {
+  let { thread, models, model, saved, effort, serviceTier, identity, disabled, locked, taskLocked, configure, defaultMode }: {
     thread: Thread
     models: Model[]
-    favoriteModels: string[]
     model?: Model
     saved: string
     effort: string
-    identity?: Pick<Identity, 'permissionBlocks' | 'planAvailable'>
-    permissionLock?: string
+    serviceTier: string
+    identity?: Pick<Identity, 'permissionBlocks'>
     disabled: boolean
     locked: boolean
     taskLocked: boolean
-    configure: (change:{model?:string; effort?:string|null; plan?:boolean; permission?:Permission}) => Promise<void>
+    defaultMode: Permission
+    configure: (change: {model?:string; effort?:string|null; serviceTier?:string; permission?:Permission}) => Promise<void>
   } = $props()
 
   const id = $props.id()
-  const title = $derived(model?.displayName || model?.model || saved || 'Model')
+  const title = $derived(model?.displayName || model?.model || saved || 'Choose model')
   const efforts = $derived(model?.supportedReasoningEfforts ?? [])
-  const permission = $derived(permissionLabel(thread))
-  const choices = $derived(permissionOptions(identity,permissionLock))
-  const rows = $derived(Math.max(3, Math.min(8, Math.max(models.length, efforts.length))))
+  const speeds = $derived(speedOptions(model))
+  const choices = $derived(permissionOptions(identity))
+  const icons = { supervised: Lock, edits: PenLine, auto: ShieldCheck, full: ShieldOff }
+  const selected = $derived(choices.find(c => c.value === permissionMode(thread)) ?? choices[0])
+  const ModeIcon = $derived(icons[selected.value])
+  let hovered = $state<ReturnType<typeof permissionMode>>()
+  const shown = $derived(choices.find(c => c.value === hovered) ?? selected)
+  const effortLabel = (value: string) => value === 'xhigh' ? 'Extra high' : value.charAt(0).toUpperCase() + value.slice(1)
+  const summary = $derived([title, effortLabel(effort), serviceTier !== standardTier ? speeds.find(s => s.value === serviceTier)?.label : ''].filter(Boolean).join(', '))
   let anchor = $state<HTMLButtonElement>()
-  let open = $state(false)
+  let chip = $state<HTMLButtonElement>()
+  let search = $state<HTMLInputElement>()
+  let menu = $state<'model'|'chip'>()
   let access = $state(false)
   let query = $state('')
   let active = $state(-1)
-  let favoritesOnly = $state(false)
-  const favorite = $derived(model && favoriteModels.includes(model.model))
-  const favoriteAction = $derived(favorite ? 'Remove '+title+' from favorites' : 'Add '+title+' to favorites')
-  const filtered = $derived(models.filter(m => (!favoritesOnly || favoriteModels.includes(m.model)) &&
-    (m.displayName+' '+m.model).toLowerCase().includes(query.trim().toLowerCase())))
-
-  function toggleFavorite() {
-    if (!model) return
-    const key = model.model
-    favoriteModels = favorite ? favoriteModels.filter(m=>m!==key) : [...favoriteModels,key]
-    active = -1
-  }
-  function filterModels(favorites:boolean) {
-    favoritesOnly = favorites
-    query = ''
-    highlight(filtered.findIndex(m=>m.model===model?.model))
-  }
-  async function togglePermissions() {
-    access = !access
-    await tick()
-    if (access) {
-      const list = document.getElementById(id+'-permissions')
-      const selected = list?.querySelector<HTMLButtonElement>('[aria-selected=true]:enabled')
-      const target = selected ?? list?.querySelector<HTMLButtonElement>('button:enabled')
-      target?.focus()
-    }
-  }
+  const filtered = $derived(models.filter(m => (m.displayName+' '+m.model).toLowerCase().includes(query.trim().toLowerCase())))
 
   function highlight(index:number) {
     active = index
     void tick().then(()=>document.getElementById(id+'-'+index)?.scrollIntoView?.({block:'nearest'}))
   }
-  function expand() {
-    if (disabled || locked) return
-    access = false
-    open = true
-    filterModels(false)
+  async function focusChecked(group:string) {
+    await tick()
+    const list = document.getElementById(id+group)
+    const row = list?.querySelector<HTMLButtonElement>('button[aria-checked=true]:enabled') ?? list?.querySelector<HTMLButtonElement>('button:enabled')
+    row?.focus({preventScroll:true})
+    row?.scrollIntoView?.({block:'nearest'})
   }
-  function select(choice?:Model) {
+  function close() {
+    menu = undefined
+    access = false
+    hovered = undefined
+  }
+  export function expand(target: 'model'|'effort'|'permissions' = 'model') {
+    if (disabled || locked) return
+    if (target==='model' && menu==='model') return close()
+    if (target==='permissions' && chip && !menu) {
+      menu = 'chip'
+      void focusChecked('-permissions')
+      return
+    }
+    menu = 'model'
+    query = ''
+    highlight(filtered.findIndex(m => m.model === model?.model))
+    access = target==='permissions'
+    if (access) void focusChecked('-permissions')
+    if (target==='effort') void focusChecked('-effort')
+  }
+  async function select(choice?:Model) {
     if (!choice || locked || disabled) return
     access = false
-    if (choice.model !== model?.model) void configure({model:choice.model, effort:choice.defaultReasoningEffort || null})
+    if (choice.model !== model?.model) {
+      await configure({model:choice.model, effort:choice.defaultReasoningEffort || null})
+    }
+    if (menu) await focusChecked('-effort')
   }
+  export function step(delta: number) {
+    if (locked || disabled) return
+    const next = efforts[efforts.findIndex(option => option.reasoningEffort === effort) + delta]
+    if (next) void configure({effort: next.reasoningEffort})
+  }
+  // The nested menu gets Escape before the parent flyout's document listener.
+  onMount(() => {
+    function escape(e: KeyboardEvent) {
+      if (!access || e.isComposing || e.key !== 'Escape') return
+      e.preventDefault()
+      e.stopPropagation()
+      access = false
+      hovered = undefined
+      document.getElementById(id+'-access')?.focus()
+    }
+    window.addEventListener('keydown', escape, true)
+    return () => window.removeEventListener('keydown', escape, true)
+  })
   function keys(e:KeyboardEvent) {
-    if (e.isComposing || e.altKey || e.metaKey) return
-    if (e.ctrlKey && /^[1-9]$/.test(e.key)) {
-      select(filtered[Number(e.key)-1])
-    } else if (e.ctrlKey) return
+    if (e.isComposing || e.altKey || e.defaultPrevented) return
+    if ((e.ctrlKey || e.metaKey) && /^[1-9]$/.test(e.key)) {
+      void select(filtered[Number(e.key)-1])
+    } else if (e.ctrlKey || e.metaKey) return
     else if (e.target instanceof HTMLInputElement) {
       const n = filtered.length
-      if (!n) return
-      if (e.key==='ArrowDown') highlight((active+1)%n)
-      else if (e.key==='ArrowUp') highlight(active <= 0 ? n-1 : active-1)
-      else if (e.key==='Enter') select(filtered[Math.max(0,active)])
-      else return
-    } else if (e.target instanceof HTMLButtonElement && ['ArrowDown','ArrowUp','ArrowLeft','ArrowRight','Home','End'].includes(e.key)) {
-      const group = e.target.closest('[role=listbox]')
+      if (e.key==='ArrowDown' && n) highlight((active+1)%n)
+      else if (e.key==='ArrowUp' && n) highlight(active <= 0 ? n-1 : active-1)
+      else if (e.key==='Enter' && !e.repeat) void select(filtered[Math.max(0,active)])
+      else if (e.key==='ArrowRight' && !e.shiftKey && e.target.selectionStart === query.length) {
+        if (filtered[active]) void select(filtered[active])
+        else void focusChecked('-effort')
+      } else return
+    } else if (e.target instanceof HTMLButtonElement) {
+      const group = e.target.closest('[role=radiogroup],[role=menu]')
       if (!group) return
       const options = [...group.querySelectorAll<HTMLButtonElement>('button:enabled')]
-      const step = ['ArrowUp','ArrowLeft'].includes(e.key) ? -1 : 1
-      const index = e.key==='Home' ? 0 : e.key==='End' ? options.length-1 : (options.indexOf(e.target)+step+options.length)%options.length
-      options[index]?.focus()
+      const current = options.indexOf(e.target)
+      if (e.key === 'ArrowLeft' && group.id === id+'-effort') search?.focus()
+      else if (['ArrowDown','ArrowUp','ArrowLeft','ArrowRight','Home','End'].includes(e.key)) {
+        const step = ['ArrowUp','ArrowLeft'].includes(e.key) ? -1 : 1
+        const index = e.key==='Home' ? 0 : e.key==='End' ? options.length-1 : current+step
+        options[index]?.focus()
+      } else if (group.id === id+'-effort' && /^[a-z]$/i.test(e.key)) {
+        const rows = [...options.slice(current+1), ...options.slice(0,current+1)]
+        rows.find(row => row.textContent?.trim().toLowerCase().startsWith(e.key.toLowerCase()))?.focus()
+      } else return
     } else return
     e.stopPropagation()
     e.preventDefault()
@@ -109,139 +139,154 @@
   </svg>
 {/snippet}
 
-<button type="button" class="trigger z-flex" bind:this={anchor} aria-label="Model" aria-expanded={open}
-  aria-describedby={id+'-summary'} title={[title,effort,thread.plan?'Plan':'Build',permission].filter(Boolean).join(' · ')}
-  disabled={disabled || locked && !open} onclick={()=>open ? open=false : expand()}
+{#snippet permissions()}
+  <div class="permissions">
+    <strong>Permissions</strong>
+    <div class="segments" id={id+'-permissions'} role="menu" aria-label="Permissions" aria-orientation="horizontal">
+      {#each choices as choice}
+        {const Icon = $derived(icons[choice.value])}
+        <button role="menuitemradio" aria-label={choice.label} aria-checked={selected.value===choice.value}
+          title={choice.detail} disabled={choice.disabled || taskLocked}
+          onpointerenter={()=>hovered=choice.value} onpointerleave={()=>hovered=undefined}
+          onfocus={()=>hovered=choice.value} onblur={()=>hovered=undefined}
+          onclick={()=>{
+            if (choice.value!==selected.value) void configure({permission:choice.value})
+            if (menu==='chip') close()
+            else { access=false; hovered=undefined; document.getElementById(id+'-access')?.focus() }
+          }}>
+          <Icon size={14}/>
+        </button>
+      {/each}
+    </div>
+    <div aria-live="polite"><span class={{current:shown.value===selected.value}}>{shown.label}</span><small>{shown.detail}</small></div>
+  </div>
+{/snippet}
+
+<button class="trigger" bind:this={anchor} aria-label={summary} aria-expanded={menu==='model'}
+  aria-haspopup="dialog" title={summary+' (Ctrl+Shift+M)'} data-chat-provider-model-picker="true"
+  disabled={disabled || locked && !menu} onclick={()=>expand()}
   onkeydown={e=>{if (e.key==='ArrowDown'||e.key==='ArrowUp') { e.preventDefault(); expand() }}}>
   {@render openAI(16)}<span class="z-clip">{title}</span>
-  {#if effort}<span class="effort">{effort}</span>{/if}
-  {#if thread.plan}<span class="plan">Plan</span>{/if}
-  <span class="summary z-clip">{permission}</span>
-  <ChevronDown size={13}/>
+  {#if effort}<span class="effort">{effortLabel(effort)}</span>{/if}
+  {#if serviceTier!==standardTier}<Zap size={12} fill="currentColor"/>{/if}
 </button>
-<span hidden id={id+'-summary'}>{title} {effort} {thread.plan?'Plan':'Build'} {permission}</span>
-{#if open && anchor && !disabled}
-  <Flyout {anchor} label="Model and task settings" form flush width={610} close={()=>open=false}>
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions (Delegate navigation from the search field and listbox buttons.) -->
-    <div class={['settings',{access}]} style:--rows={rows} role="group" aria-label="Configuration" onkeydown={keys}>
-      <div class="rail">
-        <button aria-label="Favorite models" title="Favorite models" aria-pressed={favoritesOnly} onclick={()=>filterModels(true)}>
-          <Star size={18} fill="currentColor"/>
-        </button>
-        <button aria-label="All models" title="All models" aria-pressed={!favoritesOnly} onclick={()=>filterModels(false)}>
-          {@render openAI(19)}
-        </button>
-        <button aria-label={favoriteAction} title={favoriteAction} disabled={!model} onclick={toggleFavorite}>
-          {#if favorite}<Minus size={18}/>{:else}<Plus size={18}/>{/if}
-        </button>
-      </div>
-      <div class="models">
-        <label class="z-flex">
-          <Search size={16}/>
-          <input data-focus role="combobox" aria-label="Search models" placeholder="Search models…" autocomplete="off" spellcheck="false"
-            aria-expanded="true" aria-controls={id} aria-activedescendant={active>=0 && filtered[active] ? id+'-'+active : undefined}
-            value={query} oninput={e=>{query=e.currentTarget.value;highlight(filtered.length ? 0 : -1)}}/>
-        </label>
-        <div class="options" role="listbox" aria-label="Models" {id}>
-          {#each filtered as m,i (m.model)}
-            <button role="option" aria-selected={m.model===model?.model} aria-label={m.displayName||m.model}
-              id={id+'-'+i} title={m.model} tabindex="-1" class={{active:i===active}}
-              onpointermove={()=>active=i} onmousedown={e=>e.preventDefault()} onclick={()=>select(m)}>
-              {@render openAI(16)}<span class="z-clip">{m.displayName||m.model}</span>
-              {#if m.model===model?.model}<Check size={14}/>{/if}
-              {#if i<9}<kbd>Ctrl+{i+1}</kbd>{/if}
-            </button>
-          {:else}
-            <p>{!models.length?'Connect Codex to load models':favoritesOnly && !query?'Use + to add the current model to favorites.':'No matching models'}</p>
-          {/each}
-        </div>
-      </div>
-      <div class="side">
-        <header class="z-flex">{access?'Permissions':'Reasoning'}{#if !access}<span class="z-clip">{title}</span>{/if}</header>
-        {#if access}
-          <div class="options" role="listbox" aria-label="Permissions" id={id+'-permissions'}>
-            {#each choices as choice,i}
-              <button role="option" aria-selected={permissionMode(thread)===choice.value} aria-label={choice.label}
-                aria-describedby={id+'-access-'+i} disabled={choice.disabled || taskLocked}
-                onclick={()=>{
-                  if (choice.value!==permissionMode(thread)) void configure({permission:choice.value})
-                  access=false
-                  document.getElementById(id+'-access')?.focus()
-                }}>
-                <span class="z-fill">{choice.label}<small id={id+'-access-'+i}>{choice.detail}</small></span>
-                {#if permissionMode(thread)===choice.value}<Check size={15}/>{/if}
-              </button>
-            {/each}
-          </div>
-        {:else}
-          <div class="options" role="listbox" aria-label="Reasoning effort">
-            {#each efforts as option}
-              <button role="option" aria-label={option.reasoningEffort} aria-selected={effort===option.reasoningEffort}
-                title={option.description} onclick={()=>{if (option.reasoningEffort!==effort) void configure({effort:option.reasoningEffort})}}>
-                <span class="effort z-fill">{option.reasoningEffort}</span>
-                {#if option.reasoningEffort===model?.defaultReasoningEffort}<small>Default</small>{/if}
-                {#if effort===option.reasoningEffort}<Check size={15}/>{/if}
+{#if selected.value!==defaultMode}
+  <button class="trigger chip" bind:this={chip} aria-expanded={menu==='chip'} aria-label={'Permissions: '+selected.label}
+    title={'Permissions: '+selected.label+'. '+selected.detail} disabled={disabled || taskLocked}
+    onclick={()=>menu==='chip'?close():expand('permissions')}>
+    <ModeIcon size={16}/><span>{selected.label}</span>
+  </button>
+{/if}
+{#if menu==='chip' && chip}
+  <Flyout anchor={chip} label="Permissions" form flush width={290} {close}>
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div role="group" onkeydown={keys}>{@render permissions()}</div>
+  </Flyout>
+{:else if menu==='model' && anchor && !disabled}
+  <Flyout {anchor} label="Choose model" form flush width={554} {close}>
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div class="settings" data-model-picker-content="true" role="group" aria-label="Configuration" onkeydown={keys}>
+      <div class="columns">
+        <div class="models">
+          <label>
+            <Search size={16}/>
+            <input bind:this={search} data-focus role="combobox" aria-label="Search models" placeholder="Search models..." autocomplete="off" spellcheck="false"
+              aria-expanded="true" aria-controls={id} aria-activedescendant={active>=0 && filtered[active] ? id+'-'+active : undefined}
+              value={query} oninput={e=>{query=e.currentTarget.value;highlight(filtered.length ? 0 : -1)}}/>
+          </label>
+          <div class="options" role="listbox" aria-label="Models" {id}>
+            {#each filtered as m,i (m.model)}
+              <button role="option" aria-selected={m.model===model?.model} aria-label={m.displayName||m.model}
+                id={id+'-'+i} title={m.model} tabindex="-1" class={{active:i===active}}
+                onpointermove={()=>active=i} onmousedown={e=>e.preventDefault()} onclick={()=>select(m)}>
+                {@render openAI(16)}<span class="z-clip">{m.displayName||m.model}</span>
+                {#if m.model===model?.model}<Check size={14}/>{/if}
+                {#if i<9}<kbd>Ctrl+{i+1}</kbd>{/if}
               </button>
             {:else}
-              <p>{model?'Uses model defaults':'Select a model'}</p>
+              <p>No models found</p>
+            {/each}
+          </div>
+        </div>
+        <div class="side">
+          <header>Effort<span class="z-clip">{title}</span></header>
+          <div class="options" role="radiogroup" aria-label="Reasoning effort" id={id+'-effort'}>
+            {#each efforts as option, i}
+              <button role="radio" aria-label={effortLabel(option.reasoningEffort)} aria-checked={effort===option.reasoningEffort}
+                tabindex={effort===option.reasoningEffort || (!effort && !i) ? 0 : -1}
+                title={option.description} onclick={()=>{if (option.reasoningEffort!==effort) void configure({effort:option.reasoningEffort})}}>
+                <span class="z-fill">{effortLabel(option.reasoningEffort)}</span>
+                {#if effort===option.reasoningEffort}<Check size={14}/>
+                {:else if option.reasoningEffort===model?.defaultReasoningEffort}<small>Default</small>{/if}
+              </button>
+            {:else}
+              <p>No effort levels</p>
+            {/each}
+          </div>
+        </div>
+      </div>
+      <footer>
+        {#if speeds.length>1 || serviceTier!==standardTier}
+          <div class="segments" role="radiogroup" aria-label="Speed">
+            {#each speeds as speed}
+              <button role="radio" aria-checked={speed.value===serviceTier} title={speed.detail}
+                onclick={()=>{if(speed.value!==serviceTier)void configure({serviceTier:speed.value})}}>
+                {#if speed.value!==standardTier}<Zap size={12} fill="currentColor"/>{/if}{speed.label}
+              </button>
             {/each}
           </div>
         {/if}
-      </div>
-      <footer class="z-flex">
-        <div class="modes z-flex" role="listbox" aria-label="Task mode" aria-orientation="horizontal">
-          {#each ['Build','Plan'] as label}
-            {const plan = $derived(label==='Plan')}
-            <button role="option" aria-selected={!!thread.plan===plan} disabled={taskLocked || (plan && !identity?.planAvailable)}
-              title={plan ? identity?.planAvailable ? 'Propose steps before implementation' : 'Plan mode is unavailable' : 'Work on your request with the selected permissions'}
-              onclick={()=>{if (plan!==!!thread.plan) void configure({plan})}}>{label}</button>
-          {/each}
-        </div>
-        <button class="scope" aria-label="Permission scope" aria-expanded={access} id={id+'-access'}
-          title={permissionLock || (taskLocked?'Permissions are locked for this task':'Permissions for this task')}
-          disabled={taskLocked} onclick={togglePermissions}>
-          <ShieldCheck size={15}/>{permission}<ChevronDown size={13}/>
+        <button class="scope" aria-label={'Permissions: '+selected.label} aria-expanded={access} id={id+'-access'}
+          disabled={taskLocked} onclick={()=>{access=!access;if(access)void focusChecked('-permissions')}}>
+          <ModeIcon size={14}/>{selected.label}<ChevronUp size={12}/>
         </button>
       </footer>
+      {#if access}
+        <div class="nested">{@render permissions()}</div>
+      {/if}
     </div>
   </Flyout>
 {/if}
 
 <style>
-  button {display:flex;align-items:center;gap:8px;border-radius:6px;padding:6px 9px;font-weight:500;min-width:0}
-  button:enabled:is(:hover,[aria-expanded=true],.active) {background:var(--hover);color:var(--text)}
-  button:focus-visible {outline-offset:-2px}
-  .trigger {max-width:100%;gap:6px;padding:5px 7px;white-space:nowrap;font-size:13px}
-  .trigger .effort,.scope,kbd,small,header,label,p,.models button :global(svg:first-child) {color:var(--muted)}
-  .plan {color:var(--accent)}
-  .effort {text-transform:capitalize}
-  .summary {color:var(--muted);padding-left:8px;border-left:1px solid var(--edge);margin-left:2px}
-  .settings {display:grid;grid-template-columns:46px minmax(0,1fr) 207px;grid-template-rows:minmax(0,1fr) auto;height:min(110px + var(--rows)*35px,var(--available,62dvh));font-size:14px;font-weight:400}
-  .settings.access {grid-template-columns:46px minmax(0,1fr) 280px;height:min(448px,var(--available,62dvh))}
-  .rail {display:flex;flex-direction:column;align-items:center;gap:3px;padding:5px 0;border-right:1px solid var(--line)}
-  .rail button {position:relative;width:36px;min-height:34px;justify-content:center;color:var(--muted)}
-  .rail button:last-child {margin-top:auto}
-  .rail button[aria-pressed=true] {color:var(--text)}
-  .rail button[aria-pressed=true]::after {content:'';position:absolute;right:-2px;top:7px;bottom:7px;width:3px;background:var(--action);border-radius:2px}
-  .models,.side {min-height:0;display:flex;flex-direction:column;padding-inline:9px}
-  .side {border-left:1px solid var(--line)}
-  header,label {flex:none;height:43px;margin:0 5px;border-bottom:1px solid var(--line)}
-  header span {margin-left:auto;font-size:12px}
-  label:focus-within {border-color:var(--accent)}
-  input {flex:1;min-width:0;outline:none;background:none;border:0;padding:0;color:var(--text)}
-  input::placeholder {color:var(--muted)}
-  .options {padding-block:7px;overflow:auto;overscroll-behavior:none;scroll-padding-block:7px}
-  .options button {width:100%;min-height:35px;text-align:left}
-  .options button[aria-selected=true] {font-weight:600}
-  kbd,.scope {margin-left:auto}
-  small,p {font-size:12px;font-weight:400}
-  p {margin:8px}
-  .access small {display:block;margin-top:2px;line-height:1.4}
-  footer {grid-column:1/-1;border-top:1px solid var(--line);padding:8px 12px;font-size:13px}
-  .modes {padding:2px;gap:1px;background:var(--hover);border-radius:7px}
-  .modes button {padding:4px 10px;color:var(--muted)}
-  .modes [aria-selected=true] {background:color-mix(in srgb,var(--raised) 93%,var(--text));color:var(--text);box-shadow:var(--lift)}
-  .scope[aria-expanded=false] :global(svg:last-child) {transform:rotate(180deg)}
-  @container (max-width:580px) { .summary {display:none} }
-  @container (max-width:380px) { .trigger .effort {display:none} }
+  button,label,header,footer,.segments { display:flex; align-items:center; gap:8px; min-width:0 }
+  button { border-radius:4px; font-weight:400 }
+  button:enabled:is(:hover,[aria-expanded=true],.active,:focus-visible) { background:color-mix(in srgb,var(--text) 9%,transparent);color:var(--text) }
+  button:focus-visible { outline-offset:-2px }
+  button :global(svg) { flex:none }
+  .trigger { min-width:52px; height:28px; gap:6px; padding:0 8px; border:1px solid transparent; border-radius:var(--control-radius,8px); white-space:nowrap; font-size:14px; font-weight:500; color:color-mix(in srgb,var(--text) 80%,transparent) }
+  .trigger .effort,.scope,kbd,small,header,label,p,.options button :global(svg:first-child),.permissions { color:var(--muted) }
+  .effort { margin-left:-2px }
+  .trigger:is(:hover,[aria-expanded=true]) .effort,.current { color:var(--text) }
+  .chip { padding-left:6px; flex:none; min-width:auto }
+  .settings { display:flex; flex-direction:column; position:relative; max-height:var(--available,90dvh); font-size:14px; line-height:20px; background:color-mix(in srgb,var(--panel) 40%,transparent) }
+  .columns { display:grid; grid-template-columns:minmax(0,1fr) 192px; height:346px; min-height:0 }
+  .models,.side { display:flex; flex-direction:column; min-height:0; min-width:0 }
+  .side { border-left:1px solid var(--line) }
+  header,label { flex:none; height:33px; margin:9px 12px 1px; border-bottom:1px solid var(--line); padding-bottom:6px }
+  header span,kbd,.scope { margin-left:auto }
+  input { flex:1; min-width:0; outline:none; background:none; border:0; padding:0; color:var(--text); font:inherit }
+  input::placeholder { color:var(--muted) }
+  .options { display:flex; flex-direction:column; gap:2px; padding:10px 8px 6px; overflow:auto; overscroll-behavior:contain }
+  .options button,p { flex:none; height:32px; text-align:start; padding:0 8px; margin:0 }
+  kbd,small,.scope,.permissions,footer { font-size:12px; line-height:16px }
+  footer { flex:none; flex-wrap:wrap; border-top:1px solid var(--line); padding:8px 12px }
+  .scope { border-radius:6px; padding:0 8px; height:28px; gap:6px }
+  .segments { border-radius:8px; padding:2px; gap:0; background:color-mix(in srgb,var(--input,var(--edge)) 40%,transparent) }
+  .segments button { padding:0 8px; height:24px; border-radius:0; justify-content:center; gap:4px; color:var(--muted) }
+  .segments button:first-child { border-radius:6px 0 0 6px }
+  .segments button:last-child { border-radius:0 6px 6px 0 }
+  .segments [aria-checked=true] { background:color-mix(in srgb,var(--input,var(--edge)) 72%,transparent); color:var(--text) }
+  .nested { position:absolute; bottom:46px; right:12px; background:var(--raised); border-radius:10px; border:1px solid var(--line); box-shadow:0 8px 24px #0002; max-width:calc(100% - 24px); max-height:calc(100% - 46px); overflow:auto }
+  .permissions { width:288px; max-width:100%; display:grid; gap:6px; padding:6px 8px }
+  .permissions strong { font-weight:500 }
+  .permissions button { flex:1 }
+  .permissions span { font-size:14px; line-height:20px }
+  .permissions small { display:block; margin-top:2px; min-height:32px }
+  @container (width < 500px) { .chip span { display:none } }
+  @container (width < 300px) { .trigger .effort { display:none } }
+  @media (width < 640px) {
+    .columns { grid-template-columns:1fr; grid-template-rows:minmax(0,224px) minmax(0,256px); height:480px }
+    .side { border-left:0; border-top:1px solid var(--line) }
+  }
 </style>

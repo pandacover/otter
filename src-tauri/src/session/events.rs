@@ -11,7 +11,7 @@ pub(super) fn outcome(turn: &Value) -> &'static str {
         Some("completed") => "completed",
         Some("interrupted") => "stopped",
         Some("failed") => "failed",
-        _ => "needsReview",
+        _ => "partial",
     }
 }
 
@@ -114,15 +114,6 @@ fn register_agent(agents: &mut HashMap<String, Value>, child: &Value) {
 }
 
 impl Engine {
-    fn observe_workspace(&self, run: &Run, lease: &crate::lease::Lease, item: &Value, done: bool) {
-        if matches!(
-            item["type"].as_str(),
-            Some("fileChange" | "commandExecution")
-        ) {
-            lease.observe(item, done);
-            self.writer_activity(&run.thread, lease);
-        }
-    }
     async fn expire_child(&self, r: &mut Run, native: &str) -> R<()> {
         let mut tokens = Vec::new();
         r.requests.retain(|token, req| {
@@ -193,7 +184,7 @@ impl Engine {
             return Ok(());
         }
         let status = outcome(&turn_data);
-        let error = if status == "needsReview" {
+        let error = if status == "partial" {
             Some(
                 "Codex went idle without a confirmed outcome. Inspect changes before continuing."
                     .into(),
@@ -226,19 +217,6 @@ impl Engine {
             .get(&token)
             .ok_or("This request expired or has already been answered.")?;
         let result = answer_value(&pending.public, &p)?;
-        // A second writer can arrive while a permission prompt is open.
-        let method = pending.public["method"].as_str().unwrap_or_default();
-        if method.ends_with("/requestApproval")
-            && !matches!(p["decision"].as_str(), Some("decline" | "cancel"))
-        {
-            if let Some(reason) = r
-                ._lease
-                .as_ref()
-                .and_then(|lease| lease.approval_conflict(method, &pending.public["params"]))
-            {
-                return Err(reason);
-            }
-        }
         let g = r.generation;
         let (key, run, decision) = (token.clone(), r.id.clone(), key(&p, "decision")?);
         self.db(move |s| {
@@ -291,15 +269,7 @@ impl Engine {
                 params["proposedChanges"] = item["text"].clone();
             }
         }
-        let conflict = r._lease.as_ref().and_then(|lease| {
-            method
-                .ends_with("/requestApproval")
-                .then(|| lease.approval_conflict(method, &params))
-                .flatten()
-        });
-        let Some((options, blocked)) =
-            choices::decisions(method, &mut params, r.read_only || conflict.is_some())
-        else {
+        let Some((options, blocked)) = choices::decisions(method, &mut params, r.read_only) else {
             self.client
                 .respond(g, wire, Err("Unsupported request.".into()))
                 .await?;
@@ -309,7 +279,6 @@ impl Engine {
         if r.requests.values().any(|p| p.wire == wire) {
             return Ok(());
         }
-        let blocked = conflict.or(blocked);
         let token = uid();
         let agent = agent.map(|a| json!({"id":a["id"],"name":a["name"],"cwd":a["cwd"]}));
         let public = json!({"requestId":token,"threadId":r.thread,"method":method,"params":params,"decisions":options,"agent":agent,"blockedReason":blocked});
@@ -350,10 +319,6 @@ impl Engine {
                 params,
             } => (generation, method, id, params),
             Event::Closed { generation, reason } => {
-                self.bindings
-                    .lock()
-                    .await
-                    .retain(|_, b| !b.belongs_to(generation));
                 if self
                     .generation
                     .compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire)
@@ -369,7 +334,7 @@ impl Engine {
                 {
                     let (t, id, error) = (r.thread.clone(), r.id.clone(), reason.clone());
                     tauri::async_runtime::spawn(async move {
-                        if let Err(err) = self.finish(&t, &id, "needsReview", Some(error)).await {
+                        if let Err(err) = self.finish(&t, &id, "partial", Some(error)).await {
                             self.error(&t, err)
                         }
                     });
@@ -433,22 +398,6 @@ impl Engine {
         };
         if r.native != native && wire.is_none() && method != "serverRequest/resolved" {
             if matches!(method.as_str(), "item/started" | "item/completed")
-                && r.agents
-                    .get(native)
-                    .is_some_and(|a| a["turnId"].is_null() || a["turnId"] == p["turnId"])
-            {
-                if let Some(lease) = &r._lease {
-                    self.observe_workspace(r, lease, &p["item"], method == "item/completed");
-                }
-                if let (Some(tools), Some(turn)) = (&mut r.native_tools, p["turnId"].as_str()) {
-                    tools.observe(
-                        &p["item"],
-                        method == "item/completed",
-                        Some((native.to_owned(), turn.to_owned())),
-                    );
-                }
-            }
-            if matches!(method.as_str(), "item/started" | "item/completed")
                 && p["item"]["type"] == "fileChange"
             {
                 // Hold only the pending patch for the matching child approval. Never
@@ -496,11 +445,6 @@ impl Engine {
         }
         let (t, run) = (r.thread.clone(), r.id.clone());
         if let Some(wire) = wire {
-            if method == "item/tool/call" {
-                let invocation = native_tools::admit(r, &p);
-                drop(live);
-                return self.host_tool(g, wire, p, invocation).await;
-            }
             return self.approval(r, wire, &method, p).await;
         }
         if method == "serverRequest/resolved" {
@@ -547,6 +491,9 @@ impl Engine {
             return Ok(());
         }
         if method == "thread/goal/updated" || method == "thread/goal/cleared" {
+            if r.activating_goal && (p["goal"].is_null() || p["goal"]["status"] == "paused") {
+                return Ok(());
+            }
             self.patch(&t, json!({"goal":p["goal"]})).await?;
             if r.goal && p["goal"]["status"] != "active" {
                 r.goal = false;
@@ -585,9 +532,6 @@ impl Engine {
                 if r.goal && status == "completed" && !r.stopping {
                     r.turn = None;
                     r.items.clear();
-                    if let Some(tools) = &mut r.native_tools {
-                        tools.clear_pending();
-                    }
                     return Ok(());
                 }
                 r.terminal = true;
@@ -621,12 +565,6 @@ impl Engine {
             }
             "item/started" | "item/completed" => {
                 let done = method == "item/completed";
-                if let Some(lease) = &r._lease {
-                    self.observe_workspace(r, lease, &p["item"], done);
-                }
-                if let Some(tools) = &mut r.native_tools {
-                    tools.observe(&p["item"], done, None);
-                }
                 if p["item"]["type"] == "subAgentActivity" {
                     let item = &p["item"];
                     register_agent(

@@ -190,34 +190,6 @@ fn stage(
     (out.len() <= MAX_OUTPUT).then_some(out)
 }
 
-/// The index stat block is useful only when the stage list still agrees
-/// with the Git state already collected for this exact checkout.
-#[cfg(windows)]
-pub(super) fn cold_index(
-    root: &Path,
-    state: &State,
-    entry: impl FnMut(&str, &str, &[u8], u16),
-) -> Option<Vec<u8>> {
-    let meta = root.join(".git");
-    if !meta.symlink_metadata().ok()?.is_dir()
-        || canonical(&meta).ok()? != meta
-        || !matches!(state.head.len(), 40 | 64)
-    {
-        return None;
-    }
-    let index = small_file(&meta.join("index"), MAX_OUTPUT)?;
-    if !index.starts_with(b"DIRC\0\0\0\x02") {
-        return None;
-    }
-    let entries = stage(&index, state.head.len() / 2, entry)?;
-    (hash(entries) == state.index).then_some(index)
-}
-
-#[cfg(windows)]
-pub(super) fn same_index(root: &Path, expected: &[u8]) -> bool {
-    small_file(&root.join(".git/index"), MAX_OUTPUT).as_deref() == Some(expected)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

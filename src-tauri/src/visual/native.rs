@@ -9,7 +9,10 @@ use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
-    platform::{run_return::EventLoopExtRunReturn, windows::EventLoopBuilderExtWindows},
+    platform::{
+        run_return::EventLoopExtRunReturn,
+        windows::{EventLoopBuilderExtWindows, WindowBuilderExtWindows, WindowExtWindows},
+    },
     window::WindowBuilder,
 };
 use webview2_com::{
@@ -28,7 +31,14 @@ use wry::{
 pub enum Command {
     Close,
     Focus,
-    Resize(u32, u32),
+    Place {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        zoom: f64,
+    },
+    Hide,
     Reload,
     Loaded(bool),
     Pick,
@@ -139,7 +149,7 @@ pub fn run(
     profile: &Path,
     page: Page,
     size: (u32, u32),
-    visible: bool,
+    parent: Option<isize>,
     register: impl FnOnce(Proxy) -> bool,
     emit: impl Fn(Value),
 ) -> Result<()> {
@@ -158,12 +168,43 @@ pub fn run(
         "{}  —  Zero preview",
         origin.as_deref().unwrap_or("Offline visual")
     );
+    // The test host stays hidden. Production receives only the trusted main window handle.
+    let host = if parent.is_none() {
+        Some(
+            WindowBuilder::new()
+                .with_visible(false)
+                .with_focused(false)
+                .build(&events)?,
+        )
+    } else {
+        None
+    };
+    let parent = parent.or_else(|| host.as_ref().map(|w| w.hwnd())).unwrap();
     let window = WindowBuilder::new()
+        .with_parent_window(parent)
+        .with_resizable(false)
         .with_title(title)
         .with_visible(false)
         .with_focused(false)
         .with_inner_size(LogicalSize::new(size.0, size.1))
         .build(&events)?;
+    // A child HWND needs the entire client rectangle for device emulation.
+    // Tao keeps a sizing frame on Windows even without a title bar.
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongW, SetWindowLongW, GWL_EXSTYLE, GWL_STYLE, WS_CAPTION, WS_EX_WINDOWEDGE,
+            WS_THICKFRAME,
+        };
+        let handle = window.hwnd() as _;
+        let style = GetWindowLongW(handle, GWL_STYLE);
+        let ex = GetWindowLongW(handle, GWL_EXSTYLE);
+        SetWindowLongW(handle, GWL_EXSTYLE, ex & !(WS_EX_WINDOWEDGE as i32));
+        SetWindowLongW(
+            handle,
+            GWL_STYLE,
+            style & !((WS_THICKFRAME | WS_CAPTION) as i32),
+        );
+    }
     let mut context = WebContext::new(Some(profile.to_owned()));
     let blocked = proxy.clone();
     // NavigateToString is surfaced as a data: URL by WebView2. Only the
@@ -228,13 +269,11 @@ pub fn run(
         Page::InteractiveFixture(html) => view.load_html(&html)?,
     }
     let focus = || {
-        if visible {
-            window.set_minimized(false);
-            window.set_focus();
+        if host.is_none() {
             let _ = view.focus();
         }
     };
-    window.set_visible(visible);
+
     let mut generation = 0;
     let mut pending = false;
     let mut deadline = None;
@@ -256,14 +295,11 @@ pub fn run(
                 *flow = ControlFlow::Exit;
                 return;
             }
-            Event::WindowEvent {
-                event: WindowEvent::Resized(size),
-                ..
-            } if size.width > 0 && size.height > 0 => {
-                let size = size.to_logical::<u32>(window.scale_factor());
-                emit(json!({"kind":"resize","width":size.width,"height":size.height}));
+            Event::WindowEvent { event:WindowEvent::Destroyed, .. } => {
+                *flow = ControlFlow::Exit;
+                return;
             }
-            Event::UserEvent(Command::Loaded(true)) => emit(json!({"kind":"ready"})),
+            Event::UserEvent(Command::Loaded(true)) => emit(json!({"kind":"ready","scale":window.scale_factor()})),
             Event::UserEvent(Command::Loaded(false)) => {
                 emit(json!({"kind":"loadFailed","message":"Page unavailable. Check the address and make sure the server is running."}));
             }
@@ -273,9 +309,17 @@ pub fn run(
                 }
             }
             Event::UserEvent(Command::Focus) => focus(),
-            Event::UserEvent(Command::Resize(w, h)) => {
-                window.set_maximized(false);
-                window.set_inner_size(LogicalSize::new(w, h));
+            Event::UserEvent(Command::Hide) => {
+                // Keep Tao from reapplying top-level frame styles on visibility changes.
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(window.hwnd() as _,windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE); }
+            }
+            Event::UserEvent(Command::Place{x,y,width,height,zoom}) => {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos,SWP_NOACTIVATE,SWP_SHOWWINDOW,SWP_FRAMECHANGED};
+                let _ = view.zoom(zoom);
+                // Device pixels, relative to the main client area. Keep focus in the address bar.
+                unsafe {
+                    SetWindowPos(window.hwnd() as _, std::ptr::null_mut(), x, y, width, height, SWP_NOACTIVATE|SWP_SHOWWINDOW|SWP_FRAMECHANGED);
+                }
             }
             Event::UserEvent(Command::Blocked) => {
                 if last_warning.is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(1))
@@ -384,7 +428,7 @@ mod tests {
                         Page::Answer(html)
                     },
                     (500, 400),
-                    false,
+                    None,
                     |proxy| send.send(proxy).is_ok(),
                     |event| {
                         let _ = notify.send(event);
@@ -393,8 +437,22 @@ mod tests {
                 .unwrap()
             });
             let proxy = recv.recv_timeout(Duration::from_secs(20)).unwrap();
-            while events.recv_timeout(Duration::from_secs(10)).unwrap()["kind"] != "ready" {}
-            proxy.send_event(Command::Resize(620, 400)).unwrap();
+            let scale = loop {
+                let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+                if event["kind"] == "ready" {
+                    break event["scale"].as_f64().unwrap();
+                }
+            };
+            proxy.send_event(Command::Hide).unwrap();
+            proxy
+                .send_event(Command::Place {
+                    x: 0,
+                    y: 0,
+                    width: (620.0 * scale).round() as i32,
+                    height: (400.0 * scale).round() as i32,
+                    zoom: 1.0,
+                })
+                .unwrap();
             let mut output = String::new();
             for _ in 0..20 {
                 thread::sleep(Duration::from_millis(100));

@@ -1,7 +1,5 @@
 <script lang="ts">
   import Picker from './Picker.svelte'
-  import Flyout from './Flyout.svelte'
-  import Gauge from 'lucide-svelte/icons/gauge'
   import ModelPicker from './composer/ModelPicker.svelte'
   import { convertFileSrc, isTauri } from '@tauri-apps/api/core'
   import Video from 'lucide-svelte/icons/video'
@@ -10,21 +8,22 @@
   import type { Identity, Message, Permission } from './session'
   import { onMount, tick, untrack } from 'svelte'
   import {
-    ArrowUp, Bookmark, FileText, Folder, GitBranch, Image, ListOrdered,
-    LoaderCircle, Plus, Monitor, Square, X,
+    Check, CornerUpRight, FileText, Folder, GitBranch, Image, ListPlus,
+    LoaderCircle, Monitor, Paperclip, X,
   } from 'lucide-svelte'
   import { call } from './bridge'
   import { draftPreview, isBusy, matchKey, reason, type Model, type Project, type Queued, type Thread } from './session'
   import Library from './composer/Library.svelte'
   import Modal from './Modal.svelte'
   import { SvelteMap } from 'svelte/reactivity'
-  import { Drafts, Draft } from './composer/drafts.svelte'
+  import { Drafts, Draft, maxAttachments, maxPromptLength } from './composer/drafts.svelte'
 
   interface Props {
     suggest?: boolean
     showPending?: (id:string, message?:Message)=>void
-    identity?: Pick<Identity, 'permissionBlocks' | 'policyKnown' | 'planAvailable'>
+    identity?: Pick<Identity, 'permissionBlocks'> & { permissionDefaults?: Record<string,Permission> }
     parentTitle?: string
+    followUpBehavior?: 'steer'|'queue'
     home?: boolean
     draftState?: (id:string, label:string)=>void
     projects?: Project[]
@@ -32,7 +31,6 @@
     branch?: string
     thread?: Thread
     models: Model[]
-    favoriteModels?: string[]
     queue: Queued[]
     notify: (s: string) => void
     refresh: () => void | Promise<void>
@@ -44,34 +42,47 @@
     sendKey: string
     stopKey: string
   }
-  let { thread, suggest, identity, parentTitle, home, draftState, showPending, projects = [], selectProject, branch, models, favoriteModels = $bindable([]), queue, notify, refresh, choose, ensure, accountReady, connect, sendKey, stopKey }: Props = $props()
+  let { thread, suggest, identity, followUpBehavior = 'steer', home, draftState, showPending, projects = [], selectProject, branch, models, queue, notify, refresh, choose, ensure, accountReady, connect, sendKey, stopKey }: Props = $props()
   const drafts = new Drafts((s) => notify(s))
-  const edits = new SvelteMap<string, {item:Queued, draft:Draft}>()
+  const edits = new SvelteMap<string, {item:Queued, draft:Draft, resume:boolean}>()
   const editing = $derived(thread && edits.get(thread.id))
   const draft = $derived(editing?.draft ?? drafts.get(thread))
-  function editQueued(item: Queued) {
+  function editQueued(item: Queued, resume: boolean) {
     if (!thread || thread.id!==item.threadId) return
     const editor = new Draft({...thread, id:'', draft:item.text, attachments:item.attachments}, notify)
-    edits.set(thread.id,{item, draft:editor})
-    library = undefined
+    edits.set(thread.id,{item, draft:editor, resume})
     void tick().then(focus)
+  }
+  async function finishEdit(edit: NonNullable<typeof editing>) {
+    const threadId = edit.item.threadId
+    edits.delete(threadId)
+    if (thread?.id === threadId) void tick().then(focus)
+    try {
+      if (edit.resume) await call('session','queue',{threadId, op:'resume'})
+    } catch (e) { notify(reason(e)) }
+    await refresh()
+  }
+  function cancelEdit() {
+    if (editing && !draft.sending) void finishEdit(editing)
   }
   const busy = $derived(!!thread && isBusy(thread.status))
   const stopping = $derived(draft.stopping || thread?.status === 'stopping')
-  const mode = $derived(draft.steering ? 'steer' : busy ? 'queue' : 'send')
-  const staleTurn = $derived(mode === 'steer' && (!busy || thread?.turnId !== draft.steering))
+  const steerTurn = $derived(thread?.status === 'running' ? thread.turnId ?? undefined : undefined)
+  const hasContent = $derived(!!draft.text.trim() || !!draft.attachments.length)
+  let modifier = $state(false)
+  const modKey = typeof navigator !== 'undefined' && navigator.platform?.includes('Mac') ? '⌘' : 'Ctrl'
+  const alternateKey = $derived(sendKey==='Enter' ? modKey+'+Enter' : modKey+'+Shift+Enter')
+  function delivery(alternate: boolean) {
+    if (!busy || editing) return 'send'
+    if (!steerTurn) return 'queue'
+    return (followUpBehavior === 'steer') !== alternate ? 'steer' : 'queue'
+  }
+  const action = $derived(delivery(modifier))
+  const label = $derived(editing ? 'Update queued message' : action==='queue' ? 'Queue message' : action==='steer' ? 'Steer message' : 'Submit message')
+  const tooltip = $derived(!steerTurn || editing ? label :
+    'Click to '+followUpBehavior+', '+modKey+'-click or '+alternateKey+' to '+delivery(true))
   const locked = $derived(draft.sending || draft.updating)
-  const permissionLock = $derived(thread?.permissionLocked ? 'Read only inherited from ' + (parentTitle || 'the parent task') + '.' : undefined)
-  const peers = $derived(thread?.writers ?? [])
-  let peerList = $state<{anchor:HTMLElement;threadId:string}>()
-  $effect(() => {
-    if (peerList && (!peers.length || peerList.threadId !== thread?.id)) peerList = undefined
-  })
-  const permissionProblem = $derived(thread && !editing && (
-    (permissionLock && !thread.readOnly ? permissionLock + ' Select Read only.' : '') ||
-    identity?.permissionBlocks?.[permissionMode(thread)] ||
-    (thread.plan && identity?.planAvailable === false ? 'Plan mode is unavailable. Refresh Codex or choose Build.' : '')
-  ))
+  const permissionProblem = $derived(thread && !editing && identity?.permissionBlocks?.[permissionMode(thread)])
   const settings = $derived(draft.selection ?? editing?.item ?? thread)
   const model = $derived(settings?.model ? models.find(m => m.model === settings?.model) : models.find(m => m.isDefault) ?? models[0])
   const speeds = $derived(speedOptions(model))
@@ -80,15 +91,17 @@
   const efforts = $derived(model?.supportedReasoningEfforts ?? [])
   const effort = $derived(settings?.effort || model?.defaultReasoningEffort || '')
   const selectedEffort = $derived(efforts.find(e => e.reasoningEffort === effort))
-  const problem = $derived(!accountReady || !thread || mode === 'steer' ? '' :
+  const problem = $derived(!accountReady || !thread ? '' :
     permissionProblem ? permissionProblem :
     !models.length ? 'No Codex models available.' :
     !model ? 'The saved model is unavailable. Choose another model.' :
     !speed ? 'The saved speed is unavailable. Choose a supported speed.' :
     effort && efforts.length && !selectedEffort ? 'Choose a supported reasoning effort.' : '')
-  const blocked = $derived(locked || !!draft.attaching || (!draft.text.trim() && !draft.attachments.length) || !!problem || staleTurn || stopping ||
+  const overLimit = $derived(draft.text.length > maxPromptLength)
+  const blocked = $derived(locked || !!draft.attaching || !hasContent || overLimit || stopping ||
     thread?.status === 'needsReview' || !!thread?.archived)
-  const label = $derived(editing ? 'Save queued message' : mode === 'steer' ? 'Steer current turn' : mode === 'queue' ? 'Queue message' : thread ? 'Send message' : 'Choose a workspace')
+  let picker = $state<ModelPicker>()
+  let library = $state<Library>()
   let input: HTMLTextAreaElement
   const suggestionId = $props.id()
   let projectPicker = $state<{expand:()=>void}>()
@@ -99,26 +112,30 @@
       draftState?.(thread.id, label || (draft.attaching ? 'Attaching files…' : draft.sending ? 'Sending…' : ''))
     }
   })
-  let library = $state<'stashes' | 'queue'>()
-  let libraryDraft = $state<Draft>()
   let preview = $state<{ path: string; content: Promise<{ data?: string; text?: string; video?: string }> }>()
 
   let playbackError = $state(false)
+  async function thumbnail(path: string) {
+    const { data } = await call<{data?:string}>('session','previewAttachment',{path})
+    return data && /^data:image\/(png|jpeg|webp|gif);base64,/.test(data) ? data : undefined
+  }
+
   function previewFile(path: string) {
     playbackError = false
     preview = { path, content: call('session', 'previewAttachment', { path }) }
   }
 
-  let libraryAnchor = $state<HTMLElement>()
   let foreground = $state(false)
   let composing = $state(false)
   onMount(() => {
     const update = () => foreground = document.hasFocus() && !document.hidden
     update()
+    window.addEventListener('keydown', shortcut, true)
     window.addEventListener('focus', update)
     window.addEventListener('blur', update)
     document.addEventListener('visibilitychange', update)
     return () => {
+      window.removeEventListener('keydown', shortcut, true)
       window.removeEventListener('focus', update)
       window.removeEventListener('blur', update)
       document.removeEventListener('visibilitychange', update)
@@ -126,8 +143,8 @@
   })
   const suggestionRun = $derived(suggest && foreground && accountReady && !problem && !locked &&
     !draft.pending && !draft.attaching && !draft.attachments.length && !queue.length &&
-    !editing && !library && !preview && !composing && !thread?.archived &&
-    thread?.status==='completed' && thread.turnId && thread.goal?.status!=='active'
+    !editing && !preview && !composing && !thread?.archived &&
+    thread?.status==='completed' && thread.turnId
       ? thread.runId : undefined)
   // Dependencies here are stable across unrelated snapshots and checkpoint saves.
   const requestedRun = $derived(!draft.text ? suggestionRun : undefined)
@@ -138,11 +155,11 @@
     let pending = false
     const payload = {threadId:target.id,runId}
     const timer = setTimeout(() => {
-      target.saveSuggestion('')
+      target.suggestion = ''
       target.suggestionRun = runId
       pending = true
       void call<string|null>('session','suggest',payload).then(text => {
-        if (pending && requestedRun===runId && draft===target && typeof text==='string') target.saveSuggestion(text)
+        if (pending && requestedRun===runId && draft===target && typeof text==='string') target.suggestion = text
       }).catch(() => {}).finally(() => pending = false)
     }, 320)
     return () => {
@@ -154,20 +171,13 @@
       }
     }
   })
-  const ghost = $derived(suggestionRun && draft.suggestionRun===suggestionRun &&
-    draft.suggestion.startsWith(draft.text) && draft.suggestion.length>draft.text.length ? draft.suggestion : '')
+  const ghost = $derived(requestedRun && draft.suggestionRun===requestedRun ? draft.suggestion : '')
   function acceptSuggestion() {
     if (!ghost) return
     const text = ghost
     draft.change(text)
     focus()
     void tick().then(() => input?.setSelectionRange(text.length,text.length))
-  }
-  function openLibrary(view: 'stashes' | 'queue', anchor: HTMLElement) {
-    if (library === view) { library = undefined; return }
-    libraryAnchor = anchor
-    libraryDraft = draft
-    library = view
   }
 
   export function focus() { input?.focus({ preventScroll: true }) }
@@ -185,8 +195,8 @@
     const target = drafts.get(saved)
     target.revision = saved.revision
     target.selection = undefined
-    target.saveSuggestion('')
-    target.steering = target.suggestionRun = target.error = ''
+    target.suggestion = ''
+    target.suggestionRun = target.error = ''
     target.text = saved.draft
     target.attachments = [...saved.attachments]
   }
@@ -207,6 +217,8 @@
   }
 
   async function files(target: Draft, paths: string[]) {
+    if (paths.length + target.attachments.length + target.attaching > maxAttachments)
+      return notify('Attach up to 100 files per message.')
     const failures: string[] = []
     for (const path of paths) {
       try { await target.add({ path }) }
@@ -241,7 +253,7 @@
     if (!items.length && !data.types?.includes('Files')) return
     event.preventDefault()
     const target = draft
-    if (items.length + target.attachments.length + target.attaching > 8) return notify('Attach up to eight files per message.')
+    if (items.length + target.attachments.length + target.attaching > maxAttachments) return notify('Attach up to 100 files per message.')
 
     if (event.isTrusted && isTauri() && (!items.length || items.some(f=>f.type!=='image/png'))) {
       target.attaching++
@@ -260,9 +272,13 @@
     if (!items.length) return notify('Could not read the clipboard. Use Attach files.')
     for (const item of items) {
       const video = isVideo(item.name)
-      if (!video && item.type!=='image/png') { notify('Paste a PNG or a video, or use Attach files.'); continue }
-      if (item.size > (video ? 16 : 8) * 1024 * 1024) {
-        notify(video ? 'Use Attach files for video clips over 16 MiB.' : 'Paste a PNG up to 8 MiB.')
+      // Native paths stream through Rust, byte-only clipboard items use data URLs.
+      if (!video && item.type !== 'image/png') {
+        notify('Use Attach files to select ' + item.name + ' from disk.')
+        continue
+      }
+      if (item.size > (video ? 32 : 10) * 1024 * 1024) {
+        notify(video ? 'Use Attach files for video clips over 32 MiB.' : 'Pasted image exceeds 10 MiB.')
         continue
       }
       try {
@@ -277,9 +293,9 @@
     }
   }
 
-  async function configure(options: {model?: string; effort?: string | null; serviceTier?: string; permission?: Permission; plan?: boolean}) {
+  async function configure(options: {model?: string; effort?: string | null; serviceTier?: string; permission?: Permission}) {
     const target = draft
-    if (!thread || thread.archived || locked || mode === 'steer') return
+    if (!thread || thread.archived || locked) return
     // Keep the speed bound to the model the user saw, including a previously
     // implicit default. A new model never inherits the old model's paid speed.
     const selection = 'model' in options || 'effort' in options || 'serviceTier' in options ? {
@@ -302,19 +318,36 @@
     finally { target.updating = false }
   }
 
-  export async function submit() {
+  async function goal(op:'set'|'resume'|'clear'|'pause'|'get', objective?:string, submitted=false) {
+    if (!thread || locked || editing || thread.archived) return
     const target = draft
-    if (blocked) return
+    if (submitted && target.attachments.length) return notify('Remove attachments before using /goal.')
+    if (!accountReady) return connect()
+    target.sending = true
+    try {
+      await target.writes.flush()
+      await call('session','goal',{threadId:target.id,op,objective})
+      if (submitted) {
+        target.change('',[])
+        await target.writes.flush()
+      }
+      await refresh()
+    } catch (e) { notify(reason(e)) }
+    finally { target.sending=false }
+  }
+  export async function submit(alternate = false) {
+    const target = draft
+    const mode = delivery(alternate)
+    if (blocked || (mode !== 'steer' && problem)) return
     if (editing && thread) {
-      const {item} = editing
+      const edit = editing
+      const {item} = edit
       target.sending = true
       try {
         await call('session','queue',{threadId:item.threadId, id:item.id, op:'replace',
           originalText:item.text, originalAttachments:[...item.attachments],
           text:target.text, attachments:[...target.attachments], model:model?.model, effort:effort||undefined, serviceTier})
-        edits.delete(item.threadId)
-        notify('Message updated. Resume the queue when ready.')
-        refresh()
+        await finishEdit(edit)
       } catch (e) { notify(reason(e)) }
       finally { target.sending = false }
       return
@@ -331,10 +364,17 @@
       finally { target.sending = false }
       return
     }
+    const command = /^\/goal(?:\s+([\s\S]*))?$/.exec(target.text.trim())
+    if (command && mode==='send') {
+      const arg = command[1]?.trim()
+      if (!arg) return goal('get',undefined,true)
+      if (arg==='clear'||arg==='resume'||arg==='pause') return goal(arg,undefined,true)
+      return goal('set',arg,true)
+    }
     const request = {
       operationId: crypto.randomUUID(), threadId: thread.id, mode,
       permission: permissionMode(thread), plan: !!thread.plan,
-      turnId: target.steering || undefined, text: target.text, attachments: [...target.attachments],
+      turnId: mode === 'steer' ? steerTurn : undefined, text: target.text, attachments: [...target.attachments],
       ...(mode === 'steer' ? {} : { model:model?.model, effort:effort || undefined, serviceTier }),
     }
     target.sending = true
@@ -350,7 +390,6 @@
         await target.writes.flush()
         await call('session', 'send', { ...request, revision: target.revision })
         if (request.mode !== 'steer') target.selection = undefined
-        target.steering = ''
         target.change(target.followup, [])
       } catch (e) {
         if (target.followup) target.change([target.text,target.followup].filter(Boolean).join('\n\n'))
@@ -384,19 +423,49 @@
     } catch (e) { notify(reason(e)) }
     finally { target.stopping = false }
   }
-  function keydown(event: KeyboardEvent) {
-    if (event.defaultPrevented || event.isComposing || composing) return
-    if (ghost && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) {
-      if ((event.key==='Tab' || event.key==='ArrowRight') &&
-          input.selectionStart===input.value.length && input.selectionEnd===input.value.length) {
-        event.preventDefault()
-        if (!event.repeat) acceptSuggestion()
-        return
-      }
-    }
-    if (!matchKey(event, sendKey)) return
+  function shortcut(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing || composing || preview || document.querySelector('dialog[open]')) return
+    const mod = event.ctrlKey || event.metaKey
+    modifier = mod
+    if (!mod || event.altKey) return
+    const key = event.key.toLowerCase()
+    if (event.target instanceof Element && event.target !== input &&
+        event.target.closest('input,textarea,[contenteditable=true]') &&
+        !(event.target.closest('[data-model-picker-content]') && event.shiftKey && ['m','a','e'].includes(key))) return
+    if (event.target instanceof Element && event.target.closest('[data-stash-drawer]') && key!=='s') return
+    let run: (() => unknown) | undefined
+    if (!event.shiftKey && key==='s' && thread) run = () => library?.stash()
+    else if (event.shiftKey && key==='m') run = () => picker?.expand()
+    else if (event.shiftKey && key==='a') run = () => picker?.expand('permissions')
+    else if (event.shiftKey && key==='e') run = () => picker?.expand('effort')
+    else if (event.shiftKey && (event.code==='Period'||event.code==='Comma'))
+      run = () => picker?.step(event.code==='Period' ? 1 : -1)
+    else if (event.key==='Enter' && queue.length && !editing && (event.shiftKey || event.target!==input || !hasContent) &&
+             !(event.target===input && hasContent && sendKey!=='Enter')) run = () => library?.sendNow()
+    if (!run) return
     event.preventDefault()
-    if (!event.repeat) void submit()
+    event.stopPropagation()
+    if (!event.repeat) void run()
+  }
+
+  function keydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing || composing || event.keyCode===229) return
+    const mod = event.ctrlKey || event.metaKey
+    let run: (() => unknown) | undefined
+    if (event.altKey && !mod && !event.shiftKey && event.key==='ArrowUp' && queue.length && !editing)
+      run = () => library?.edit(queue[queue.length-1])
+    else if (!event.altKey && !mod && !event.shiftKey && event.key==='Escape') {
+      if (ghost) run = () => draft.suggestion = ''
+      else if (editing) run = cancelEdit
+      else if (busy && !hasContent) run = stop
+    } else if (!event.altKey && !mod && !event.shiftKey && ghost && event.key==='Tab') run = acceptSuggestion
+    else if (busy && !event.altKey && mod && event.key==='Enter' && event.shiftKey===(sendKey!=='Enter'))
+      run = () => submit(true)
+    else if (matchKey(event, sendKey)) run = () => submit()
+    if (!run) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (!event.repeat) void run()
   }
   function remove(path: string) {
     draft.change(draft.text, draft.attachments.filter(p => p !== path))
@@ -405,13 +474,8 @@
     const trimmed = path.replace(/[\\/]+$/, '')
     return /^[a-z]:$/i.test(trimmed) ? path : trimmed.split(/[\\/]/).pop() || path
   }
-  function apply(text: string, paths: string[]) {
-    libraryDraft?.change(text, paths)
-  }
-
   $effect(() => {
     const current = draft
-    library = undefined
     preview = undefined
     return () => {
       untrack(() => {
@@ -421,30 +485,30 @@
   })
 </script>
 
-<div class={["composer",{home}]}>
-  {#if editing}
-    <div class="queue z-flex">
-      <strong class="z-fill">Editing queued message · Paused</strong>
-      <button class="z-btn" disabled={locked} onclick={()=>thread && edits.delete(thread.id)}>Cancel edit</button>
-      <button class="z-primary" disabled={blocked} onclick={submit}>Save</button>
-    </div>
-  {:else if queue.length}
-    <button class="queue" onclick={e => openLibrary('queue',e.currentTarget)}>
-      <ListOrdered size={15}/>
-      <strong>{queue.length} queued{queue.some(q => q.paused) ? ' · Paused' : ''}</strong>
-      <span class="z-fill z-clip">{queue[0].text}</span>
-      <span>Manage</span>
-    </button>
+<svelte:window onkeyup={e => modifier = e.ctrlKey || e.metaKey} onblur={()=>modifier=false}/>
+
+<div class="composer" data-slot="composer-shell">
+  {#if thread}
+    {#if thread.goal}
+      <div class="goal z-flex">
+        <div class="z-fill"><strong>Goal</strong> · {thread.goal.status}
+          <div aria-label="Goal objective">{thread.goal.objective}</div>
+        </div>
+        {#if thread.goal.status==='paused'}
+          <button class="z-btn" disabled={locked||busy} onclick={()=>goal('resume')}>Resume</button>
+        {/if}
+        {#if !busy}<button class="z-btn" disabled={locked} onclick={()=>goal('clear')}>Clear</button>{/if}
+      </div>
+    {/if}
+    {#key thread.id}
+      <Library bind:this={library} threadId={thread.id} turnId={steerTurn} archived={thread.archived}
+        {draft} {queue} {editQueued} {cancelEdit} editingId={editing?.item.id} {focus} {refresh} {notify}/>
+    {/key}
   {/if}
   {#if draft.error && !draft.pending}
     <div class="warning" role="alert">
       <span class="z-fill">Unsaved draft · {draft.error}</span>
       <button class="z-btn" onclick={() => draft.writes.flush().catch(e => notify(reason(e)))}>Retry saving</button>
-    </div>
-  {:else if staleTurn}
-    <div class="warning" role="alert">
-      <span class="z-fill">The selected turn ended. Your draft is still here.</span>
-      <button class="z-btn" onclick={() => draft.steering = ''}>{busy ? 'Switch to queue' : 'Use as new message'}</button>
     </div>
   {:else if problem}
     <div class="warning" role="alert">
@@ -452,6 +516,102 @@
       {#if !models.length}<button class="z-btn" onclick={connect}>Reconnect</button>{/if}
     </div>
   {/if}
+  <div class="box" data-chat-composer-main-surface="true">
+    <div class="body" data-chat-composer-body="true">
+      {#if !draft.pending && (draft.attachments.length || draft.attaching)}
+        <div class="files">
+          {#each draft.attachments as path (path)}
+            {const image = $derived(/\.(jpe?g|png|webp|gif)$/i.test(path))}
+            <div class={['file',{tile:image || isVideo(path)}]} title={path}>
+              <button class="preview" aria-label={'Preview ' + filename(path)} onclick={() => previewFile(path)}>
+                {#if image && isTauri()}
+                  {#await thumbnail(path)}
+                    <Image size={16}/>
+                  {:then url}
+                    {#if url}<img src={url} alt={filename(path)}/>{:else}<Image size={16}/>{/if}
+                  {:catch}
+                    <Image size={16}/>
+                  {/await}
+                {:else}
+                  {#if isVideo(path)}<Video size={16}/>{:else if image}<Image size={16}/>{:else}<FileText size={16}/>{/if}
+                  <span class="z-clip">{filename(path)}</span>
+                {/if}
+              </button>
+              <button class="remove" aria-label={'Remove ' + filename(path)} disabled={draft.sending} onclick={() => remove(path)}><X size={14}/></button>
+            </div>
+          {/each}
+          {#if draft.attaching}<span class="file" role="status">Attaching files…</span>{/if}
+        </div>
+      {/if}
+      <div class="entry">
+        {#if ghost}
+          <div class="ghost" dir="auto"><span id={suggestionId}>{ghost}</span><button class="accept" tabindex="-1"
+            aria-label="Use suggested prompt" title={ghost} onpointerdown={e=>e.preventDefault()} onclick={acceptSuggestion}><kbd>⇥ Tab</kbd></button></div>
+        {/if}
+        <textarea bind:this={input} rows="2" data-testid="composer-editor"
+          aria-label={thread ? 'Message '+thread.title : 'Message'}
+          aria-describedby={ghost ? suggestionId : undefined}
+          placeholder={ghost ? '' : !thread && selectProject ? 'Choose a project above to start a thread' :
+            !accountReady ? 'Enable a provider in Settings to send a message' : 'Ask anything. @ files, $ skills, / commands'}
+          value={draft.pending ? draft.followup : draft.text}
+          readonly={draft.sending && !draft.pending}
+          oncompositionstart={()=>composing=true}
+          oncompositionend={()=>composing=false}
+          oninput={e => {
+            const value=e.currentTarget.value
+            if(draft.pending) draft.followup=value
+            else draft.change(value)
+          }}
+          onkeydown={keydown} onpaste={paste}
+        ></textarea>
+      </div>
+    </div>
+    {#if overLimit}<div role="alert" class="warning">Message too long. Remove {(draft.text.length-maxPromptLength).toLocaleString()} characters to stay within 120,000.</div>{/if}
+    <div class="toolbar" data-chat-composer-footer="true">
+      <button class="attach" aria-label="Attach files" title="Attach files · Up to 100 files, 10 MiB per image, 80 MiB of images total, 2 GiB per local file"
+        disabled={draft.sending || draft.attachments.length + draft.attaching >= maxAttachments}
+        onpointerdown={e=>e.preventDefault()} onclick={pick}>
+        <Paperclip size={16}/>
+      </button>
+      <div class="controls">
+        {#if thread}
+          {#key draft}
+            <ModelPicker bind:this={picker} {thread} {models} {model} {effort} {identity} {configure} {locked} {serviceTier}
+              defaultMode={identity?.permissionDefaults?.[thread.projectId] ?? identity?.permissionDefaults?.[''] ?? 'edits'}
+              saved={settings?.model ?? ''} disabled={draft.sending || thread.archived}
+              taskLocked={busy || !!thread.checkpointPending || !!editing || thread.archived}/>
+          {/key}
+        {/if}
+      </div>
+      {#if busy && !editing && !hasContent}
+        <button class="stop" aria-label={stopping ? 'Stopping' : 'Stop generation'} title={stopping ? 'Stopping…' : 'Interrupt (' + stopKey + ')'}
+          disabled={stopping} onclick={stop}>
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+            <rect x="2" y="2" width="8" height="8" rx="1.5"/>
+          </svg>
+        </button>
+      {:else if !editing && !accountReady && !busy}
+        <button class="connect" onclick={connect}>Connect Codex</button>
+      {:else}
+        <button class="send" disabled={blocked || (action!=='steer' && !!problem)}
+          aria-label={draft.sending ? editing ? 'Updating queued message' : 'Submitting message' : label}
+          aria-busy={draft.sending} title={tooltip}
+          onpointerenter={e=>modifier=e.ctrlKey || e.metaKey}
+          onpointerdown={e=>{e.preventDefault();modifier=e.ctrlKey || e.metaKey}}
+          onclick={e=>submit(e.ctrlKey || e.metaKey)}>
+          {#if draft.sending}<LoaderCircle size={16} class="spin"/>
+          {:else if editing}<Check size={16}/>
+          {:else if action==='queue'}<ListPlus size={16}/>
+          {:else if action==='steer'}<CornerUpRight size={16}/>
+          {:else}
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+              <path d="M7 11.5V2.5M7 2.5L3 6.5M7 2.5L11 6.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          {/if}
+        </button>
+      {/if}
+    </div>
+  </div>
   <div class="context">
     {#if home && selectProject}
       <div class="project">
@@ -466,143 +626,12 @@
         <Folder size={14}/><span class="z-clip">{thread ? filename(thread.cwd) : 'Open folder'}</span>
       </button>
     {/if}
-    {#if peers.length}
-      <button class="shared z-clip" aria-expanded={peerList?.threadId===thread?.id}
-        title="Show tasks and reserved files" onclick={e=>{if (thread) peerList=peerList?.threadId===thread.id ? undefined : {anchor:e.currentTarget,threadId:thread.id}}}>
-        <span class="z-clip">Sharing with {peers[0].title}</span>
-        {#if peers.length>1}<span>+{peers.length-1}</span>{/if}
-        {#if peers[0].paths.length}<span class="z-clip shared-path">{filename(peers[0].paths[0])}</span>{/if}
-      </button>
-      {#if peerList && peerList.threadId===thread?.id && peerList.anchor.isConnected}
-        <Flyout anchor={peerList.anchor} form label="Shared checkout" close={()=>peerList=undefined} width={310}>
-          <div class="peers">
-            <strong>Sharing this checkout</strong>
-            {#each peers as peer (peer.id)}
-              <section>
-                <span>{peer.title}</span>
-                <div class="z-mute">{peer.commandActive ? 'Command running' : 'Task active'}</div>
-                {#each peer.paths as path}
-                  <code>{path}</code>
-                {:else}
-                  <div class="z-mute">No reserved files yet</div>
-                {/each}
-              </section>
-            {/each}
-            <div class="z-mute">You can send now. Native edits reserve files until the turn ends. Shell commands can still change shared files.</div>
-          </div>
-        </Flyout>
-      {/if}
-    {/if}
     {#if home}<span class="machine z-flex" title={thread?.cwd || 'This computer'}><Monitor size={14}/>Local</span>{/if}
     {#if thread}
       {#if branch}<span class="branch z-flex" title={branch}><GitBranch size={13}/><span class="z-clip">{branch}</span></span>{/if}
-    {:else}
-      <span class="shortcut">New line <kbd>Shift + Enter</kbd></span>
     {/if}
   </div>
-  <div class="box">
-    {#if !draft.pending && (draft.attachments.length || draft.attaching)}
-      <div class="files">
-        {#each draft.attachments as path (path)}
-          <span class="file" title={path}>
-            <button class="preview" aria-label={'Preview ' + filename(path)} onclick={() => previewFile(path)}>
-              {#if isVideo(path)}<Video size={15}/>{:else if /\.(jpe?g|png|webp)$/i.test(path)}<Image size={15}/>{:else}<FileText size={15}/>{/if}
-              <span class="z-clip">{filename(path)}</span>
-            </button>
-            <button aria-label={'Remove ' + filename(path)} disabled={draft.sending} onclick={() => remove(path)}><X size={13}/></button>
-          </span>
-        {/each}
-        {#if draft.attaching}<span class="file" role="status">Checking files…</span>{/if}
-      </div>
-    {/if}
-    <div class={['entry',{suggesting:!!ghost}]}>
-    {#if ghost}
-      <span hidden id={suggestionId}>Suggested follow-up. {ghost}. Press Tab to accept.</span>
-      <div class="ghost" aria-hidden="true"><span>{draft.text}</span>{ghost.slice(draft.text.length)}</div>
-      <button class="accept" type="button" title={'Accept suggestion · ' + ghost}
-        aria-label={'Accept suggestion: ' + ghost} onclick={acceptSuggestion}>Tab</button>
-    {/if}
-    <textarea
-      bind:this={input}
-      rows="2"
-      aria-label="Message Codex"
-      aria-describedby={ghost ? suggestionId : undefined}
-      placeholder={ghost ? '' : draft.pending ? 'Write a follow-up…' : busy ? 'Add a follow-up or steer this turn…' : thread && thread.status !== 'idle' ? 'Ask a follow-up…' : 'Describe a task, paste an error, or ask a question…'}
-      value={draft.pending ? draft.followup : draft.text}
-      readonly={draft.sending && !draft.pending}
-      oncompositionstart={()=>composing=true}
-      oncompositionend={()=>composing=false}
-      oninput={e => {
-        const value=e.currentTarget.value
-        if(draft.pending) draft.followup=value
-        else draft.change(value)
-      }}
-      onkeydown={keydown}
-      onpaste={paste}
-    ></textarea>
-    </div>
-    <div class="toolbar">
-      <button class="z-icon" aria-label="Attach files" title="Attach up to 8 files · MP4, MOV, M4V, WebM, MKV or AVI up to 256 MiB, PNG, JPEG, WebP up to 8 MiB or plain text up to 256 KiB" disabled={draft.sending || draft.attachments.length >= 8} onclick={pick}>
-        <Plus size={18}/>
-      </button>
-      {#if thread}
-        <button class="z-icon" disabled={draft.sending || !!draft.attaching} aria-label="Draft stashes" title="Draft stashes" onclick={e => openLibrary('stashes',e.currentTarget)}>
-          <Bookmark size={16}/>
-        </button>
-      {/if}
-      {#if thread}
-        <div class="control model">
-          {#key draft}
-            <ModelPicker {thread} {models} {model} {effort} {identity} {permissionLock} {configure} {locked} bind:favoriteModels
-              saved={settings?.model ?? ''} disabled={mode==='steer' || draft.sending || thread.archived} taskLocked={busy || !!thread.checkpointPending || !!editing || thread.archived}/>
-          {/key}
-        </div>
-        {#if model && mode !== 'steer'}
-          <div class={['control','speed',{custom:serviceTier!==standardTier}]}>
-            {#key draft}
-              <Picker label="Speed" variant="inline" value={serviceTier} options={speeds}
-                title={!speed ? 'Choose a supported speed' : speeds.length===1 ? 'Only Standard speed is available for this model' : 'Speed · '+speed.label+' · '+speed.detail}
-                disabled={locked || thread.archived || (speeds.length===1 && !!speed)}
-                onchange={value=>void configure({serviceTier:value})}>
-                <Gauge size={15}/><span class="z-clip">{speed?.label ?? 'Unavailable'}</span>
-              </Picker>
-            {/key}
-          </div>
-        {/if}
-      {:else if accountReady}
-        <span class="z-mute">Codex</span>
-      {/if}
-      <span class="spacer"></span>
-      {#if draft.pending}
-        <span class="z-mute" role="status">{draft.pending==='queue'?'Queueing…':draft.pending==='steer'?'Steering…':'Sending…'}</span>
-      {/if}
-      {#if busy}
-        {#if !editing}<div class="control mode">
-          <Picker label="Delivery" variant="inline" value={mode} disabled={locked || stopping}
-            onchange={v => draft.steering = v === 'steer' ? thread?.turnId ?? '' : ''}
-            options={[{value:'queue',label:'Queue after success'}, {value:'steer',label:'Steer current turn',disabled:!thread?.turnId}]}>
-            {mode === 'queue' ? 'Queue' : 'Steer'}
-          </Picker>
-        </div>{/if}
-        <button class="stop" aria-label={stopping ? 'Stopping' : 'Stop run'} title={'Stop run · ' + stopKey} disabled={stopping} onclick={stop}>
-          {#if stopping}<LoaderCircle size={16} class="spin"/>{:else}<Square size={13} fill="currentColor"/>{/if}
-        </button>
-      {/if}
-      {#if !editing && !accountReady && !busy}
-        <button class="connect" onclick={connect}>Connect Codex</button>
-      {:else if !editing}
-        <button class="send" disabled={blocked} aria-label={label} title={label + ' · ' + sendKey} onclick={submit}>
-          {#if draft.sending}<LoaderCircle size={18} class="spin"/>{:else}<ArrowUp size={19} strokeWidth={2.2}/>{/if}
-        </button>
-      {/if}
-    </div>
-  </div>
-
 </div>
-{#if library && libraryAnchor && thread && libraryDraft === draft}
-  <Library anchor={libraryAnchor} view={library} threadId={thread.id} text={draft.text} attachments={draft.attachments} {queue} {models}
-    {editQueued} turnId={thread.status==='running'?thread.turnId??undefined:undefined} archived={thread.archived} {apply} {refresh} close={() => library = undefined}/>
-{/if}
 {#if preview}
   <Modal title={filename(preview.path) || 'Attachment'} width={720} close={() => preview = undefined}>
     {#await preview.content}
@@ -610,12 +639,12 @@
     {:then content}
       {#if content.video && content.video===preview.path && isVideo(content.video)}
         {#if playbackError}
-          <p role="status">This video format can’t play in Zero. The file is still attached.</p>
+          <p role="status">This video format can’t play here. The file is still attached.</p>
         {:else}
           <!-- svelte-ignore a11y_media_has_caption (Local user file without a supplied caption track.) -->
           <video controls preload="metadata" src={convertFileSrc(content.video)} onerror={()=>playbackError=true}></video>
         {/if}
-      {:else if content.data && /^data:image\/(png|jpeg|webp);base64,/.test(content.data)}
+      {:else if content.data && /^data:image\/(png|jpeg|webp|gif);base64,/.test(content.data)}
         <img src={content.data} alt={filename(preview.path) || 'Attachment'} />
       {:else if content.text !== undefined}
         <pre>{content.text}</pre>
@@ -629,101 +658,60 @@
 {/if}
 
 <style>
-  .composer {width:100%; max-width:var(--column); margin-inline:auto; container-type:inline-size; }
-  .queue,.warning,.file,.control,.toolbar,.folder,.send,.connect,.stop,.context,.file button {
-    display:flex; align-items:center; gap:6px; min-width:0;
-  }
-  .queue,.warning { width:100%; gap:10px; margin-bottom:7px; padding:6px 12px; font-size:13px; text-align:left; }
-  .queue { border-radius:9px; background:var(--panel); color:var(--muted); }
-  .queue :is(strong,span:last-child) { color:var(--text); font-weight:550; }
-  .queue:is(:hover,:focus-visible) span:last-child { color:var(--accent); }
-  .warning { color:var(--danger); overflow-wrap:anywhere; max-height:14vh; overflow:auto; }
-  .box {
-    border-radius:10px; background:var(--raised);
-    border:1px solid color-mix(in srgb,var(--line) 94%,var(--text));
-    box-shadow:var(--lift),0 4px 14px #16172006;
-    transition:border-color .17s,box-shadow .17s;
-  }
-  .box:focus-within {
-    border-color:color-mix(in srgb,var(--accent) 30%,var(--edge));
-    box-shadow:var(--lift),0 4px 16px #1617200a;
-  }
-  .entry { position:relative; margin:15px 0 10px }
-  textarea,.ghost {
-    display:block; resize:none; border:0; padding:0 17px; margin:0;
-    width:100%; background:none; font:inherit; font-size:var(--reading); line-height:1.53;
-    white-space:pre-wrap; overflow-wrap:break-word;
-  }
-  textarea {
-    position:relative;
-    outline:none; min-height:3.06em; max-height:24vh; field-sizing:content;
-  }
-  .suggesting textarea,.ghost {padding-right:60px}
-  .ghost {position:absolute; inset:0; overflow:hidden; color:var(--muted); pointer-events:none; user-select:none;
-    display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; line-clamp:2}
-  .ghost span {color:transparent}
-  .accept {position:absolute; z-index:1; right:14px; top:1px; padding:1px 5px; border:1px solid var(--line);
-    color:var(--muted); font:500 11px/16px var(--display); background:var(--raised); border-radius:5px; cursor:pointer}
-  .accept:hover,.accept:focus-visible { color:var(--text); border-color:var(--accent) }
-  textarea::placeholder { color:var(--muted); opacity:.9; }
-  .files { display:flex; flex-wrap:wrap; gap:6px; margin:13px 13px 0; max-height:12vh; overflow:auto; }
-  .file { max-width: min(260px,100%); padding:4px; border:1px solid var(--line); font-size:12px; background:var(--panel); border-radius:9px; gap:2px; }
-  .file button { width:22px; height:22px; justify-content:center; border-radius:5px; }
-  .file :global(svg),.control :global(svg),.file button { flex:none }
-  .file .preview { width:auto; flex:1; padding-inline:5px }
-  img,video { display:block; max-width:100%; max-height:70vh; margin:auto; object-fit:contain; }
-  pre { white-space:pre-wrap; overflow-wrap:anywhere; font:13px/1.55 var(--display); max-height:64vh; overflow:auto; padding:12px; background:var(--panel); border-radius:9px; }
-  .toolbar { padding:0 8px 8px; gap:2px; flex-wrap:wrap; }
-  .spacer { flex:1 }
-  .control,.folder { position:relative; border-radius:7px; padding:5px 7px; font-size:13px; font-weight:500; color:var(--muted); white-space:nowrap; }
-  .control { padding:0 }
-  .file button:hover,.folder:hover { color:var(--text); background:var(--hover); }
-  .mode:has(:disabled) :global(.lucide-chevron-down) { display:none }
-  .model { color:var(--text); max-width:58%; margin-left:3px; }
-  .speed {max-width:25%}
-  .speed :global(.inline:disabled) {opacity:1}
-  .speed :global(.inline:disabled .lucide-chevron-down) {display:none}
-  .speed.custom,.mode { color:var(--accent); }
-  .send,.stop,.connect { background:var(--action); color:white; border-radius:6px; margin-left:4px; width:29px; height:29px; justify-content:center; }
-  .send {box-shadow:inset 0 0 0 1px #0002,0 1px 2px #0001}
-  .send:disabled {opacity:.62}
-  .send:enabled:hover,.connect:hover { background:color-mix(in srgb,var(--action) 90%,black); }
-  .stop { color:var(--text); background:var(--panel); }
-  .stop:enabled:hover { background:var(--hover); color:var(--danger); }
-  .connect { width:auto; padding:0 13px; font-size:13px; font-weight:550; }
-  .shared {display:flex;gap:5px;align-items:center;font-size:12px; min-width:0; flex:1 1 90px; text-align:left; padding:4px 6px; border-radius:5px;}
-  .shared-path {flex:none;max-width:44%;padding-left:6px;border-left:1px solid var(--edge);color:var(--text)}
-  .shared:hover,.shared[aria-expanded=true] {background:var(--hover);color:var(--text)}
-  .peers {display:grid;gap:12px;font-size:13px;overflow-wrap:anywhere;line-height:1.45;color:var(--text)}
-  .peers section {display:grid;gap:4px;border-top:1px solid var(--line);padding-top:10px}
-  .peers code {font-size:12px;color:var(--muted);min-width:0}
-  .context {gap:6px; margin:0 3px 5px; color:var(--muted); flex-wrap:wrap}
-  .project {min-width:0; max-width:43%}
-  .machine {font-weight:500; white-space:nowrap; flex:none; gap:6px}
-  .home .context {font-size:13px}
-  .home .branch {max-width:22%}
-  .shortcut {margin-left:auto}
-  .context :global(.inline) {color:inherit}
-  .toolbar :global(.z-icon) {width:28px}
-  .folder,.shortcut { font-size:12px; }
-  .branch {font-size:12px; max-width:32%; gap:5px}
-  @container (max-width:530px) { .machine {display:none} }
-  @container (max-width:420px) { .branch {display:none} }
-  .shortcut { white-space:nowrap; padding-right:7px; }
-  kbd { padding-left:4px; }
-  .composer :global(.spin) { animation:rotate .8s linear infinite; }
+  .goal {font-size:13px;gap:8px;color:var(--muted);padding:10px 14px;overflow-wrap:anywhere}
+  .goal strong,.goal [aria-label] {color:var(--text)}
+  .goal [aria-label] {max-height:6em;overflow:auto}
+  .composer { width:100%; max-width:var(--chat-content-max-width,46rem); margin-inline:auto; container-type:inline-size; isolation:isolate; --chat-composer-glass-surface:var(--card,var(--raised)); --chat-composer-outline:rgb(0 0 0 / 8%) }
+  .box { position:relative; z-index:1; border-radius:16px; padding:1px; background:color-mix(in srgb,var(--chat-composer-glass-surface) var(--glass-opacity,80%),transparent); box-shadow:var(--shadow-composer,0 1px 2px rgb(0 0 0 / 5%)); backdrop-filter:blur(var(--glass-blur,12px)) saturate(var(--glass-saturation,1.14)) }
+  .box::after { content:''; position:absolute; inset:0; pointer-events:none; border-radius:inherit; border:1px solid var(--chat-composer-outline) }
+  :global(.dark) .composer,:global([data-theme=dark]) .composer { --chat-composer-glass-surface:var(--surface-raised,var(--raised)); --chat-composer-outline:rgb(255 255 255 / 5%) }
+  :global(.dark) .box,:global([data-theme=dark]) .box { box-shadow:inset 0 1px rgb(255 255 255 / 3%) }
+  .warning,.toolbar,.controls,.context,.folder,.file,.file button,.toolbar>button { display:flex; align-items:center; min-width:0; gap:8px }
+  .warning { color:var(--danger); overflow-wrap:anywhere; font-size:13px; padding:6px 12px; max-height:14vh; overflow:auto }
+  .body { padding:16px 16px 8px }
+  .entry { display:grid; grid-template-columns:minmax(0,1fr); position:relative; font-family:var(--font-composer,var(--font-sans,inherit)); font-size:var(--font-size-prompt,14px); line-height:1.625 }
+  textarea,.ghost { grid-area:1/1; white-space:pre-wrap; overflow-wrap:break-word; font:inherit; max-height:208px }
+  textarea { margin:-4px; padding:4px; min-width:0; width:calc(100% + 8px); position:relative; border:0; outline:none; resize:none; background:none; field-sizing:content; min-height:calc(2lh + 8px); min-height:round(up,calc(2lh + 8px),1px); color:var(--text) }
+  textarea::placeholder,.ghost { color:var(--placeholder,var(--muted)); opacity:1 }
+  .ghost { position:relative; pointer-events:none; user-select:none; overflow:hidden; z-index:1 }
+  .accept { pointer-events:auto; position:relative; margin-inline-start:8px; top:-1px; display:inline-flex }
+  kbd { padding:1px 4px; border:1px solid var(--line); border-radius:4px; font-size:11px; line-height:14px; color:var(--muted) }
+  .accept:hover kbd { color:var(--text) }
+  .files { display:flex; flex-wrap:wrap; gap:8px; max-height:24vh; overflow:auto; margin-bottom:12px }
+  .file { min-width:0; width:100%; font-size:14px; padding:4px 0 }
+  .file .preview { flex:1; text-align:left }
+  .file .preview:hover { text-decoration:underline }
+  .file :global(svg) { flex:none }
+  .file.tile { position:relative; flex:none; width:64px; height:64px; padding:0; overflow:hidden; border-radius:8px; border:1px solid var(--line); background:var(--panel) }
+  .tile .preview { flex-direction:column; justify-content:center; height:100%; gap:4px; cursor:zoom-in; font-size:10px }
+  .tile .preview span { max-width:100% }
+  .tile img { width:100%; height:100%; object-fit:cover }
+  .file .remove { width:24px; height:24px; justify-content:center; border-radius:6px }
+  .tile .remove { position:absolute; top:4px; right:4px; background:var(--raised) }
+  img,video { display:block; max-width:100%; max-height:70vh; margin:auto; object-fit:contain }
+  pre { white-space:pre-wrap; overflow-wrap:anywhere; font:13px/1.55 var(--display); max-height:64vh; overflow:auto; padding:12px; background:var(--panel); border-radius:9px }
+  .toolbar { padding:0 8px 8px; flex-wrap:nowrap }
+  .controls { flex:1; gap:2px; justify-content:flex-end }
+  .toolbar>button { justify-content:center; flex:none; width:32px; height:32px; border-radius:50% }
+  .toolbar .attach { width:28px; height:28px; border-radius:var(--control-radius,8px) }
+  .attach :global(svg) { transform:translateY(1px) }
+  .attach:hover,.folder:hover,.file .remove:hover { color:var(--text); background:var(--hover) }
+  .send,.connect { background:var(--message-action,var(--action)); color:var(--message-action-foreground,white); transition:background-color .15s,transform .15s; box-shadow:0 1px 2px #0001,inset 0 1px #fff1 }
+  .send:enabled:hover { background:var(--message-action-hover,var(--action)); transform:scale(1.05) }
+  .send:disabled { opacity:1; color:var(--muted); background:color-mix(in srgb,var(--text) 12%,transparent); box-shadow:none }
+  .stop { color:white; background:color-mix(in srgb,var(--danger) 90%,transparent); transition:background-color .15s }
+  .stop:enabled:hover { background:var(--danger) }
+  .toolbar .connect { width:auto; padding-inline:12px; border-radius:16px; font-size:13px }
+  .context { padding:8px 8px 0; overflow-x:clip; color:var(--muted); font-size:12px }
+  .folder { gap:6px; padding:5px 7px; border-radius:var(--control-radius,8px); max-width:52% }
+  .project { min-width:0; max-width:55% }
+  .machine,.branch { gap:6px; white-space:nowrap }
+  .branch { min-width:0; margin-left:auto }
+  .composer :global(.spin) { animation:rotate .8s linear infinite }
   @keyframes rotate { to { transform:rotate(360deg) } }
-  @container (max-width:470px) {
-    .toolbar { gap:1px; padding-inline:7px; }
-    .control :global(.inline),.folder { padding-inline:5px; gap:4px; }
-    .toolbar:has(.mode) .model { max-width:36%; }
-    .speed :global(.lucide-chevron-down) {display:none}
-    .speed {max-width:34%}
-    .context { gap:2px; }
-    .model { margin-left:0; }
+  @media (width < 640px) {
+    .body { padding-top:14px }
+    .toolbar .send { width:36px; height:36px }
   }
-  @container (max-width:330px) {
-    .shortcut { display:none }
-    .context { flex-wrap:wrap }
-  }
+  @media (width < 640px) and (pointer:coarse) { .entry { font-size:var(--font-size-prompt-touch,16px) } }
 </style>

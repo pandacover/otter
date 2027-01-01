@@ -1,5 +1,5 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, LazyLock, Mutex, Weak},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tauri::Emitter;
 
@@ -166,7 +166,7 @@ fn run_bytes(
         child.wait()?
     };
     #[cfg(not(windows))]
-    let start = Instant::now();
+    let start = std::time::Instant::now();
     #[cfg(not(windows))]
     let status = loop {
         if let Some(code) = child.try_wait()? {
@@ -325,11 +325,14 @@ fn checkout(root: &Path) -> Result<(String, String, String)> {
 }
 
 fn state(root: &Path) -> Result<State> {
-    Ok(read_state(root, false)?.0)
-}
-
-fn checkpoint_state(root: &Path) -> Result<(State, Paths)> {
-    read_state(root, true)
+    if !root.join(".git").try_exists()? {
+        checkout(root)?;
+    }
+    let (state, _) = match native::read(root) {
+        Some(value) => value,
+        None => cli_state(root)?,
+    };
+    Ok(state)
 }
 
 fn cli_state(root: &Path) -> Result<(State, String)> {
@@ -340,7 +343,6 @@ fn cli_state(root: &Path) -> Result<(State, String)> {
         Some(checkout(root)?)
     };
     // Independent, read-only Git processes with optional index writes disabled.
-    // Checkpoint capture still checks state again after inspecting the files.
     std::thread::scope(|scope| -> Result<_> {
         let index = scope.spawn(|| git(root, &["ls-files", "--stage", "-z"]));
         let status = scope.spawn(|| {
@@ -375,56 +377,7 @@ fn cli_state(root: &Path) -> Result<(State, String)> {
     })
 }
 
-fn read_state(root: &Path, collect_paths: bool) -> Result<(State, Paths)> {
-    // Validate a plain folder first, before running any worktree-wide commands.
-    if !root.join(".git").try_exists()? {
-        checkout(root)?;
-    }
-    std::thread::scope(|scope| -> Result<_> {
-        let ignored = collect_paths.then(|| {
-            scope.spawn(|| {
-                git(
-                    root,
-                    &[
-                        "ls-files",
-                        "-z",
-                        "--cached",
-                        "--ignored",
-                        "--exclude-standard",
-                    ],
-                )
-            })
-        });
-        let (state, entries) = match native::read(root) {
-            Some(value) => value,
-            None => cli_state(root)?,
-        };
-        let mut paths = Paths::new();
-        if let Some(ignored) = ignored {
-            // --stage -z has one tab before each unquoted path. Conflicting
-            // index stages collapse to a single path in the set.
-            for entry in entries.split_terminator('\0') {
-                let (_, path) = entry.split_once('\t').context("Invalid Git index entry")?;
-                paths.insert(path.to_owned());
-            }
-            paths.extend(
-                state
-                    .changes
-                    .iter()
-                    .filter(|row| row.unstaged == "?")
-                    .map(|row| row.path.clone()),
-            );
-            let ignored = ignored
-                .join()
-                .map_err(|_| anyhow!("Ignore check failed"))??;
-            for path in ignored.split_terminator('\0') {
-                paths.remove(path);
-            }
-        }
-        Ok((state, paths))
-    })
-}
-
+// Only worktree ownership needs a local database. Checkpoints live in Git.
 fn database(dir: &Path) -> Result<Connection> {
     fs::create_dir_all(dir)?;
     let db = Connection::open(dir.join("git.sqlite3"))?;
@@ -434,19 +387,6 @@ fn database(dir: &Path) -> Result<Connection> {
         PRAGMA synchronous=FULL;
         PRAGMA foreign_keys=ON;
         PRAGMA secure_delete=ON;
-        CREATE TABLE IF NOT EXISTS expired (
-            root TEXT NOT NULL, thread TEXT NOT NULL, run TEXT NOT NULL, PRIMARY KEY(root,thread,run));
-        CREATE TABLE IF NOT EXISTS turns (
-            id INTEGER PRIMARY KEY, root TEXT NOT NULL, thread TEXT NOT NULL, run TEXT NOT NULL,
-            started TEXT NOT NULL, before TEXT NOT NULL, after TEXT, UNIQUE(root,thread,run));
-        CREATE TABLE IF NOT EXISTS blobs (hash TEXT PRIMARY KEY, data BLOB NOT NULL);
-        CREATE TABLE IF NOT EXISTS images (
-            turn INTEGER REFERENCES turns ON DELETE CASCADE, hash TEXT REFERENCES blobs,
-            PRIMARY KEY(turn,hash));
-        CREATE INDEX IF NOT EXISTS by_hash ON images(hash);
-        CREATE TRIGGER IF NOT EXISTS prune_unused_blob AFTER DELETE ON images
-        WHEN NOT EXISTS(SELECT 1 FROM images WHERE hash=OLD.hash)
-        BEGIN DELETE FROM blobs WHERE hash=OLD.hash; END;
         CREATE TABLE IF NOT EXISTS owned (
             path TEXT PRIMARY KEY, repo TEXT NOT NULL, base TEXT NOT NULL, branch TEXT NOT NULL, identity TEXT);
     ")?;
@@ -469,23 +409,7 @@ fn checkout_lock(root: &Path) -> Result<Arc<Mutex<()>>> {
     locks.insert(root.to_owned(), Arc::downgrade(&lock));
     Ok(lock)
 }
-// Checkpoint boundaries are serialized, but several runs may be between
-// their boundaries. The flag stays true once a run has overlapped a peer.
-type ActiveTurns = BTreeMap<PathBuf, BTreeMap<String, bool>>;
-static ACTIVE: LazyLock<Mutex<ActiveTurns>> = LazyLock::new(Default::default);
-fn idle(path: &Path) -> Result<()> {
-    ensure!(
-        !ACTIVE
-            .lock()
-            .map_err(|_| anyhow!("Turn state unavailable"))?
-            .contains_key(path),
-        "A task is active in this checkout. Wait for it to finish."
-    );
-    Ok(())
-}
 
-// The thread card only needs a small summary. Avoid collecting status entries,
-// hashing files, warming checkpoints or contacting a remote on every open.
 fn thread_summary(root: &Path) -> Value {
     let host = std::env::var("COMPUTERNAME")
         .ok()
@@ -559,9 +483,6 @@ fn thread_summary(root: &Path) -> Value {
 }
 
 fn handle(dir: &Path, action: &str, p: &Value) -> Result<Value> {
-    if matches!(action, "checkpointStorage" | "purgeDeleted") {
-        return checkpoints::storage(dir, action, p);
-    }
     let root = canonical(Path::new(field(p, "cwd")?))?;
     ensure!(root.is_dir(), "Choose an existing folder.");
     match action {
@@ -584,9 +505,6 @@ fn handle(dir: &Path, action: &str, p: &Value) -> Result<Value> {
         "projectIcon" => return Ok(json!(favicon::find(&root))),
         "branch" => {
             let branch = line(&root, &["branch", "--show-current"])?;
-            if p["warm"] == true {
-                checkpoints::schedule_warm(dir, &root);
-            }
             return Ok(json!(if branch.is_empty() {
                 "Detached HEAD"
             } else {
@@ -599,40 +517,31 @@ fn handle(dir: &Path, action: &str, p: &Value) -> Result<Value> {
         }
         _ => {}
     }
-    let mut db = database(dir)?;
     match action {
-        "summaries" | "history" | "turn" | "restorePreview" => {
-            return checkpoints::review(&db, &root, action, p)
-        }
+        "summaries" | "history" | "turn" => return checkpoints::review(&root, action, p),
         "worktrees" | "worktreePreview" | "commitPreview" | "pushPreview" | "prPreview" | "prs"
-        | "stagePreview" | "unstagePreview" => return delivery::handle(dir, &db, &root, action, p),
+        | "stagePreview" | "unstagePreview" => {
+            return delivery::handle(dir, &database(dir)?, &root, action, p)
+        }
         _ => {}
     }
-    // Keep the reservation with the blocking worker even if the IPC waiter
-    // disappears. Reads and previews returned above. Checkpoints run under
-    // the turn lease, rewind holds its own lease through commit or recovery,
-    // and worktree creation writes to a separate checkout.
+    // Session owns the lease across a turn or rewind, including compensation.
     let _mutation = match action {
-        "before" | "after" | "rewindPreview" | "rewindApply" | "rewindUndo" | "worktree" => None,
+        "before" | "after" | "rewindPreview" | "rewindApply" | "rewindUndo" | "rewindCommit"
+        | "worktree" => None,
         _ => Some(crate::lease::acquire(&root).map_err(anyhow::Error::msg)?),
     };
     let lock = checkout_lock(&root)?;
     let _guard = lock
         .lock()
         .map_err(|_| anyhow!("Checkout lock unavailable"))?;
-    if matches!(action, "before" | "after") {
-        return checkpoints::capture(&mut db, &root, action, p);
+    match action {
+        "before" | "after" => checkpoints::capture(&root, action, p),
+        "rewindPreview" | "rewindApply" | "rewindUndo" | "rewindCommit" => {
+            checkpoints::rewind(&root, action, p)
+        }
+        _ => delivery::handle(dir, &database(dir)?, &root, action, p),
     }
-    if action != "worktree" {
-        idle(&root)?;
-    }
-    if action == "restore" {
-        return checkpoints::restore(dir, &db, &root, p);
-    }
-    if matches!(action, "rewindPreview" | "rewindApply" | "rewindUndo") {
-        return checkpoints::rewind(dir, &db, &root, action, p);
-    }
-    delivery::handle(dir, &db, &root, action, p)
 }
 
 pub async fn dispatch(
@@ -648,7 +557,6 @@ pub async fn dispatch(
             | "stage"
             | "unstage"
             | "commit"
-            | "restore"
             | "rewindApply"
             | "rewindUndo"
             | "worktree"
@@ -657,28 +565,12 @@ pub async fn dispatch(
             | "pr"
     )
     .then(|| json!({"cwd":payload["cwd"],"action":action}));
-    let started = std::time::Instant::now();
     let result = tauri::async_runtime::spawn_blocking(move || {
         handle(&dir, &action, &payload).map_err(|e| format!("{e:#}"))
     })
     .await
     .map_err(|e| e.to_string())?;
-    if let Some(mut data) = event {
-        if let Ok(stats) = &result {
-            if stats["inspectionMs"].is_number() {
-                data["checkpoint"] = json!({
-                    "elapsedMs":started.elapsed().as_millis(),
-                    "inspectionMs":stats["inspectionMs"],
-                    "persistenceMs":stats["persistenceMs"],
-                    "warmed":stats["warmed"],
-                    "gitBlobs":stats["gitBlobs"],
-                    "directReuse":stats["directReuse"],
-                    "captured":stats["captured"],
-                    "reused":stats["reused"],
-                    "avoidedOpens":stats["avoidedOpens"]
-                });
-            }
-        }
+    if let Some(data) = event {
         let _ = app.emit_to("main", "zero:git", data);
     }
     result
