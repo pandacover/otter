@@ -15,7 +15,7 @@ A Windows desktop workspace for Codex, built with Svelte, Rust and Tauri.
 
 [Conversations and drafts](docs/session.md) are local. Codex processes submitted messages and attachments through your configured provider. Review [file changes](docs/git.md) before reverting. [Project actions](docs/automation.md) run with your Windows account. Review imported commands before running them. [Preview and capture](docs/visual.md) covers screenshots, video and page selection.
 
-This version targets the shared desktop workflows in [T3 Code at 890b3d0](https://github.com/pingdotgg/t3code/tree/890b3d0835437944f9bfcb6c26437706b5d62a4a). The native preview window, local storage model and some Git and automation flows differ. See [third-party notices](public/THIRD_PARTY_NOTICES.txt).
+This version targets the shared desktop workflows in [T3 Code at 890b3d0](https://github.com/pingdotgg/t3code/tree/890b3d0835437944f9bfcb6c26437706b5d62a4a). The local storage model, embedded WebView2 navigation and some Git and automation flows differ. See [third-party notices](public/THIRD_PARTY_NOTICES.txt).
 
 ## Build on Windows
 

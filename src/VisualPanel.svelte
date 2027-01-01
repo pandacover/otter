@@ -77,7 +77,6 @@
     height = h
     preset = device
     if (ratio) ratio = w / h
-    if (opened) void command('resize')
   }
 
   function setDimension(input: HTMLInputElement, horizontal: boolean) {
@@ -156,6 +155,59 @@
     return () => clearTimeout(timeout)
   })
 
+  // A separate WebView2 profile renders the page in a child HWND. Keep its
+  // physical bounds inside the panel and hide it behind trusted overlays.
+  let guest = $state<HTMLDivElement>()
+  let placement = Promise.resolve()
+  $effect(()=>{
+    const slot=guest
+    const current=id
+    if (!slot || !current || !opened || closing) return
+    const requested=devices ? {width,height} : null
+    let last='', frame=0, retired=false
+    function positionGuest() {
+      frame=0
+      if (!slot || retired) return
+      const r=slot.getBoundingClientRect()
+      const bounds=panel.getBoundingClientRect()
+      const blocked=!!document.querySelector('dialog[open],.flyout,details[open] > .menu,[role="listbox"],.thread-details:not([hidden])')
+      const zoom=requested ? Math.max(.1,Math.min(1,r.width/requested.width,r.height/requested.height)) : 1
+      const w=requested ? Math.min(requested.width*zoom,r.width) : r.width
+      const h=requested ? Math.min(requested.height*zoom,r.height) : r.height
+      const scale=window.devicePixelRatio
+      const show=!blocked && w>1 && h>1 && r.top>=bounds.top && r.bottom<=bounds.bottom+1
+      const payload=show ? {
+        id:current, x:Math.max(0,Math.round(scale*(r.x+(r.width-w)/2))),y:Math.max(0,Math.round(scale*r.y)),
+        width:Math.floor(w*scale),height:Math.floor(h*scale),zoom
+      } : {id:current}
+      const key=JSON.stringify(payload)
+      if (last===key) return
+      last=key
+      placement=placement.then(async()=>{
+        if(!retired && last===key) await call('visual',show?'place':'hide',payload)
+      }).catch(e=>{if(!retired) error=message(e)})
+    }
+    function update(){ if (!frame) frame=requestAnimationFrame(positionGuest) }
+    const resize=new ResizeObserver(update)
+    resize.observe(slot)
+    const changes=new MutationObserver(update)
+    changes.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['open','hidden','inert']})
+    panel.addEventListener('scroll',update)
+    window.addEventListener('resize',update)
+    document.addEventListener('animationend',update)
+    update()
+    return ()=>{
+      retired=true
+      cancelAnimationFrame(frame)
+      resize.disconnect()
+      changes.disconnect()
+      panel.removeEventListener('scroll',update)
+      window.removeEventListener('resize',update)
+      document.removeEventListener('animationend',update)
+      placement=placement.then(async()=>{await call('visual','hide',{id:current})}).catch(()=>{})
+    }
+  })
+
   onMount(() => {
     const host = panel
     host.addEventListener('keydown', shortcut)
@@ -188,12 +240,6 @@
           picking = false
           note = ''
           break
-        case 'resize':
-          if (event.width && event.height) {
-            if (width !== event.width || height !== event.height) preset = 'responsive'
-            width = event.width
-            height = event.height
-          }
       }
     })
     void subscription.then(() => listening = true).catch(() => error = 'Reopen the preview to connect.')
@@ -266,7 +312,7 @@
     }
   }
 
-  async function command(action: 'reload' | 'resize' | 'focus' | 'pick' | 'cancel') {
+  async function command(action: 'reload' | 'focus' | 'pick' | 'cancel') {
     if (!id || closing || (!opened && action !== 'reload')) return
     const current = id
     error = ''
@@ -759,7 +805,7 @@
         <summary class="icon" aria-label="Preview menu" title="More"><EllipsisVertical size={14}/></summary>
         <div class="menu">
           <button type="button" disabled={!opened} onclick={() => { menu.open = false; void command('focus') }}>Focus preview</button>
-          <button type="button" disabled={!id || closing} onclick={() => { menu.open = false; close() }}>Close separate preview window</button>
+          <button type="button" disabled={!id || closing} onclick={() => { menu.open = false; close() }}>Close preview</button>
           <button type="button" onclick={() => { menu.open = false; devices = !devices }}>
             {devices ? 'Hide device toolbar' : 'Show device toolbar'}
           </button>
@@ -804,16 +850,9 @@
           {#if url}<button class="z-btn" onclick={refresh}>Reload</button>{/if}
         </section>
       {:else if opened}
-        <section class="empty">
-          <div class="stack"><span><Globe size={18}/></span></div>
-          <h2 class="z-clip">{new URL(url).host}</h2>
-          {#if picking}
-            <p role="status">Click an element in the preview. Escape cancels.</p>
-          {:else}
-            <button class="z-btn" onclick={() => command('focus')}>Focus preview <ExternalLink size={14}/></button>
-          {/if}
-          {#if error}<p role="alert">{error}</p>{/if}
-        </section>
+        {#if picking}<p role="status">Click an element in the preview. Escape cancels.</p>{/if}
+        {#if error}<p role="alert">{error}</p>{/if}
+        <div class="guest" bind:this={guest}></div>
       {:else if !loading && !closing}
         {#if recent.length}
           <section class="recent">
@@ -976,6 +1015,7 @@
   .devices input::-webkit-inner-spin-button { appearance:none }
   @container (width < 560px) { .devices span { display:none } }
   @container (width < 440px) { .devices select { width:96px } }
+  .guest {flex:1;min-height:1px;margin-left:4px}
   .body,.empty { display:flex; flex-direction:column; flex:1; min-width:0 }
   .empty { align-items:center; justify-content:center; text-align:center; text-wrap:balance; gap:24px; padding:48px 24px }
   .stack { position:relative; color:var(--subtle); margin-bottom:24px }

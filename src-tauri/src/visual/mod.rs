@@ -7,7 +7,7 @@ use native::{Command, Proxy};
 use policy::Page;
 use serde_json::{json, Value};
 use std::{fs, path::PathBuf, sync::Mutex, thread, time::Duration};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 struct Session {
@@ -54,6 +54,11 @@ fn cleanup(profile: tempfile::TempDir) {
 }
 
 fn open(app: AppHandle, id: Uuid, page: Page, size: (u32, u32)) -> Result<Value> {
+    let parent = app
+        .get_webview_window("main")
+        .context("Window closed")?
+        .hwnd()?
+        .0 as isize;
     let profile = tempfile::Builder::new().prefix("zero-preview-").tempdir()?;
     let mut guard = ACTIVE
         .lock()
@@ -83,7 +88,7 @@ fn open(app: AppHandle, id: Uuid, page: Page, size: (u32, u32)) -> Result<Value>
                 true
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                native::run(profile.path(), page, size, true, registered, emit)
+                native::run(profile.path(), page, size, Some(parent), registered, emit)
             }));
             clear(id);
             match result {
@@ -123,7 +128,7 @@ fn control(id: Uuid, command: Command) -> Result<Value> {
     Ok(Value::Null)
 }
 
-/// Call when the trusted window is destroyed (including minimize to tray).
+/// Close the isolated child when its trusted host is destroyed.
 pub fn shutdown() {
     let id = ACTIVE
         .lock()
@@ -158,9 +163,40 @@ fn handle(app: AppHandle, action: &str, payload: Value) -> Result<Value> {
         "reload" => Command::Reload,
         "pick" => Command::Pick,
         "cancel" => Command::Cancel,
-        "resize" => {
-            let (w, h) = size(&payload)?;
-            Command::Resize(w, h)
+        "hide" => Command::Hide,
+        "place" => {
+            let bounds = app
+                .get_webview_window("main")
+                .context("Window closed")?
+                .inner_size()?;
+            let pixels = |key: &str| {
+                payload[key]
+                    .as_u64()
+                    .and_then(|v| i32::try_from(v).ok())
+                    .context("Invalid preview position")
+            };
+            let x = pixels("x")?;
+            let y = pixels("y")?;
+            let width = pixels("width")?;
+            let height = pixels("height")?;
+            let zoom = payload["zoom"].as_f64().context("Missing preview scale")?;
+            ensure!(
+                width > 0 && height > 0 && (0.1..=2.0).contains(&zoom),
+                "Invalid preview dimensions"
+            );
+            if x.saturating_add(width) > bounds.width as i32
+                || y.saturating_add(height) > bounds.height as i32
+            {
+                Command::Hide
+            } else {
+                Command::Place {
+                    x,
+                    y,
+                    width,
+                    height,
+                    zoom,
+                }
+            }
         }
         _ => bail!("Unknown visual action."),
     };

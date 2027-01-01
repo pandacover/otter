@@ -23,7 +23,7 @@ const js = await build({
         if (id === '\0fixture')
           return "import {mount} from 'svelte';import Panel from '/src/VisualPanel.svelte';mount(Panel,{target:document.getElementById('app'),props:{threadId:'A',attach:async p=>{if(window.rejectAttach)throw Error('Draft full');window.image=p},notify:()=>{},compose:s=>window.composed=s}})"
         if (id === '\0./bridge')
-          return "export async function call(_,action,payload){if(action==='attach'){window.capture=payload;return {path:payload.videoName||'image.png'}}window.latest=payload;if(action==='open')window.send({id:payload.id,kind:'ready'});}export async function on(_,cb){window.send=cb;return ()=>{}}"
+          return "export async function call(_,action,payload){if(action==='attach'){window.capture=payload;return {path:payload.videoName||'image.png'}}if(action==='place')window.bounds=payload;window.latest=payload;if(action==='open')window.send({id:payload.id,kind:'ready'});}export async function on(_,cb){window.send=cb;return ()=>{}}"
       },
     },
     svelte(),
@@ -92,6 +92,7 @@ try {
   const address = page.getByLabel('Search or enter URL')
   await address.fill('http://localhost:3000')
   await address.press('Enter')
+  await page.waitForFunction(()=>window.bounds?.width>200 && window.bounds?.height>100)
   await btn('Annotate preview').click()
   await page.evaluate(() =>
     window.send({
