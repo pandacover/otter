@@ -44,13 +44,13 @@ impl Fixture {
         Ok((
             fs::read(self.root.join(NAME))?,
             git(&self.root, &["ls-files", "-s", "-z"])?,
-            git(&self.root, &["show-ref"])?,
+            git(&self.root, &["show-ref", "--heads", "--tags"])?,
         ))
     }
 }
 
 #[test]
-fn rewind_multiple_runs_recovery_and_compensation() -> Result<()> {
+fn rewind_multiple_runs_and_compensate_from_git() -> Result<()> {
     let f = Fixture::new()?;
     let request = |action: &str, run: &str| {
         handle(
@@ -61,7 +61,7 @@ fn rewind_multiple_runs_recovery_and_compensation() -> Result<()> {
     };
     let first = f.manifest()?;
     fs::write(f.root.join("remove.txt"), b"gone")?;
-    fs::write(f.root.join(".env"), b"never")?;
+    fs::write(f.root.join("ignored"), b"private")?;
     request("before", "one")?;
     f.write(b"one")?;
     fs::write(f.root.join("add.txt"), b"new")?;
@@ -77,16 +77,15 @@ fn rewind_multiple_runs_recovery_and_compensation() -> Result<()> {
     assert_eq!(preview["paths"], json!(["add.txt", "remove.txt", NAME]));
     assert_eq!(preview["deleted"], json!(["add.txt"]));
     assert_eq!(preview["created"], json!(["remove.txt"]));
-    assert_eq!(preview["excluded"], 1);
+    assert_eq!(preview["excluded"], 0);
     assert_eq!(second, f.manifest()?);
     p["token"] = preview["token"].clone();
     let result = f.call("rewindApply", p.clone())?;
-    let backup = Path::new(result["recovery"].as_str().unwrap());
-    assert_eq!(fs::read(backup.join("files").join(NAME))?, b"two");
-    assert_eq!(fs::read(backup.join("files/add.txt"))?, b"new");
-    let manifest: Value = serde_json::from_slice(&fs::read(backup.join("manifest.json"))?)?;
-    assert_eq!(manifest["absent"], json!(["remove.txt"]));
-    assert!(!backup.join("files/.env").exists());
+    let backup = field(&result, "recovery")?;
+    assert!(backup.contains("/pre-rewind-"));
+    assert_eq!(git(&f.root, &["show", &format!("{backup}:{NAME}")])?, "two");
+    assert_eq!(fs::read(f.root.join("ignored"))?, b"private");
+    assert!(!f.dir.join("recovery").exists());
     assert_eq!(first, f.manifest()?);
     assert_eq!(fs::read(f.root.join("remove.txt"))?, b"gone");
     assert!(!f.root.join("add.txt").exists());
@@ -94,6 +93,7 @@ fn rewind_multiple_runs_recovery_and_compensation() -> Result<()> {
     assert!(f.call("rewindApply", p.clone()).is_err());
     p["token"] = result["token"].clone();
     f.call("rewindUndo", p)?;
+    assert!(git(&f.root, &["for-each-ref", backup])?.is_empty());
     assert_eq!(second, f.manifest()?);
     assert_eq!(fs::read(f.root.join("add.txt"))?, b"new");
     assert!(!f.root.join("remove.txt").exists());
@@ -146,70 +146,6 @@ fn rewind_never_removes_an_existing_file_revealed_by_ignore_changes() -> Result<
 }
 
 #[test]
-fn rewind_shared_checkout_attributes_verified_edits_only() -> Result<()> {
-    let f = Fixture::new()?;
-    fs::write(f.root.join("peer"), b"original")?;
-    let mut peer = json!({"cwd":f.root,"threadId":"peer","runId":"two"});
-    let id = f.call("before", json!({}))?["id"].clone();
-    handle(&f.dir, "before", &peer)?;
-    f.write(b"mine")?;
-    fs::write(f.root.join("peer"), b"theirs")?;
-    fs::write(f.root.join("unknown"), b"shell")?;
-    peer["edits"] = json!([{"path":"peer","before":hash("original"),"after":hash("theirs")}]);
-    handle(&f.dir, "after", &peer)?;
-    assert!(idle(&canonical(&f.root)?).is_err());
-    f.call(
-        "after",
-        json!({"edits":[
-            {"path":NAME,"before":hash("original\r\n"),"after":hash("intermediate")},
-            {"path":NAME,"before":hash("intermediate"),"after":hash("mine")}
-        ]}),
-    )?;
-    assert!(f
-        .call("restorePreview", json!({"path":"peer","id":id}))
-        .is_err());
-    let mut p = json!({"runIds":["turn"]});
-    let preview = f.call("rewindPreview", p.clone())?;
-    assert_eq!(preview["paths"], json!([NAME]));
-    assert_eq!(preview["excluded"], 2);
-    p["token"] = preview["token"].clone();
-    f.call("rewindApply", p)?;
-    assert_eq!(fs::read(f.root.join(NAME))?, b"original\r\n");
-    assert_eq!(fs::read(f.root.join("peer"))?, b"theirs");
-    assert_eq!(fs::read(f.root.join("unknown"))?, b"shell");
-    peer["runIds"] = json!(["two"]);
-    assert_eq!(
-        handle(&f.dir, "rewindPreview", &peer)?["paths"],
-        json!(["peer"])
-    );
-    Ok(())
-}
-
-#[test]
-fn shared_shell_overwrite_cannot_be_attributed_to_a_native_edit() -> Result<()> {
-    let f = Fixture::new()?;
-    let turn = f.call("before", json!({}))?;
-    f.write(b"mine")?;
-    // A peer joined during this run. Its checkpoint may not yet have started
-    // when this run publishes its final snapshot, so the lease flag matters.
-    f.write(b"peer shell")?;
-    f.call(
-        "after",
-        json!({"shared":true,"edits":[
-            {"path":NAME,"before":hash("original\r\n"),"after":hash("mine")}
-        ]}),
-    )?;
-    let preview = f.call("rewindPreview", json!({"runIds":["turn"]}))?;
-    assert_eq!(preview["paths"], json!([]));
-    assert_eq!(preview["excluded"], 1);
-    assert!(f
-        .call("restorePreview", json!({"id":turn["id"],"path":NAME}))
-        .is_err());
-    assert_eq!(fs::read(f.root.join(NAME))?, b"peer shell");
-    Ok(())
-}
-
-#[test]
 fn thread_summary_compares_tracked_edits_with_the_local_upstream() -> Result<()> {
     let repo = Fixture::new()?;
     let summary = || repo.call("threadSummary", json!({}));
@@ -258,46 +194,6 @@ fn combined_checkout_read_distinguishes_unborn_attached_and_detached() -> Result
 }
 
 #[test]
-fn checkpoint_candidates_match_git_lists_with_ignored_and_untracked_files() -> Result<()> {
-    let f = Fixture::new()?;
-    let root = canonical(&f.root)?;
-    fs::write(root.join("ignored"), "force added")?;
-    git(&root, &["add", "-f", "ignored"])?;
-    git(&root, &["mv", NAME, "renamed file"])?;
-    fs::write(root.join(NAME), "recreated")?;
-    fs::create_dir(root.join("folder"))?;
-    fs::write(root.join("folder/untracked file"), "nested")?;
-    fs::write(root.join("folder/ignored"), "ignored untracked")?;
-
-    let (captured, candidates) = checkpoint_state(&root)?;
-    assert_eq!(captured, state(&root)?);
-    assert_eq!(
-        captured.index,
-        hash(git(&root, &["ls-files", "--stage", "-z"])?)
-    );
-    let mut expected: Paths = git(
-        &root,
-        &[
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ],
-    )?
-    .split_terminator('\0')
-    .map(str::to_owned)
-    .collect();
-    expected.remove("ignored");
-    assert_eq!(candidates, expected);
-    assert!(candidates.contains(NAME));
-    assert!(candidates.contains("folder/untracked file"));
-    assert!(!candidates.contains("folder/ignored"));
-    assert!(state(&root.join("folder")).is_err());
-    Ok(())
-}
-
-#[test]
 fn preserves_index_refs_crlf_and_untracked_edits() -> Result<()> {
     let f = Fixture::new()?;
     f.write(b"staged\r\n")?;
@@ -315,74 +211,16 @@ fn preserves_index_refs_crlf_and_untracked_edits() -> Result<()> {
     assert_eq!(summary["id"], id);
     assert_eq!(summary["count"], 2);
     assert_eq!(summary["runId"], "turn");
-    assert!(turn["initial"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|c| c["path"] == NAME && c["staged"] == "M" && c["unstaged"] == "M"));
-    let mut p = json!({"id":id,"path":NAME});
-    let preview = f.call("restorePreview", p.clone())?;
-    assert!(preview["diff"].as_str().unwrap().contains("+my edits"));
-    p["token"] = preview["token"].clone();
-    let recovery = f.call("restore", p.clone())?;
-    assert_eq!(fs::read(recovery["recovery"].as_str().unwrap())?, b"task\n");
+    let mut p = json!({"runIds":["turn"]});
+    p["token"] = f.call("rewindPreview", p.clone())?["token"].clone();
+    let applied = f.call("rewindApply", p.clone())?;
     assert_eq!(original, f.manifest()?);
-    assert_eq!(fs::read(f.root.join("new"))?, b"changed");
-    assert!(f.call("restore", p).is_err());
-    Ok(())
-}
-
-#[test]
-fn external_edit_and_index_drift_block_restore() -> Result<()> {
-    let f = Fixture::new()?;
-    let id = f.call("before", json!({}))?["id"].clone();
-    f.write(b"task")?;
-    f.call("after", json!({}))?;
-    let mut p = json!({"path":NAME,"id":id});
-    p["token"] = f.call("restorePreview", p.clone())?["token"].clone();
-    f.write(b"outside")?;
-    let original = f.manifest()?;
-    assert!(f.call("restore", p.clone()).is_err());
-    assert_eq!(original, f.manifest()?);
-    f.write(b"task")?;
-    git(&f.root, &["add", "--", NAME])?;
-    let original = f.manifest()?;
-    assert!(f.call("restore", p).is_err());
-    assert_eq!(original, f.manifest()?);
-    Ok(())
-}
-
-#[test]
-fn exclusions_rename_and_missing_file_feedback() -> Result<()> {
-    let f = Fixture::new()?;
-    for name in ["ignored", ".env", "credentials.txt"] {
-        fs::write(f.root.join(name), "private")?;
-    }
-    fs::write(f.root.join("binary"), [1, 0, 2])?;
-    fs::write(f.root.join("big"), vec![b'a'; MAX_FILE + 1])?;
-    let start = f.call("before", json!({}))?;
-    assert_eq!(start["excluded"], 4);
-    assert_eq!(start["captured"], 2);
-    let mut comment = json!({"path":NAME,"mode":"file"});
-    comment["revision"] = f.call("read", comment.clone())?["revision"].clone();
-    git(&f.root, &["mv", "--", NAME, "moved.txt"])?;
-    let end = f.call("after", json!({}))?;
-    let status = f.call("status", json!({}))?;
-    assert!(status["changes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|c| c["from"] == NAME && c["path"] == "moved.txt"));
-    assert!(f
-        .call("restorePreview", json!({"id":end["id"],"path":NAME}))
-        .is_err());
-    assert_eq!(
-        f.call("validate", json!({"comments":[comment]}))?["stale"],
-        json!([NAME])
-    );
-    for path in ["binary", "big", "../private", ".git/config", NAME] {
-        assert!(f.call("read", json!({"path":path,"mode":"file"})).is_err());
-    }
+    assert_eq!(fs::read(f.root.join("new"))?, b"personal\n");
+    p["commit"] = applied["commit"].clone();
+    p["token"] = applied["token"].clone();
+    f.call("rewindCommit", p)?;
+    assert!(f.call("history", json!({}))?.as_array().unwrap().is_empty());
+    assert!(!f.dir.join("git.sqlite3").exists());
     Ok(())
 }
 
@@ -396,11 +234,9 @@ fn shared_writers_exclude_git_mutations_even_before_the_first_checkpoint() -> Re
     f.call("status", json!({}))?;
     let mut file = json!({"path":NAME});
     file["token"] = f.call("stagePreview", file.clone())?["token"].clone();
-    for action in [
-        "stage", "unstage", "commit", "restore", "remove", "push", "pr",
-    ] {
+    for action in ["stage", "unstage", "commit", "remove", "push", "pr"] {
         let error = f.call(action, file.clone()).unwrap_err().to_string();
-        assert!(error.contains("Another task"), "{action}: {error}");
+        assert!(error.contains("busy"), "{action}: {error}");
     }
     // The new checkout is independent. Its creation must remain available.
     let checkout = f.call("worktree", json!({"branch":"task/parallel","base":"HEAD"}))?;
@@ -491,12 +327,11 @@ fn added_and_deleted_files_are_reviewable_without_automatic_reversal() -> Result
         let query = json!({"id":id,"mode":"turn","path":path});
         assert!(rows
             .iter()
-            .any(|row| row["path"] == path && row["kind"] == kind && row["reason"].is_string()));
+            .any(|row| row["path"] == path && row["kind"] == kind));
         assert!(f.call("diff", query.clone())?["text"]
             .as_str()
             .unwrap()
             .contains(expected));
-        assert!(f.call("restorePreview", query).is_err());
     }
     Ok(())
 }
@@ -556,47 +391,10 @@ fn interrupted_review_uses_live_bytes_and_never_enables_restore() -> Result<()> 
         .as_str()
         .unwrap()
         .contains("+partial edit"));
-    assert!(f.call("restorePreview", payload.clone()).is_err());
     f.write(b"next edit\n")?;
     assert!(f.call("diff", payload).is_err());
     assert_eq!(f.call("history", json!({}))?[0]["complete"], false);
     f.call("after", json!({}))?;
-    Ok(())
-}
-
-#[test]
-fn purge_only_deleted_threads_keeps_shared_images_and_checkout() -> Result<()> {
-    let f = Fixture::new()?;
-    fs::create_dir_all(&f.dir)?;
-    let sessions = Connection::open(f.dir.join("session.sqlite"))?;
-    sessions.execute_batch(
-        "CREATE TABLE threads(id TEXT PRIMARY KEY); INSERT INTO threads VALUES ('keep')",
-    )?;
-    for thread in ["keep", "deleted"] {
-        let args = json!({"cwd":f.root,"threadId":thread,"runId":"r"});
-        handle(&f.dir, "before", &args)?;
-        if thread == "deleted" {
-            f.write(b"unique\n")?;
-        }
-        handle(&f.dir, "after", &args)?;
-    }
-    let saved = f.manifest()?;
-    let storage = handle(&f.dir, "checkpointStorage", &json!({}))?;
-    assert_eq!(storage["count"], 2);
-    assert_eq!(storage["orphaned"], 1);
-    assert!(handle(&f.dir, "purgeDeleted", &json!({})).is_err());
-    let result = handle(&f.dir, "purgeDeleted", &json!({"confirmed":true}))?;
-    assert_eq!(result["deleted"], 1);
-    assert_eq!(saved, f.manifest()?);
-    let db = database(&f.dir)?;
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM blobs", [], |r| r.get::<_, i64>(0))?,
-        2
-    );
-    assert_eq!(
-        db.query_row("SELECT thread FROM turns", [], |r| r.get::<_, String>(0))?,
-        "keep"
-    );
     Ok(())
 }
 
@@ -639,29 +437,22 @@ fn compare_commits_and_branch_ignores_live_changes() -> Result<()> {
 }
 
 #[test]
-fn retention_keeps_only_a_marker_for_the_ninth_oldest_run() -> Result<()> {
+fn checkout_during_a_turn_is_not_a_file_edit() -> Result<()> {
     let f = Fixture::new()?;
-    // Reuse a valid baseline to exercise pruning without scanning nine times.
-    let id = f.call("before", json!({}))?["id"].as_i64().unwrap();
-    f.call("after", json!({}))?;
-    let db = database(&f.dir)?;
-    for n in 1..8 {
-        db.execute(
-            "INSERT INTO turns(root,thread,run,started,before,after)
-                    SELECT root,thread,?,started,before,after FROM turns WHERE id=?",
-            params![format!("r{n}"), id],
-        )?;
-    }
-    let p = json!({"cwd":f.root,"threadId":"thread","runId":"last"});
-    handle(&f.dir, "before", &p)?;
-    handle(&f.dir, "after", &p)?;
-    assert_eq!(f.call("history", json!({}))?.as_array().unwrap().len(), 8);
-    let summaries = f.call("summaries", json!({}))?;
-    assert!(summaries
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|s| s["runId"] == "turn" && s["expired"] == true));
-    assert!(f.call("turn", json!({"id":id})).is_err());
+    git(&f.root, &["checkout", "-b", "topic"])?;
+    f.write(b"branch content\n")?;
+    git(&f.root, &["commit", "-am", "branch change"])?;
+    git(&f.root, &["checkout", "main"])?;
+    fs::write(f.root.join("dirty"), "before")?;
+    let id = f.call("before", json!({}))?["id"].clone();
+    git(&f.root, &["checkout", "topic"])?;
+    fs::write(f.root.join("dirty"), "after")?;
+    let end = f.call("after", json!({}))?;
+    assert_eq!(end["available"], true, "{end}");
+    let turn = f.call("turn", json!({"id":id}))?;
+    assert_eq!(turn["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(turn["rows"][0]["path"], "dirty");
+    let preview = f.call("rewindPreview", json!({"runIds":["turn"]}))?;
+    assert_eq!(preview["paths"], json!(["dirty"]));
     Ok(())
 }

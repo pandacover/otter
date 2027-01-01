@@ -1,18 +1,32 @@
+// Match the desktop editor preference, restricted to the Rust launcher’s supported editors.
 export const editors = [
-  {value:'notepad',label:'Notepad'},
-  {value:'vscode',label:'VS Code'},
   {value:'cursor',label:'Cursor'},
+  {value:'vscode',label:'VS Code'},
   {value:'zed',label:'Zed'},
+  {value:'notepad',label:'Notepad'},
 ]
 
-const key = 'zero.trustedEditor'
+const key = 't3code:last-editor'
 function preferred() {
-  try { return editors.find(item => item.value === localStorage.getItem(key)) ?? editors[0] }
-  catch { return editors[0] }
+  try {
+    const saved = localStorage.getItem(key)
+    const value = saved ? JSON.parse(saved) : localStorage.getItem('zero.trustedEditor')
+    const selected = editors.find(item => item.value === value)
+    if (selected) return selected
+  } catch {
+    // The webview can deny access to storage.
+  }
+  return editors[3]
 }
 
 export const editor = $state({ current: preferred() })
 export function chooseEditor(value: string) {
-  editor.current = editors.find(item => item.value === value) ?? editors[0]
-  localStorage.setItem(key, editor.current.value)
+  const selected = editors.find(item => item.value === value)
+  if (!selected) return
+  editor.current = selected
+  try { localStorage.setItem(key, JSON.stringify(value)) } catch { /* session only */ }
+}
+
+export function clipboardPath(path: string, cwd: string) {
+  return /^(?:[a-z]:[\\/]|\\\\)/i.test(cwd) ? path.replaceAll('/', '\\') : path
 }

@@ -1,6 +1,6 @@
 //! Read-only PR polling. No repository command, shell, webhook or write endpoint.
 use anyhow::{bail, ensure, Context, Result};
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -32,6 +32,11 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
            watch TEXT NOT NULL REFERENCES pr_watches(id) ON DELETE CASCADE,
            head TEXT NOT NULL, check_key TEXT NOT NULL, PRIMARY KEY(watch,head,check_key)
          );
+         CREATE TABLE IF NOT EXISTS pr_status(
+           watch TEXT PRIMARY KEY REFERENCES pr_watches(id) ON DELETE CASCADE,
+           title TEXT NOT NULL, comments INTEGER NOT NULL, reviews INTEGER NOT NULL,
+           conflict INTEGER NOT NULL, checks TEXT NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS pr_throttle(id INTEGER PRIMARY KEY, until_at INTEGER NOT NULL);
          INSERT OR IGNORE INTO pr_throttle VALUES(1,0);",
     )?;
@@ -40,15 +45,16 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
 
 pub(super) fn list(db: &Connection, project: &str) -> Result<Value> {
     let mut stmt = db.prepare(
-        "SELECT id,url,thread,next_at,state,head,detail FROM pr_watches
-         WHERE project=? ORDER BY next_at IS NULL,rowid DESC",
+        "SELECT id,url,thread,next_at,state,head,detail,title,checks,conflict FROM pr_watches
+         LEFT JOIN pr_status ON watch=id WHERE project=? ORDER BY next_at IS NULL,pr_watches.rowid DESC",
     )?;
     let rows = stmt.query_map([project], |row| {
         Ok(json!({
             "id":row.get::<_,String>(0)?, "url":row.get::<_,String>(1)?,
             "threadId":row.get::<_,String>(2)?, "next":row.get::<_,Option<i64>>(3)?,
             "state":row.get::<_,String>(4)?, "head":row.get::<_,String>(5)?,
-            "detail":row.get::<_,String>(6)?
+            "detail":row.get::<_,String>(6)?, "title":row.get::<_,Option<String>>(7)?,
+            "checks":row.get::<_,Option<String>>(8)?, "conflict":row.get::<_,Option<bool>>(9)?
         }))
     })?;
     Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
@@ -123,6 +129,14 @@ pub(super) fn next(db: &Connection) -> Result<Option<i64>> {
 struct Pull {
     url: String,
     head_ref_oid: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    comments: Vec<serde::de::IgnoredAny>,
+    #[serde(default)]
+    reviews: Vec<serde::de::IgnoredAny>,
+    #[serde(default)]
+    mergeable: String,
     state: String,
     #[serde(deserialize_with = "checks")]
     status_check_rollup: Vec<Check>,
@@ -150,6 +164,13 @@ enum Check {
 }
 
 impl Check {
+    fn pending(&self) -> bool {
+        match self {
+            Self::CheckRun { conclusion, .. } => conclusion.as_deref().is_none_or(str::is_empty),
+            Self::StatusContext { state, .. } => matches!(state.as_str(), "PENDING" | "EXPECTED"),
+        }
+    }
+
     // A rerun of a check on the same head should not send another alert.
     fn failure(&self) -> Option<(String, String)> {
         match self {
@@ -257,7 +278,7 @@ fn fetch(url: &str) -> Result<Pull> {
             "view",
             &url,
             "--json",
-            "url,state,headRefOid,statusCheckRollup",
+            "url,title,state,headRefOid,statusCheckRollup,comments,reviews,mergeable",
         ])
         .env("GH_HOST", "github.com")
         .env("GH_PROMPT_DISABLED", "1")
@@ -408,10 +429,75 @@ fn tick_with(
                     )?);
                 }
                 let total = pr.status_check_rollup.len();
-                let detail = if total == 0 {
-                    "No checks reported".to_string()
+                let pending = pr
+                    .status_check_rollup
+                    .iter()
+                    .filter(|c| c.pending())
+                    .count();
+                let checks = if total == 0 {
+                    "none"
+                } else if count > 0 {
+                    "failing"
+                } else if pending > 0 {
+                    "pending"
                 } else {
-                    format!("{count} of {total} checks need attention")
+                    "passing"
+                };
+                let conflict = pr.mergeable == "CONFLICTING";
+                let comments = pr.comments.len() as i64;
+                let reviews = pr.reviews.len() as i64;
+                let previous = tx
+                    .query_row(
+                        "SELECT comments,reviews,conflict,checks FROM pr_status WHERE watch=?",
+                        [&id],
+                        |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, bool>(2)?,
+                                r.get::<_, String>(3)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                let mut changes = Vec::new();
+                if let Some((old_comments, old_reviews, old_conflict, old_checks)) = previous {
+                    if comments > old_comments {
+                        changes.push("New comment");
+                    }
+                    if reviews > old_reviews {
+                        changes.push("New review");
+                    }
+                    if conflict && !old_conflict {
+                        changes.push("Branch conflicts");
+                    }
+                    if checks == "passing" && old_checks != "passing" {
+                        changes.push("Checks passed");
+                    }
+                } else if conflict {
+                    changes.push("Branch conflicts");
+                }
+                if !changes.is_empty() {
+                    events.push(super::activity(
+                        &tx,
+                        &project,
+                        &thread,
+                        "pr-change",
+                        &format!("{name} · {}", changes.join(" · ")),
+                        &format!("{url}\nHead {head}"),
+                        now,
+                    )?);
+                }
+                // Store counts only. Comment and review bodies never become agent input.
+                tx.execute(
+                    "INSERT OR REPLACE INTO pr_status VALUES(?,?,?,?,?,?)",
+                    params![id, pr.title, comments, reviews, conflict, checks],
+                )?;
+                let detail = match checks {
+                    "none" => "No checks reported".to_owned(),
+                    "pending" => format!("{pending} of {total} checks pending"),
+                    "failing" => format!("{count} of {total} checks need attention"),
+                    _ => format!("All {total} checks passed"),
                 };
                 ("watching", Some(now + INTERVAL), detail)
             } else {
@@ -540,6 +626,34 @@ mod tests {
             "terminal watch was polled"
         ))?
         .is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn check_completion_discussion_and_conflicts_are_reported_once() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        fixture(&mut db)?;
+        for i in 0..3 {
+            let events = tick_with(&mut db, START + i * INTERVAL, |url| {
+                let mut pr = snapshot(url, "a", "OPEN")?;
+                if i > 0 {
+                    pr.status_check_rollup
+                        .retain(|c| !c.pending() && c.failure().is_none());
+                    pr.comments.push(serde::de::IgnoredAny);
+                    pr.reviews.push(serde::de::IgnoredAny);
+                    pr.mergeable = "CONFLICTING".into();
+                }
+                Ok(pr)
+            })?;
+            assert_eq!(events.len(), 1);
+            assert_eq!(
+                events[0]["kind"],
+                ["pr-failure", "pr-change", "pr-update"][i as usize]
+            );
+        }
+        let status = list(&db, "sample")?;
+        assert_eq!(status[0]["checks"], "passing");
+        assert_eq!(status[0]["conflict"], true);
         Ok(())
     }
 

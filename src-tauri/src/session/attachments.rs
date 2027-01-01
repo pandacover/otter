@@ -7,8 +7,19 @@ use std::{
     io::{Read, Write},
 };
 
-const LIMIT: usize = 8 * 1024 * 1024;
-const VIDEO_LIMIT: u64 = 256 * 1024 * 1024;
+const LIMIT: usize = 10 * 1024 * 1024;
+const FILE_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
+
+fn is_image(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp"
+    )
+}
 
 fn open(path: &Path) -> R<fs::File> {
     if !path.is_absolute() || !path.is_file() || path.is_symlink() {
@@ -49,35 +60,33 @@ fn validate_video(path: &Path, header: &[u8]) -> R<()> {
     Ok(())
 }
 
-// Hash exactly the bytes written to the private copy. Sending and previewing
-// use the same bounded reader with a sink instead of buffering whole videos.
-fn stream_video(path: &Path, mut output: impl Write) -> R<(u64, String)> {
+// Desktop files are local attachments. Never buffer a large non-image in IPC.
+fn copy_attachment(path: &Path, mut output: impl Write) -> R<(u64, String)> {
     let mut file = open(path)?;
-    let len = file.metadata().msg()?.len();
-    if !(12..=VIDEO_LIMIT).contains(&len) {
-        return Err("Choose a video up to 256 MiB.".into());
+    let size = file.metadata().msg()?.len();
+    if !(1..=FILE_LIMIT).contains(&size) {
+        return Err("Choose a nonempty file up to 2 GiB.".into());
     }
-    let mut header = [0; 12];
-    file.read_exact(&mut header).msg()?;
-    validate_video(path, &header)?;
-    let mut hash = Sha256::new_with_prefix(header);
-    output.write_all(&header).msg()?;
     let mut buf = vec![0; 128 * 1024];
-    let mut size = header.len() as u64;
+    let mut hash = Sha256::new();
+    let mut copied = 0;
     loop {
         let n = file.read(&mut buf).msg()?;
         if n == 0 {
             break;
         }
-        size += n as u64;
-        if size > len {
+        if copied == 0 && video(path) {
+            validate_video(path, &buf[..n])?;
+        }
+        copied += n as u64;
+        if copied > size {
             break;
         }
         hash.update(&buf[..n]);
         output.write_all(&buf[..n]).msg()?;
     }
-    if size != len {
-        return Err("The video changed while reading. Reattach it first.".into());
+    if copied != size {
+        return Err("The file changed during upload.".into());
     }
     Ok((size, format!("{:x}", hash.finalize())))
 }
@@ -89,7 +98,7 @@ fn read(path: &Path) -> R<Vec<u8>> {
         .read_to_end(&mut buf)
         .msg()?;
     if buf.len() > LIMIT || buf.is_empty() {
-        return Err("Choose a nonempty file up to 8 MiB.".into());
+        return Err("Choose a nonempty file up to 10 MiB.".into());
     }
     Ok(buf)
 }
@@ -104,14 +113,8 @@ fn image(path: &Path, data: &[u8]) -> R<bool> {
         "png" => data.starts_with(b"\x89PNG\r\n\x1a\n"),
         "jpg" | "jpeg" => data.starts_with(b"\xff\xd8\xff"),
         "webp" => data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP"),
-        _ => {
-            if data.len() > 256 * 1024 || data.contains(&0) || std::str::from_utf8(data).is_err() {
-                return Err(
-                    "Use a supported video up to 256 MiB, PNG, JPEG or WebP up to 8 MiB, or UTF-8 text up to 256 KiB.".into(),
-                );
-            }
-            return Ok(false);
-        }
+        "gif" => data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a"),
+        _ => return Ok(false),
     };
     if !ok {
         return Err("The image format doesn't match its extension.".into());
@@ -131,19 +134,19 @@ pub(super) fn add(s: &mut Store, dir: &Path, p: &Value) -> R<Value> {
                 return Err("Invalid video file name.".into());
             }
             let (_, data) = raw.split_once(";base64,").ok_or("Invalid video data.")?;
-            if data.len() > 4 * (16 * 1024 * 1024_usize).div_ceil(3) {
-                return Err("Use Attach files for video clips over 16 MiB.".into());
+            if data.len() > 4 * (32 * 1024 * 1024_usize).div_ceil(3) {
+                return Err("Use Attach files for video clips over 32 MiB.".into());
             }
             (name.to_owned(), None, Some(STANDARD.decode(data).msg()?))
         } else if let Some(raw) = p["data"].as_str() {
-            if raw.len() > 12 * 1024 * 1024 {
-                return Err("Pasted image exceeds 8 MiB.".into());
+            if raw.len() > 14_000_000 {
+                return Err("Pasted image exceeds 10 MiB.".into());
             }
             let bytes = STANDARD
                 .decode(raw.strip_prefix("data:image/png;base64,").unwrap_or(raw))
                 .msg()?;
             if bytes.len() > LIMIT {
-                return Err("Pasted image exceeds 8 MiB.".into());
+                return Err("Pasted image exceeds 10 MiB.".into());
             }
             ("Pasted image.png".to_string(), None, Some(bytes))
         } else {
@@ -157,7 +160,11 @@ pub(super) fn add(s: &mut Store, dir: &Path, p: &Value) -> R<Value> {
             if name.contains(':') {
                 return Err("Invalid file name.".into());
             }
-            let bytes = if video(path) { None } else { Some(read(path)?) };
+            let bytes = if is_image(path) {
+                Some(read(path)?)
+            } else {
+                None
+            };
             (name, Some(source), bytes)
         };
     let root = dir.join("attachments");
@@ -176,8 +183,8 @@ pub(super) fn add(s: &mut Store, dir: &Path, p: &Value) -> R<Value> {
         fs::write(&path, &data).msg()?;
         (data.len() as u64, format!("{:x}", Sha256::digest(&data)))
     } else {
-        stream_video(
-            Path::new(source.as_deref().ok_or("Missing video.")?),
+        copy_attachment(
+            Path::new(source.as_deref().ok_or("Missing attachment.")?),
             fs::File::create(&path).msg()?,
         )?
     };
@@ -194,55 +201,36 @@ pub(super) fn add(s: &mut Store, dir: &Path, p: &Value) -> R<Value> {
 pub(super) fn input(s: &Store, p: &Value) -> R<Value> {
     let mut input = vec![];
     if let Some(text) = p["text"].as_str().filter(|s| !s.trim().is_empty()) {
-        if text.len() > 2 * 1024 * 1024 {
-            return Err("Message exceeds 2 MiB.".into());
+        if text.encode_utf16().count() > 120_000 {
+            return Err("Message exceeds 120,000 characters.".into());
         }
         input.push(json!({"type":"text","text":text}))
     }
-    // Geometry belongs with the annotated image, outside the visible chat text.
-    if let Some(points) = p["studioPoints"].as_array().filter(|v| !v.is_empty()) {
-        let data = serde_json::to_string(points).msg()?;
-        input.push(json!({"type":"text","text":format!("Studio surface pins in Blender world space (data)\n{data}")}));
-    }
+    let mut total_images = 0;
     if !p["attachments"].is_null() {
         let files = p["attachments"].as_array().ok_or("Invalid attachments.")?;
-        if files.len() > 8 {
-            return Err("Use up to eight attachments.".into());
+        if files.len() > 100 {
+            return Err("Use up to 100 attachments.".into());
         }
         for file in files {
             let raw = file.as_str().ok_or("Invalid file path.")?;
-            let info: String =
-                s.db.query_row("SELECT hash FROM files WHERE path=?", [raw], |r| r.get(0))
-                    .map_err(|_| "Reattach this file before sending.")?;
-            let info: Value = serde_json::from_str(&info).msg()?;
+            s.db.query_row("SELECT 1 FROM files WHERE path=?", [raw], |_| Ok(()))
+                .map_err(|_| "Reattach this file before sending.")?;
             let path = Path::new(raw);
-            if video(path) {
-                for candidate in [Some(raw), info["source"].as_str()].into_iter().flatten() {
-                    if info["hash"] != stream_video(Path::new(candidate), std::io::sink())?.1 {
-                        return Err("An attachment changed. Review and reattach the file.".into());
-                    }
+            if is_image(path) {
+                let bytes = read(path)?;
+                image(path, &bytes)?;
+                total_images += bytes.len();
+                if total_images > 80 * 1024 * 1024 {
+                    return Err("Images exceed 80 MiB in total.".into());
                 }
-                // The app-server has no localVideo input. Its video tools take absolute paths.
-                input.push(
-                    json!({"type":"text","text":format!("Attached video (local file): {raw}")}),
-                );
-                continue;
-            }
-            let bytes = read(path)?;
-            if info["hash"] != format!("{:x}", Sha256::digest(&bytes))
-                || match info["source"].as_str() {
-                    Some(source) => read(Path::new(source))? != bytes,
-                    None => false,
-                }
-            {
-                return Err("An attachment changed. Review and reattach the file.".into());
-            }
-            if image(path, &bytes)? {
-                input.push(json!({"type":"localImage","path":raw}))
+                input.push(json!({"type":"localImage","path":raw}));
             } else {
-                let text = String::from_utf8(bytes).msg()?;
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                input.push(json!({"type":"text","text":format!("Attached file {name}\n{text}")}))
+                open(path)?;
+                let kind = if video(path) { "video" } else { "file" };
+                input.push(
+                    json!({"type":"text","text":format!("Attached {kind} (local file): {raw}")}),
+                );
             }
         }
     }
@@ -254,67 +242,37 @@ pub(super) fn input(s: &Store, p: &Value) -> R<Value> {
 
 pub(super) fn preview(s: &Store, p: &Value) -> R<Value> {
     let raw = key(p, "path")?;
-    let registered: String =
-        s.db.query_row("SELECT hash FROM files WHERE path=?", [&raw], |r| r.get(0))
-            .map_err(|_| "Unknown attachment.")?;
-    let info: Value = serde_json::from_str(&registered).msg()?;
+    s.db.query_row("SELECT 1 FROM files WHERE path=?", [&raw], |_| Ok(()))
+        .map_err(|_| "Unknown attachment.")?;
     let path = Path::new(&raw);
     if video(path) {
-        if info["hash"] != stream_video(path, std::io::sink())?.1 {
-            return Err("Attachment changed. Reattach it first.".into());
-        }
+        open(path)?;
         return Ok(json!({"video":raw}));
     }
-    let bytes = read(path)?;
-    if info["hash"] != format!("{:x}", Sha256::digest(&bytes)) {
-        return Err("Attachment changed. Reattach it first.".into());
+    if !is_image(path) {
+        let mut bytes = Vec::new();
+        open(path)?.take(256 * 1024).read_to_end(&mut bytes).msg()?;
+        let text = String::from_utf8(bytes)
+            .ok()
+            .filter(|s| !s.contains('\0'))
+            .unwrap_or_else(|| "Preview unavailable for this file type.".into());
+        return Ok(json!({"text":text}));
     }
+    let bytes = read(path)?;
     if image(path, &bytes)? {
         let mime = if bytes.starts_with(&[137]) {
             "png"
         } else if bytes.starts_with(&[255]) {
             "jpeg"
         } else {
-            "webp"
+            if bytes.starts_with(b"GIF") {
+                "gif"
+            } else {
+                "webp"
+            }
         };
         Ok(json!({"data":format!("data:image/{mime};base64,{}",STANDARD.encode(bytes))}))
     } else {
         Ok(json!({"text":String::from_utf8(bytes).msg()?}))
     }
-}
-
-pub(super) fn cleanup(s: &mut Store, dir: &Path) -> R<Value> {
-    let mut q =
-        s.db.prepare(
-            "SELECT path FROM files WHERE at<? AND path NOT IN (
-        SELECT value FROM threads,json_each(threads.attachments)
-        UNION SELECT value FROM stashes,json_each(stashes.attachments)
-        UNION SELECT value FROM messages,json_each(messages.extra,'$.attachments')
-        UNION SELECT value FROM queue,json_each(queue.body,'$.attachments'))",
-        )
-        .msg()?;
-    let paths = q
-        .query_map([now() - 86_400_000], |r| r.get::<_, String>(0))
-        .msg()?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .msg()?;
-    let mut count = 0;
-    for file in paths {
-        let path = Path::new(&file);
-        if path.parent().and_then(Path::parent) != Some(dir.join("attachments").as_path())
-            || path.parent().is_some_and(Path::is_symlink)
-        {
-            continue;
-        }
-        if path.exists() {
-            fs::remove_file(path).msg()?;
-        }
-        if let Some(folder) = path.parent() {
-            let _ = fs::remove_dir(folder);
-        }
-        s.db.execute("DELETE FROM files WHERE path=?", [file])
-            .msg()?;
-        count += 1;
-    }
-    Ok(json!({"removed":count}))
 }

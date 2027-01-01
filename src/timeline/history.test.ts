@@ -79,19 +79,6 @@ describe('visible history', () => {
 })
 
 describe('request scope', () => {
-  it('shows the exact workspace operation before answering an MCP approval', () => {
-    const approval = (tool_name: string, tool_params: unknown) => request('mcpServer/elicitation/request', {
-      serverName: 'zero_workspace', mode: 'form', questions: [],
-      _meta: { codex_approval_kind: 'mcp_tool_call', tool_name, tool_params }
-    }, ['submit', 'decline'])
-    const edit = { path: 'settings.txt', edits: [{ old: '30', new: '45' }] }
-    expect(JSON.parse(describeRequest(approval('zero_edit', edit)).changes)).toEqual(edit)
-    const shell = approval('zero_shell', { command: 'git status' })
-    expect(describeRequest(shell).command).toBe('git status')
-    expect(response(shell, 'submit', [])?.answers).toEqual({})
-    expect(response(approval('zero_edit', {}), 'submit', [])).toBeUndefined()
-    expect(response(approval('zero_shell', {}), 'submit', [])).toBeUndefined()
-  })
   it('rechecks offered decisions at dispatch time and returns only the opaque request binding', () => {
     const req = request('item/commandExecution/requestApproval', { command: 'cargo check', reason: 'build' })
     expect(response(req, 'accept', [])).toEqual({ threadId: 'a', requestId: 'process:11', decision: 'accept' })

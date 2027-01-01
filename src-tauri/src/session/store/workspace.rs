@@ -1,5 +1,5 @@
 use super::*;
-use crate::session::{native_tools::STUDIO_TOOLS_VERSION, permissions, speed};
+use crate::session::{permissions, speed};
 
 fn project_row(row: &Row<'_>) -> rusqlite::Result<Value> {
     Ok(json!({
@@ -27,13 +27,13 @@ fn thread_row(row: &Row<'_>) -> rusqlite::Result<Value> {
     ] {
         value[key] = Value::from(row.get::<_, Option<String>>(column)?);
     }
-    value["readOnly"] = row.get::<_, bool>("read_only")?.into();
+    let inherited =
+        row.get::<_, bool>("inherited_read_only")? || row.get::<_, bool>("parent_locked")?;
+    value["readOnly"] = json!(inherited || row.get::<_, bool>("read_only")?);
     value["permission"] = json!(permissions::mode(&value));
     if value["serviceTier"].is_null() {
         value["serviceTier"] = json!("default");
     }
-    value["permissionLocked"] =
-        json!(row.get::<_, bool>("inherited_read_only")? || row.get::<_, bool>("parent_locked")?);
     value["pinned"] = row.get::<_, bool>("pinned")?.into();
     value["archived"] = row.get::<_, bool>("archived")?.into();
     value["updated"] = row.get::<_, i64>("updated")?.into();
@@ -101,10 +101,10 @@ impl Store {
                  (SELECT substr(m.text,1,120) FROM messages m
                  WHERE m.thread_id=t.id AND m.role='assistant' AND m.text<>''
                  ORDER BY m.seq DESC LIMIT 1) AS preview,
-                 t.status='idle' AND t.title='New task' AND t.native_id IS NULL
+                 t.status='idle' AND t.title IN ('New task','New thread') AND t.native_id IS NULL
                  AND t.parent_id IS NULL AND NOT t.archived AND NOT t.pinned
                  AND json_remove(t.extra,'$.permission','$.plan')='{}' AND NOT EXISTS(SELECT 1 FROM messages WHERE thread_id=t.id)
-                 AND NOT EXISTS(SELECT 1 FROM stashes WHERE thread_id=t.id) AS placeholder
+                 AS placeholder
                  FROM threads t ORDER BY t.pinned DESC,t.updated DESC,t.rowid DESC",
             )?
             .query_map([], |row| {
@@ -121,7 +121,7 @@ impl Store {
         let mut defaults = json!({});
         let mut rows = self
             .db
-            .prepare("SELECT scope,mode FROM permission_defaults")?;
+            .prepare("SELECT scope,CASE WHEN mode='readOnly' THEN 'supervised' ELSE mode END FROM permission_defaults")?;
         for pair in rows.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })? {
@@ -208,16 +208,13 @@ impl Store {
         if cwd != original {
             let busy = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM threads WHERE project_id=? AND
-                (status IN ('starting','running','waiting','stopping','needsReview')
+                (status IN ('starting','running','waiting','stopping')
                 OR json_extract(extra,'$.checkpointPending')=1
                 OR json_extract(extra,'$.goal.status')='active'))",
                 [id],
                 |r| r.get::<_, bool>(0),
             )?;
-            ensure!(
-                !busy,
-                "Resolve active and interrupted tasks before moving a project."
-            );
+            ensure!(!busy, "Finish active tasks before moving a project.");
             // Worktrees have separate destinations that remain bound to their original paths.
             tx.execute(
                 "UPDATE threads SET cwd=? WHERE project_id=? AND cwd=?",
@@ -253,20 +250,26 @@ impl Store {
         } else {
             false
         };
-        let permission = if inherited || flag(p, "readOnly", false)? {
-            "readOnly".to_string()
+        let permission = if inherited {
+            "supervised".to_string()
         } else if let Some(mode) = p["permission"].as_str() {
             mode.to_owned()
-        } else if linked || p["readOnly"].is_boolean() {
+        } else if linked {
             "edits".to_string()
         } else {
-            self.db.query_row("SELECT mode FROM permission_defaults WHERE scope IN ('',?) ORDER BY scope DESC LIMIT 1",
-                [project_id], |r| r.get::<_,String>(0)).optional()?.unwrap_or_else(|| "edits".into())
+            self.db
+                .query_row(
+                    "SELECT CASE WHEN mode='readOnly' THEN 'supervised' ELSE mode END
+                FROM permission_defaults WHERE scope IN ('',?) ORDER BY scope DESC LIMIT 1",
+                    [project_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| "edits".into())
         };
         ensure!(permissions::valid(&permission), "Unknown permission mode.");
-        let read_only = permission == "readOnly";
         let id = Uuid::new_v4().to_string();
-        let title = label(p, "title", "New task")?;
+        let title = label(p, "title", "New thread")?;
         let mut extra = json!({"permission":permission,"plan":flag(p,"plan",false)?});
         // Leave Standard implicit so empty tasks remain reusable placeholders.
         let tier = speed::selection(p, &Value::Null)?;
@@ -276,12 +279,6 @@ impl Store {
         if linked && native.is_some() {
             if let Some(turn) = p["forkTurnId"].as_str() {
                 extra["forkTurnId"] = json!(turn);
-            }
-            if matches!(
-                p["dynamicToolsVersion"].as_u64(),
-                Some(1..=STUDIO_TOOLS_VERSION)
-            ) {
-                extra["dynamicToolsVersion"] = p["dynamicToolsVersion"].clone();
             }
         }
         let tx = self.db.transaction()?;
@@ -297,7 +294,7 @@ impl Store {
                 p["model"].as_str(),
                 p["effort"].as_str(),
                 parent,
-                read_only,
+                inherited,
                 inherited,
                 now(),
                 extra.to_string()
@@ -326,19 +323,12 @@ impl Store {
                 "Stop this task or resolve its outcome before archiving."
             );
         }
-        let permission = match p["permission"].as_str() {
-            Some(mode) => mode,
-            None if p["readOnly"].is_boolean() && old["readOnly"] != p["readOnly"] => {
-                if p["readOnly"] == true {
-                    "readOnly"
-                } else {
-                    "edits"
-                }
-            }
-            None => permissions::mode(&old),
-        };
+        let permission = p["permission"]
+            .as_str()
+            .unwrap_or_else(|| permissions::mode(&old));
         ensure!(permissions::valid(permission), "Unknown permission mode.");
-        let read_only = permission == "readOnly";
+        // A legacy restricted child stays restricted even if its parent is later removed.
+        let read_only = old["readOnly"] == true && permission == "supervised";
         let plan = flag(p, "plan", old["plan"] == true)?;
         let model = p.get("model").unwrap_or(&old["model"]).as_str();
         let effort = p.get("effort").unwrap_or(&old["effort"]).as_str();
@@ -353,10 +343,17 @@ impl Store {
                 editable(&old),
                 "Wait for the run to finish before changing options."
             );
-            if !read_only {
+            if !read_only && old["readOnly"] == true {
+                let inherited: bool = self.db.query_row(
+                    "SELECT inherited_read_only OR EXISTS(
+                        SELECT 1 FROM threads parent WHERE parent.id=t.parent_id AND parent.read_only
+                    ) FROM threads t WHERE t.id=?",
+                    [id],
+                    |row| row.get(0),
+                )?;
                 ensure!(
-                    old["permissionLocked"] != true,
-                    "This task inherits read-only access from its parent."
+                    !inherited,
+                    "This thread inherits read-only access from its parent."
                 );
             }
         }

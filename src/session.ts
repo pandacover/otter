@@ -12,7 +12,6 @@ export type ThreadStatus =
   | 'needsReview'
 export type Permission = 'readOnly' | 'supervised' | 'edits' | 'auto' | 'full'
 export interface Thread {
-  writers?: {id:string;title:string;paths:string[];commandActive:boolean}[]
   permission?: Permission
   permissionLocked?: boolean
   plan?: boolean
@@ -55,7 +54,7 @@ export function isVideo(path: string) {
 }
 
 export function threadLabel(t:Thread) {
-  return t.title==='New task' && t.draftLabel ? t.draftLabel : t.title || 'New task'
+  return (t.title==='New thread'||t.title==='New task') && t.draftLabel ? t.draftLabel : t.title || 'New thread'
 }
 
 export interface Model {
@@ -159,7 +158,7 @@ export type Hit = {
   seq?: number
   archived?: boolean
 }
-export type SessionEvent = { kind: string; seq: number; threadId?: string; error?: string; usage?: unknown; commandActive?: boolean; paths?: string[] }
+export type SessionEvent = { kind:string; seq:number; threadId?:string; error?:string; usage?:unknown }
 export const initial: Snapshot = {
   projects: [],
   threads: [],
@@ -195,7 +194,7 @@ export function shortcut(event: KeyboardEvent) {
     event.ctrlKey && 'Ctrl',
     event.altKey && 'Alt',
     event.shiftKey && 'Shift',
-    event.key === ' ' ? 'Space' : event.key.length === 1 ? event.key.toUpperCase() : event.key,
+    event.key === '{' ? '[' : event.key === '}' ? ']' : event.key === ' ' ? 'Space' : event.key.length === 1 ? event.key.toUpperCase() : event.key,
   ]
     .filter(Boolean)
     .join('+')
@@ -204,13 +203,13 @@ export const matchKey = (event: KeyboardEvent, key: string) => !!key && shortcut
 export const keys = {
   search: 'Ctrl+K',
   newTask: 'Ctrl+N',
-  projects: 'Ctrl+O',
+  projects: 'Ctrl+Alt+O',
   sidebar: 'Ctrl+B',
   settings: 'Ctrl+,',
-  prev: 'Alt+ArrowUp',
-  next: 'Alt+ArrowDown',
-  changes: 'Ctrl+Shift+G',
-  activity: 'Ctrl+Shift+A',
+  prev: 'Ctrl+Shift+[',
+  next: 'Ctrl+Shift+]',
+  changes: 'Ctrl+D',
+  activity: 'Ctrl+Shift+B',
   focus: 'Ctrl+L',
   send: 'Enter',
   stop: 'Ctrl+Shift+X',
@@ -218,12 +217,12 @@ export const keys = {
 export type Action = keyof typeof keys
 export const captions: Record<Action, string> = {
   search: 'Search and commands',
-  newTask: 'New task',
+  newTask: 'New thread',
   projects: 'Open folder',
   sidebar: 'Toggle sidebar',
   settings: 'Settings',
-  prev: 'Previous task',
-  next: 'Next task',
+  prev: 'Previous thread',
+  next: 'Next thread',
   changes: 'Changes and files',
   activity: 'Activity',
   focus: 'Focus composer',
@@ -242,13 +241,7 @@ export function bindingError(bindings: typeof keys, action: Action, key: string)
   const clash = (Object.keys(bindings) as Action[]).find((id) => id !== action && bindings[id] === key)
   return clash ? 'Already used for ' + captions[clash].toLowerCase() + '.' : ''
 }
-export const backgrounds = [
-  { id:'sunset', name:'Ember Bay' },
-  { id:'alpine', name:'Blue Hour' },
-  { id:'meadow', name:'Meadow Line' },
-  { id:'observatory', name:'Observatory' },
-  { id:'plain', name:'Plain' }
-] as const
+
 
 export interface Preferences {
   theme: 'light' | 'dark' | 'system'
@@ -256,14 +249,13 @@ export interface Preferences {
   notifications: boolean
   promptSuggestions: boolean
   bindings: typeof keys
+  followUpBehavior: 'queue'|'steer'
+  keepRunningInTray: boolean
   reconnect?: boolean
-  background: typeof backgrounds[number]['id']
-  favoriteModels: string[]
   density: 'detailed' | 'compact'
   sidebar: boolean
   sidebarWidth: number
   width: number
-  hiddenProjects?: string[]
   collapsed: string[]
   unread: string[]
 }
@@ -273,20 +265,25 @@ export const defaults: Preferences = {
   notifications: true,
   promptSuggestions: true,
   bindings: keys,
-  background: 'sunset',
-  favoriteModels: [],
   density: 'detailed',
   sidebar: true,
-  sidebarWidth: 260,
+  followUpBehavior: 'steer',
+  keepRunningInTray: false,
+  sidebarWidth: 256,
   width: 0, // Follow the window until the user resizes the review pane.
-  hiddenProjects: [],
   collapsed: [],
   unread: [],
 }
 export function preferences(): Preferences {
   try {
     const p = JSON.parse(localStorage.getItem('zero.prefs') || '{}')
-    return { ...defaults, ...p, bindings: { ...keys, ...p.bindings } }
+    const bindings = { ...keys }
+    const prior = {projects:'Ctrl+O',prev:'Alt+ArrowUp',next:'Alt+ArrowDown',changes:'Ctrl+Shift+G',activity:'Ctrl+Shift+A'} as Partial<typeof keys>
+    for (const key of Object.keys(keys) as Action[]) {
+      const saved = p.bindings?.[key]
+      if (typeof saved === 'string' && saved !== prior[key]) bindings[key] = saved
+    }
+    return { ...defaults, ...p, bindings }
   } catch {
     return structuredClone(defaults)
   }

@@ -3,7 +3,7 @@ use tempfile::{tempdir, TempDir};
 
 fn setup() -> (TempDir, Store, Value, Value) {
     let dir = tempdir().unwrap();
-    let mut store = Store::open_profile(dir.path(), false).unwrap();
+    let mut store = Store::open_history(dir.path(), false).unwrap();
     let project = store
         .action("project", &json!({"scratch":true,"name":"日本語 Project"}))
         .unwrap();
@@ -93,7 +93,7 @@ fn compact_history_defers_large_command_results_and_keeps_search_and_detail() {
 }
 
 #[test]
-fn permission_defaults_only_apply_to_new_threads_and_read_only_children_stay_locked() {
+fn permission_defaults_only_apply_to_new_threads_and_preserve_inherited_restrictions() {
     let (dir, mut s, project, original) = setup();
     let payload = json!({"projectId":project["id"]});
     let id = original["id"].as_str().unwrap();
@@ -114,23 +114,25 @@ fn permission_defaults_only_apply_to_new_threads_and_read_only_children_stay_loc
         s.action("create", &payload).unwrap()["permission"],
         "supervised"
     );
-    s.action(
-        "update",
-        &json!({"threadId":id,"permission":"readOnly","plan":true}),
-    )
-    .unwrap();
+    assert!(s
+        .action("update", &json!({"threadId":id,"permission":"readOnly"}))
+        .is_err());
+    s.db.execute("UPDATE threads SET read_only=1 WHERE id=?", [id])
+        .unwrap();
+    s.action("update", &json!({"threadId":id,"plan":true}))
+        .unwrap();
     let child = s
         .action(
             "createLinked",
             &json!({"parentId":id,"projectId":project["id"],"permission":"full"}),
         )
         .unwrap();
-    assert_eq!(child["permission"], "readOnly");
-    assert_eq!(child["permissionLocked"], true);
+    assert_eq!(child["permission"], "supervised");
+    assert_eq!(child["readOnly"], true);
     s.action("update", &json!({"threadId":id,"permission":"auto"}))
         .unwrap();
     drop(s);
-    let mut s = Store::open_profile(dir.path(), false).unwrap();
+    let mut s = Store::open_history(dir.path(), false).unwrap();
     let current = s.thread(id).unwrap();
     assert_eq!(current["permission"], "auto");
     assert_eq!(current["plan"], true);
@@ -175,7 +177,7 @@ fn empty_tasks_are_distinct_from_threads_with_saved_work() {
     let stash = store
         .action("stash", &json!({"threadId":id,"text":"Keep this"}))
         .unwrap();
-    assert!(!placeholder(&store));
+    assert!(placeholder(&store));
     store
         .action("deleteStash", &json!({"threadId":id,"id":stash["id"]}))
         .unwrap();
@@ -184,6 +186,22 @@ fn empty_tasks_are_distinct_from_threads_with_saved_work() {
         .message(&json!({"id":"first","threadId":id,"role":"user","text":"Hello"}))
         .unwrap();
     assert!(!placeholder(&store));
+}
+
+#[test]
+fn draft_limits_count_utf16_units_and_allow_one_hundred_files() {
+    let (dir, mut s, _, thread) = setup();
+    let mut draft = json!({"threadId":thread["id"], "text":"🌸".repeat(60_000),
+        "attachments":vec![dir.path().join("attachment.png"); 100]});
+    s.action("draft", &draft).unwrap();
+    draft["text"] = json!("🌸".repeat(60_001));
+    assert!(s.action("draft", &draft).is_err());
+    draft["text"] = json!("");
+    draft["attachments"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(dir.path().join("last.txt")));
+    assert!(s.action("draft", &draft).is_err());
 }
 
 #[test]
@@ -198,16 +216,17 @@ fn restore_drafts_and_expire_active_runs_without_replay() {
     s.db.execute("UPDATE threads SET native_id='saved',status='waiting',extra=json_object('runId','running')",[]).unwrap();
     assert!(s.action("delete", &draft).is_err());
     drop(s);
-    let mut s = Store::open_profile(dir.path(), false).unwrap();
+    let mut s = Store::open_history(dir.path(), false).unwrap();
     let snapshot = s.action("snapshot", &Value::Null).unwrap();
     assert_eq!(snapshot["activeId"], id);
     let saved = s.thread(id).unwrap();
-    assert_eq!(saved["status"], "needsReview");
+    assert_eq!(saved["status"], "partial");
     assert_eq!(saved["nativeId"], "saved");
     assert_eq!(saved["runId"], "running");
     assert_eq!(saved["draft"], draft["text"]);
     assert_eq!(saved["attachments"], draft["attachments"]);
-    assert!(s.action("delete", &draft).is_err());
+    s.action("update", &json!({"threadId":id,"plan":true}))
+        .unwrap();
     assert_eq!(s.action("stashes", &draft).unwrap()[0], stash);
     let remove = json!({"threadId":id,"id":stash["id"]});
     s.action("deleteStash", &remove).unwrap();
@@ -301,8 +320,11 @@ fn scratch_promotion_and_relocation_preserve_history_and_permissions() {
             &json!({"projectId":project["id"],"nativeId":"spoof"})
         )
         .is_err());
-    s.action("update", &json!({"threadId":t["id"],"readOnly":true}))
-        .unwrap();
+    s.db.execute(
+        "UPDATE threads SET read_only=1 WHERE id=?",
+        [t["id"].as_str().unwrap()],
+    )
+    .unwrap();
     let child = s
         .action(
             "createLinked",
@@ -327,7 +349,10 @@ fn scratch_promotion_and_relocation_preserve_history_and_permissions() {
     );
     s.action("delete", &json!({"threadId":t["id"]})).unwrap();
     assert!(s
-        .action("update", &json!({"threadId":child["id"],"readOnly":false}))
+        .action(
+            "update",
+            &json!({"threadId":child["id"],"permission":"edits"})
+        )
         .is_err());
 }
 
@@ -348,7 +373,7 @@ fn no_false_save_after_storage_full_or_interrupted_transaction() {
     s.db.execute_batch("BEGIN; UPDATE threads SET draft='uncommitted'")
         .unwrap();
     drop(s);
-    let mut s = Store::open_profile(dir.path(), false).unwrap();
+    let mut s = Store::open_history(dir.path(), false).unwrap();
     assert_eq!(s.thread(id).unwrap()["draft"], "");
     assert_eq!(
         s.action("history", &message).unwrap()["messages"][0]["text"],
@@ -356,11 +381,11 @@ fn no_false_save_after_storage_full_or_interrupted_transaction() {
     );
     s.db.execute_batch("PRAGMA user_version=99").unwrap();
     drop(s);
-    assert!(Store::open_profile(dir.path(), false).is_err());
+    assert!(Store::open_history(dir.path(), false).is_err());
 }
 
 #[test]
-fn storage_counts_the_database_and_owned_files_only() {
+fn deleting_threads_preserves_global_stash_attachments() {
     let (dir, mut s, project, thread) = setup();
     let source = Path::new(project["cwd"].as_str().unwrap()).join("source.txt");
     fs::write(&source, b"project contents").unwrap();
@@ -371,23 +396,17 @@ fn storage_counts_the_database_and_owned_files_only() {
     let draft = json!({"threadId":thread["id"],"text":"first","attachments":[path]});
     s.action("stash", &draft).unwrap();
     s.action("draft", &draft).unwrap();
-    let stored = s.action("storage", &json!({})).unwrap();
-    assert_eq!(stored["attachmentBytes"], 6);
-    assert_eq!(
-        stored["bytes"],
-        stored["databaseBytes"].as_u64().unwrap() + 6
-    );
     s.action("delete", &draft).unwrap();
     assert!(path.exists());
     assert!(source.exists());
-    assert_eq!(s.action("stashes", &draft).unwrap(), json!([]));
+    assert_eq!(s.action("stashes", &draft).unwrap()[0]["text"], "first");
     assert!(s.action("snapshot", &json!({})).unwrap()["activeId"].is_null());
 }
 
 #[test]
-fn benchmark_profile_is_isolated_idempotent_and_paged() {
+fn benchmark_history_is_isolated_idempotent_and_paged() {
     let (dir, real, _, thread) = setup();
-    let mut s = Store::open_profile(dir.path(), true).unwrap();
+    let mut s = Store::open_history(dir.path(), true).unwrap();
     let snapshot = s.action("snapshot", &Value::Null).unwrap();
     assert_eq!(snapshot["projects"].as_array().unwrap().len(), 20);
     assert_eq!(snapshot["threads"].as_array().unwrap().len(), 1000);
@@ -404,11 +423,41 @@ fn benchmark_profile_is_isolated_idempotent_and_paged() {
         .iter()
         .any(|h| h["seq"].is_number()));
     drop(s);
-    let s = Store::open_profile(dir.path(), true).unwrap();
+    let s = Store::open_history(dir.path(), true).unwrap();
     assert_eq!(
         s.db.query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, i64>(0))
             .unwrap(),
         100000
     );
     assert_eq!(real.thread(thread["id"].as_str().unwrap()).unwrap(), thread);
+}
+
+#[test]
+fn global_stash_migration_preserves_entries_when_original_thread_is_deleted() {
+    let (dir, s, _, thread) = setup();
+    s.db.execute_batch(
+        "DROP TABLE stashes;
+        CREATE TABLE stashes (
+          id TEXT PRIMARY KEY NOT NULL,
+          thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+          name TEXT NOT NULL, text TEXT NOT NULL,
+          attachments TEXT NOT NULL CHECK (json_type(attachments)='array'), created INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX saved ON stashes(thread_id,created DESC);
+        PRAGMA user_version=1;",
+    )
+    .unwrap();
+    s.db.execute(
+        "INSERT INTO stashes VALUES ('a',?,'Saved draft','hello','[]',1)",
+        [thread["id"].as_str().unwrap()],
+    )
+    .unwrap();
+    drop(s);
+    let mut migrated = Store::open_history(dir.path(), false).unwrap();
+    let params = json!({"threadId":thread["id"]});
+    migrated.action("delete", &params).unwrap();
+    assert_eq!(
+        migrated.action("stashes", &params).unwrap()[0]["text"],
+        "hello"
+    );
 }

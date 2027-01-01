@@ -1,26 +1,19 @@
 <script lang="ts">
-  import Panorama from './Panorama.svelte'
-  import Picker from './Picker.svelte'
-  import { permissionOptions } from './permissions'
-  import type { Permission } from './session'
-  import { editor, editors, chooseEditor } from './editor.svelte'
-  import { onMount } from 'svelte'
-  import { ExternalLink, RefreshCw, Terminal, PanelsTopLeft, Keyboard, HardDrive, Info, X } from 'lucide-svelte'
-  import Modal from './Modal.svelte'
-  import Usage from './Usage.svelte'
-  import Updates from './Updates.svelte'
-  import { call } from './bridge'
+  import { onMount, tick } from 'svelte'
   import {
-    reason,
-    shortcut,
-    bindingError,
-    backgrounds,
-    keys,
-    captions,
-    type Action,
-    type Preferences,
-    type Snapshot,
+    Bot, ChevronRight, ExternalLink, Info, Keyboard, Lock, MessagesSquare, Palette, PenLine,
+    RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, ShieldOff, X,
+  } from 'lucide-svelte'
+  import Picker from './Picker.svelte'
+  import Updates from './Updates.svelte'
+  import Usage from './Usage.svelte'
+  import { call } from './bridge'
+  import { permissionOptions } from './permissions'
+  import {
+    reason, shortcut, bindingError, keys, captions, defaults,
+    type Action, type Permission, type Preferences, type Snapshot,
   } from './session'
+
   let {
     data,
     prefs = $bindable(),
@@ -30,6 +23,7 @@
     loginId = $bindable(),
     active,
     connectOnOpen = false,
+    usageOnOpen = false,
   }: {
     data: Snapshot
     prefs: Preferences
@@ -39,92 +33,168 @@
     loginId: string
     active?: string
     connectOnOpen?: boolean
+    usageOnOpen?: boolean
   } = $props()
-  const tabs = [
-    {name:'Codex', icon:Terminal}, {name:'Workspace', icon:PanelsTopLeft},
-    {name:'Shortcuts', icon:Keyboard}, {name:'Storage', icon:HardDrive}, {name:'About', icon:Info},
+
+  const pages = [
+    { name:'General', icon:Settings2, group:'Preferences' },
+    { name:'Appearance', icon:Palette, group:'Preferences' },
+    { name:'Keybindings', icon:Keyboard, group:'Preferences' },
+    { name:'Providers', icon:Bot, group:'Agents' },
+    { name:'Threads', icon:MessagesSquare, group:'Agents' },
+    { name:'About', icon:Info, group:'More' },
   ]
-  function navigate(event: KeyboardEvent, index: number) {
-    const next = { ArrowUp:index-1, ArrowDown:index+1, Home:0, End:tabs.length-1 }[event.key]
-    if (next == null || busy) return
-    event.preventDefault()
-    const name = tabs[(next + tabs.length) % tabs.length].name
-    document.getElementById('tab-'+name)?.focus()
-    tab(name)
-  }
-  let page = $state('Codex'),
-    busy = $state(''),
-    error = $state(''),
-    info = $state(''),
-    bytes = $state<number>(),
-    version = $state(''),
-    recording = $state<Action>()
+  const actions = (Object.keys(keys) as Action[]).sort((a,b) => captions[a].localeCompare(captions[b]))
+  const entries = [
+    ['General', 'tray', 'Keep running in system tray', 'close background'],
+    ['General', 'notifications', 'Thread notifications', 'system alerts desktop'],
+    ['Appearance', 'appearance', 'Color scheme', 'theme light dark system mode'],
+    ['Appearance', 'density', 'Sidebar thread rows', 'density compact detailed'],
+    ['Appearance', 'size', 'Text size', 'font typography messages'],
+    ['Keybindings', 'shortcuts', 'Keybindings', 'keyboard shortcuts'],
+    ...actions.map(action => ['Keybindings', 'key-'+action, captions[action], keys[action]]),
+    ['Providers', 'codex', 'ChatGPT account', 'sign in login connect Codex'],
+    ['Providers', 'usage', 'Usage', 'Codex ChatGPT tokens context limits'],
+    ['Threads', 'permissions', 'Permissions', 'new thread default supervised auto accept edits full access'],
+    ['Threads', 'follow-ups', 'Follow-up behavior', 'steer queue follow-up'],
+    ['Threads', 'suggestions', 'Suggest next prompt', 'suggestions text generation predictions'],
+    ['About', 'version', 'Version', 'app updates'],
+  ]
+  let dialog: HTMLDialogElement
+  let search: HTMLInputElement
   let mounted = false
-  let permissionProject = $state('')
-  const defaults = $derived(data.permissionDefaults ?? {})
+  let backdrop = false
+  let page = $state('General')
+  let query = $state('')
+  let compactSearch = $state(false)
+  let resultIndex = $state(0)
+  let busy = $state('')
+  let error = $state('')
+  let project = $state('')
+  let keyQuery = $state('')
+  let recording = $state<Action>()
+  let draft = $state('')
+  let signInUrl = $state('')
+  const results = $derived(entries.filter(entry => matches(entry.join(' '), query)))
+  const filtered = $derived(actions.filter(action => matches(captions[action]+' '+prefs.bindings[action], keyQuery)))
   const choices = $derived(permissionOptions(data))
-  const globalMode = $derived(defaults[''] ?? 'edits')
-  function saveDefault(permission:Permission|'inherit') {
-    const projectId = permissionProject || undefined
-    void run('permission', async () => {
-      await call('session','permissionDefault',{projectId, permission:permission==='inherit' ? null : permission})
-      await refresh()
-    })
-  }
+  const mode = $derived(data.permissionDefaults?.[project] ?? data.permissionDefaults?.[''] ?? 'edits')
+  const selected = $derived(choices.find(option => option.value === mode) ?? choices[0])
+  const modeIcons = { supervised:Lock, edits:PenLine, auto:ShieldCheck, full:ShieldOff }
+  const ModeIcon = $derived(modeIcons[selected.value])
+  const threadUsage = $derived(data.threads.find(t => t.id === active)?.usage)
+
   onMount(() => {
     mounted = true
-    if (connectOnOpen && !data.connected) void run('connect', connect)
-    void call<string>('shell', 'version')
-      .then((v) => (version = v))
-      .catch(() => {})
+    if (usageOnOpen) {
+      page='Providers'
+      void tick().then(()=>document.getElementById('usage')?.focus())
+    } else if (connectOnOpen) {
+      page = 'Providers'
+      if (!data.connected) void run('connect', connect)
+    }
+    dialog.showModal()
+    dialog.focus()
     return () => {
       mounted = false
+      dialog.close()
     }
   })
-  async function run(label: string, job: () => Promise<unknown>, message = '') {
+
+  function matches(value: string, input: string) {
+    const text = value.toLowerCase()
+    return input.trim().toLowerCase().split(/\s+/).every(word => text.includes(word))
+  }
+  async function navigate(name: string, id?: string) {
+    page = name
+    query = keyQuery = error = ''
+    recording = undefined
+    compactSearch = false
+    await tick()
+    if (!id) return
+    const row = document.getElementById(id)
+    row?.focus({ preventScroll:true })
+    row?.scrollIntoView({ block:'center' })
+    row?.animate?.([{ backgroundColor:'var(--selected)' }, { backgroundColor:'transparent' }], 1200)
+  }
+  async function focusSearch() {
+    compactSearch = window.innerWidth < 768
+    await tick()
+    search.focus()
+    search.select()
+  }
+  function keydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing) return
+    if (event.key === 'Escape' && (query || compactSearch)) {
+      event.preventDefault()
+      query = ''
+      compactSearch = false
+      dialog.focus()
+    } else if (event.key === '/' && !event.ctrlKey && !event.altKey && !event.metaKey && !(event.target instanceof HTMLInputElement)) {
+      event.preventDefault()
+      void focusSearch()
+    } else if (event.target === search && query.trim() && results.length) {
+      if (event.key === 'Enter') {
+        event.preventDefault()
+        const [name,id] = results[resultIndex]
+        void navigate(name,id)
+      } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+        event.preventDefault()
+        resultIndex = (resultIndex + (event.key === 'ArrowUp' ? -1 : 1) + results.length) % results.length
+        document.getElementById('result-'+resultIndex)?.scrollIntoView({ block:'nearest' })
+      }
+    }
+  }
+  function navigateByKey(event: KeyboardEvent, index: number) {
+    const next = { ArrowUp:index-1, ArrowDown:index+1, Home:0, End:pages.length-1 }[event.key]
+    if (next == null) return
+    event.preventDefault()
+    document.getElementById('page-'+pages[(next+pages.length)%pages.length].name)?.focus()
+  }
+  async function run(label: string, job: () => Promise<unknown>) {
     if (busy) return
     busy = label
     error = ''
-    info = ''
+    const source = page
     try {
       await job()
-      info = message
-    } catch (e) {
-      error = reason(e)
-      if (!mounted) notify(error)
+    } catch (cause) {
+      if (mounted && source === page) error = reason(cause)
+      else notify(reason(cause))
     } finally {
       busy = ''
     }
   }
-  let snapshots = $state<{count:number; bytes:number; orphaned:number}>()
-  let confirmCleanup = $state(false)
-  async function storage() {
-    confirmCleanup = false
-    snapshots = await call('git', 'checkpointStorage')
-    bytes = (await call<{ bytes: number }>('session', 'storage')).bytes
+  function savePermission(permission: Permission | null) {
+    void run('permission', async () => {
+      await call('session','permissionDefault',{ projectId:project || undefined, permission })
+      await refresh()
+    })
   }
-  function tab(name: string) {
-    if (busy) return
-    page = name
-    error = ''
-    info = ''
-    recording = undefined
-    if (name === 'Storage') void run('storage', storage)
+  function notifications(value: string) {
+    const enabled = value === 'notifications'
+    void run('notify', async () => {
+      await call('shell','notifications',{ enabled })
+      prefs.notifications = enabled
+    })
   }
   async function connect() {
-    await call('session', 'connect')
+    await call('session','connect')
     await refresh()
-    if (data.account) loginId = ''
+    if (data.account) loginId = signInUrl = ''
   }
   async function login() {
-    const reply = await call<{ loginId: string; authUrl: string }>('session', 'login')
+    if (!data.connected) await connect()
+    if (data.account) return
+    const reply = await call<{ loginId:string; authUrl:string }>('session','login')
     loginId = reply.loginId
-    await call('shell', 'open', { path: reply.authUrl })
+    signInUrl = reply.authUrl
+    await call('shell','open',{ path:signInUrl })
   }
   function record(event: KeyboardEvent, action: Action) {
     if (event.key === 'Tab') return
-    event.stopPropagation()
     event.preventDefault()
+    event.stopPropagation()
     if (event.key === 'Escape') {
       recording = undefined
       error = ''
@@ -133,218 +203,418 @@
     const key = shortcut(event)
     if (!key) return
     error = bindingError(prefs.bindings, action, key)
+    draft = error ? '' : key
+  }
+  function saveKey(action: Action, key: string) {
+    error = bindingError(prefs.bindings, action, key)
     if (error) return
-    prefs.bindings[action] = key
+    prefs.bindings = { ...prefs.bindings, [action]:key }
     recording = undefined
   }
 </script>
-<Modal title="Settings" {close} width={960} plain>
+
+{#snippet reset(label: string, action: () => void)}
+  <button class="z-icon reset" aria-label={label} title={label} onclick={action} disabled={!!busy}><RotateCcw size={12}/></button>
+{/snippet}
+
+{#snippet wireframe(dark: boolean, split: boolean)}
+  <span class={['wire',{dark,split}]}>
+    <i class="sidebar"></i><i class="find"></i><i class="thread"></i>
+    <i class="bubble"></i><i class="reply"></i>
+    <i class="composer"></i>
+    <i class="popup">
+      {#each ['#34d399','var(--send)','#fbbf24'] as color}
+        <i style:background={color}></i>
+      {/each}
+    </i>
+  </span>
+{/snippet}
+
+<dialog bind:this={dialog} aria-label="Settings" data-app-modal onkeydown={keydown}
+  oncancel={e => { e.preventDefault(); close() }}
+  onpointerdown={e => backdrop = e.target === dialog}
+  onpointerup={e => { if (backdrop && e.target === dialog) close(); backdrop = false }}>
   <div class="settings">
-    <div class="rail">
-      <h2>Settings</h2>
-      <div role="tablist" aria-label="Settings sections" aria-orientation="vertical">
-        {#each tabs as item,i}
-          <button type="button" role="tab" id={'tab-'+item.name} aria-selected={item.name===page}
-            aria-controls="settings-page" tabindex={item.name===page?0:-1} aria-disabled={!!busy}
-            class="z-row" onclick={()=>tab(item.name)} onkeydown={e=>navigate(e,i)}>
-            <item.icon size={16}/>{item.name}
+    <nav aria-label="Settings sections" class={{expanded:compactSearch}}>
+      <button class="compact z-icon" aria-label="Search settings" onclick={focusSearch}><Search size={16}/></button>
+      <div class="search">
+        <Search size={16}/>
+        <input type="text" bind:this={search} bind:value={query} oninput={() => resultIndex = 0}
+          placeholder="Search" aria-label="Search settings" role="combobox" aria-autocomplete="list"
+          aria-expanded={!!query.trim() && !!results.length} aria-controls={query.trim() ? 'results' : undefined}
+          aria-activedescendant={query.trim() && results.length ? 'result-'+resultIndex : undefined}/>
+        {#if query || compactSearch}
+          <button class="z-icon reset" aria-label="Clear settings search" onclick={() => { query = ''; compactSearch = false }}>
+            <X size={12}/>
           </button>
-        {/each}
+        {:else}<kbd>/</kbd>{/if}
       </div>
-    </div>
-    <div class="pane">
-      <header class="z-flex">
-        <h3 class="z-fill">{page}</h3>
-        <button class="z-icon" aria-label="Close" onclick={close}><X size={17}/></button>
-      </header>
-      {#key page}
-      <div class="details" id="settings-page" role="tabpanel" aria-labelledby={'tab-'+page} tabindex="0">
-    {#if page==='Codex'}
-      <section>
-        <div class="z-flex">
-          <div class="z-fill"><b>{data.connected?data.account||'Signed out':'Connect to Codex'}</b>
-            <div class="z-mute">{data.version?'Codex '+data.version:'Use your installed Codex CLI.'}</div>
-          </div>
-          <button data-focus class="z-btn" disabled={!!busy} onclick={()=>run('connect',connect)}><RefreshCw size={14}/>{busy==='connect'?'Checking…':data.connected?'Refresh':'Connect'}</button>
-        </div>
-        <p class="z-mute">Zero keeps its own local Codex history and sign-in. Earlier conversations may still appear in the original Codex profile.</p>
-        {#if !data.connected}
-          <button class="link" onclick={()=>run('help',()=>call('shell','open',{path:'https://developers.openai.com/codex/cli/'}))}>Install or update Codex <ExternalLink size={13}/></button>
-        {:else if !data.account}
-          {#if loginId}
-            <p class="z-mute">Finish in your browser, then refresh your account here.</p>
-            <button class="z-btn" disabled={!!busy} onclick={()=>run('cancel',async()=>{await call('session','cancelLogin',{loginId});loginId=''})}>Cancel sign-in</button>
-          {:else}
-            <button class="z-primary login" disabled={!!busy} onclick={()=>run('login',login)}>Sign in with ChatGPT <ExternalLink size={14}/></button>
-          {/if}
-        {/if}
-      </section>
-      <section>
-        <b>New task permissions</b>
-        <p class="z-mute">Applies to new tasks only. Projects can override the default.</p>
-        <div class="permission-defaults">
-          <Picker label="Apply permissions to" disabled={!!busy} value={permissionProject}
-            options={[{value:'',label:'All projects'}, ...data.projects.map(p=>({value:p.id,label:p.name,detail:p.cwd}))]}
-            onchange={v=>permissionProject=v}/>
-          <Picker label="Default permission" disabled={!!busy}
-            value={permissionProject ? defaults[permissionProject] ?? 'inherit' : globalMode}
-            options={permissionProject ? [{value:'inherit' as const,label:'Use default',detail:choices.find(o=>o.value===globalMode)?.label},...choices] : choices}
-            onchange={saveDefault}/>
-        </div>
-        {#if data.policyKnown===false}<p class="z-mute">Codex could not report managed restrictions. Zero verifies access before sending.</p>{/if}
-      </section>
-      <section>
-        <b>Usage</b>
-        <Usage usage={data.threads.find(t=>t.id===active)?.usage} limits={data.rateLimits}/>
-      </section>
-    {:else if page==='Workspace'}
-      <section class="z-flex">
-        <div class="z-fill"><b>Open files in</b>
-          <div class="z-mute">VS Code, Cursor and Zed support line links. Choose an editor installed in its standard Windows folder.</div>
-        </div>
-        <Picker label="External editor" value={editor.current.value} options={editors}
-          onchange={value=>run('editor',async()=>chooseEditor(value))}/>
-      </section>
-      <section class="z-flex">
-        <b class="z-fill">Appearance</b>
-        <div class="theme">
-          <Picker label="Appearance" value={prefs.theme} onchange={v=>prefs.theme=v}
-            options={[{value:'system',label:'Use system'}, {value:'light',label:'Light'}, {value:'dark',label:'Dark'}] as const}/>
-        </div>
-      </section>
-      <section>
-        <b>Empty chat background</b>
-        <div class="backgrounds">
-          {#each backgrounds as option}
-            <button aria-pressed={prefs.background===option.id} onclick={()=>prefs.background=option.id}>
-              <span class={{observatory:option.id==='observatory'}}><Panorama scene={option.id} thumbnail/></span>
-              {option.name}
+      {#if query.trim()}
+        <div role="listbox" id="results" aria-label="Settings search results">
+          {#each results as [name,id,title],i}
+            <button class="result" role="option" tabindex="-1" id={'result-'+i} aria-selected={resultIndex === i}
+              onmousemove={() => resultIndex = i} onclick={() => navigate(name,id)}>
+              <span>{title}</span><small>{name}</small>
             </button>
           {/each}
         </div>
-      </section>
-      <section class="z-flex">
-        <div class="z-fill"><b>Thread density</b><div class="z-mute">Detailed rows show a preview of the latest reply.</div></div>
-        <Picker label="Thread density" value={prefs.density} variant="inline" onchange={v=>prefs.density=v}
-          options={[{value:'detailed',label:'Detailed'},{value:'compact',label:'Compact'}] as const}/>
-      </section>
-      <section><label class="z-flex">
-        <b class="z-fill">Reading size</b><input type="range" min="13" max="22" step="1" bind:value={prefs.size}/>{prefs.size}px
-      </label>
-      <p class="sample" style:font-size={prefs.size+'px'}>This is how messages will look in your conversations.</p></section>
-      <label class="z-flex"><span class="z-fill"><b>Suggest a follow-up</b>
-        <div class="z-mute">Show a draft after a reply. Press Tab to accept it. Clear your draft to see it again until the next turn. Suggestions use an extra Codex request.</div></span>
-        <input type="checkbox" bind:checked={prefs.promptSuggestions}/>
-      </label>
-      <label class="z-flex"><span class="z-fill"><b>Desktop notifications</b>
-        <div class="z-mute">When Zero is in the background, show task updates without message content.</div></span>
-        <input type="checkbox" checked={prefs.notifications} disabled={!!busy} onchange={e=>{
-          const enabled=e.currentTarget.checked
-          e.currentTarget.checked=prefs.notifications
-          void run('notify',async()=>{await call('shell','notifications',{enabled});prefs.notifications=enabled})
-        }}/>
-      </label>
-    {:else if page==='Shortcuts'}
-      {#each (Object.keys(keys) as Action[]) as action}
-        <div class="z-flex binding"><span class="z-fill">{captions[action]}</span>
-          <button class="z-btn" onclick={()=>recording=action} onblur={()=>recording=undefined}
-            onkeydown={event=>recording===action&&record(event,action)}>
-            {recording===action?'Press shortcut…':prefs.bindings[action]}
-          </button>
+        {#if !results.length}<p role="status">No settings found</p>{/if}
+      {:else}
+        {#each ['Preferences','Agents','More'] as group}
+          <div class="group" role="group" aria-label={group}>
+            {#if group === 'Agents'}<h4>{group}</h4>{/if}
+            {#each pages as item,i}
+              {#if group === item.group}
+                <button class="z-row" id={'page-'+item.name} aria-label={item.name} title={item.name}
+                  aria-current={page === item.name ? 'page' : undefined}
+                  onclick={() => navigate(item.name)} onkeydown={e => navigateByKey(e,i)}>
+                  <item.icon size={16}/><span>{item.name}</span>
+                </button>
+              {/if}
+            {/each}
+          </div>
+        {/each}
+      {/if}
+    </nav>
+    <div class="pane">
+      <header class="z-flex">
+        <span>Settings</span><ChevronRight size={14}/><h1 class="z-fill">{page}</h1>
+        <button class="z-icon" aria-label="Close" onclick={close}><X size={16}/></button>
+      </header>
+      {#key page}
+        <div class="scroll">
+          <div class="content">
+            {#if page === 'General'}
+              <section>
+                <h2>System tray</h2>
+          <div class="row" id="tray" tabindex="-1">
+            <h3>Keep running in system tray</h3>
+            <input type="checkbox" role="switch" aria-label="Keep running in system tray" bind:checked={prefs.keepRunningInTray}/>
+          </div>
+          <h2>Notifications</h2>
+                <div class="card">
+                  <div class="row" id="notifications" tabindex="-1">
+                    <div>
+                      <h3>Thread notifications</h3>
+                      <p>System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while T3 Code is open.</p>
+                    </div>
+                    <div class="wide">
+                      <Picker label="Thread notifications" disabled={!!busy} value={prefs.notifications ? 'notifications' : 'off'}
+                        options={[{ value:'off', label:'Off' },{ value:'notifications', label:'Notifications only' }]}
+                        onchange={notifications}/>
+                    </div>
+                  </div>
+                </div>
+              </section>
+            {:else if page === 'Appearance'}
+              <section id="appearance" tabindex="-1">
+                <h2>Color scheme</h2>
+                <div class="tiles" role="group" aria-label="Appearance mode">
+                  {#each ['system','light','dark'] as mode}
+                    <button aria-pressed={prefs.theme === mode} aria-label={mode === 'system' ? 'Follow the system appearance' : 'Use '+mode+' mode'}
+                      onclick={() => prefs.theme = mode as Preferences['theme']}>
+                      <span class="preview" aria-hidden="true">
+                        {#if mode !== 'dark'}{@render wireframe(false, mode === 'system')}{/if}
+                        {#if mode !== 'light'}{@render wireframe(true, mode === 'system')}{/if}
+                      </span>
+                      {mode === 'system' ? 'System' : mode === 'light' ? 'Light' : 'Dark'}
+                    </button>
+                  {/each}
+                </div>
+              </section>
+              <section>
+                <h2>Interface</h2>
+                <div class="card">
+                  <div class="row" id="density" tabindex="-1">
+                    <div>
+                      <h3>Sidebar thread rows
+                        {#if prefs.density !== defaults.density}
+                          {@render reset('Reset thread density to default', () => prefs.density = defaults.density)}
+                        {/if}
+                      </h3>
+                      <p>Choose whether thread rows show a preview of the latest reply.</p>
+                    </div>
+                    <Picker label="Thread density" value={prefs.density} onchange={v => prefs.density = v}
+                      options={[{value:'detailed',label:'Detailed'},{value:'compact',label:'Compact'}] as const}/>
+                  </div>
+                </div>
+              </section>
+              <section>
+                <h2>Typography</h2>
+                <div class="card">
+                  <div class="row" id="size" tabindex="-1">
+                    <h3>Text size
+                      {#if prefs.size !== defaults.size}
+                        {@render reset('Reset text size to default', () => prefs.size = defaults.size)}
+                      {/if}
+                    </h3>
+                    <label class="z-flex">
+                      <input type="range" min="13" max="22" step="1" aria-label="Text size" bind:value={prefs.size}/>
+                      {prefs.size}px
+                    </label>
+                  </div>
+                </div>
+              </section>
+            {:else if page === 'Keybindings'}
+              <section id="shortcuts" tabindex="-1">
+                <h2>Keybindings</h2>
+                <label class="key-search z-field z-flex">
+                  <Search size={16}/>
+                  <input placeholder="Search keybindings" aria-label="Search keybindings" bind:value={keyQuery}
+                    oninput={() => { recording = undefined; error = '' }}/>
+                </label>
+                <div class="card">
+                  {#each filtered as action (action)}
+                    {const custom = $derived(prefs.bindings[action] !== keys[action])}
+                    <div class="row binding" tabindex="-1" id={'key-'+action}>
+                      <h3>{captions[action]}{#if custom}<small>User</small>{/if}</h3>
+                      <div class="z-flex">
+                        {#if custom}
+                          {@render reset('Reset to default', () => saveKey(action, keys[action]))}
+                        {/if}
+                        {#if recording === action}
+                          <input class="z-field capture" readonly aria-label={'Keybinding for '+captions[action]} placeholder="Press shortcut"
+                            value={draft} onkeydown={event => record(event,action)}/>
+                          <button class="z-btn" onclick={() => { recording = undefined; error = '' }}>Cancel</button>
+                          <button class="z-primary" disabled={!draft} onclick={() => saveKey(action,draft)}>Save</button>
+                        {:else}
+                          <button class="key" aria-label={'Edit shortcut for '+captions[action]+': '+prefs.bindings[action]}
+                            onclick={async () => {
+                              recording = action
+                              draft = error = ''
+                              await tick()
+                              dialog.querySelector<HTMLInputElement>('.capture')?.focus()
+                            }}>
+                            {#each prefs.bindings[action].split('+') as key}<kbd>{key}</kbd>{/each}
+                          </button>
+                        {/if}
+                      </div>
+                    </div>
+                  {:else}
+                    <p class="empty">No keybindings match your search.</p>
+                  {/each}
+                </div>
+              </section>
+            {:else if page === 'Providers'}
+              <section>
+                <h2>Codex</h2>
+                <div class="card">
+                  <div class="row" id="codex" tabindex="-1">
+                    <div>
+                      <h3>ChatGPT account</h3>
+                      <p role="status">
+                        {#if data.connected && data.account}{data.account}
+                        {:else if loginId}Waiting for you to finish in your browser…
+                        {:else if busy === 'login'}Starting sign-in…
+                        {:else if busy === 'connect'}Preparing sign-in…
+                        {:else}Use your ChatGPT subscription.{/if}
+                      </p>
+                      {#if !data.connected && !busy}
+                        <button class="download" onclick={() => run('help', () => call('shell','open',{ path:'https://developers.openai.com/codex/cli/' }))}>
+                          Codex download <ExternalLink size={12}/>
+                        </button>
+                      {/if}
+                    </div>
+                    <div class="controls">
+                      {#if data.connected && data.account}
+                        <button class="z-btn" disabled={!!busy} onclick={() => run('connect', connect)}><RefreshCw size={14}/>Refresh</button>
+                      {:else if loginId}
+                        {#if signInUrl}
+                          <button class="z-btn" disabled={!!busy} onclick={() => run('open',() => call('shell','open',{ path:signInUrl }))}>Open sign-in page</button>
+                        {/if}
+                        <button class="z-btn" disabled={!!busy} onclick={() => run('connect',connect)}>Retry connection</button>
+                        <button class="z-btn" aria-label="Cancel sign-in" disabled={!!busy} onclick={() => run('cancel',async () => {
+                          await call('session','cancelLogin',{ loginId })
+                          loginId = signInUrl = ''
+                        })}>Cancel</button>
+                      {:else}
+                        <button class="z-primary" disabled={!!busy} onclick={() => run('login',login)}>Continue with ChatGPT</button>
+                      {/if}
+                    </div>
+                  </div>
+                </div>
+              </section>
+              <section id="usage" tabindex="-1">
+                <h2>Usage</h2>
+                <div class="card usage">
+                  {#if threadUsage || data.rateLimits}
+                    <Usage usage={threadUsage} limits={data.rateLimits}/>
+                  {:else}<p>Usage unavailable.</p>{/if}
+                </div>
+              </section>
+            {:else if page === 'Threads'}
+              <section>
+                <div class="heading">
+                  <h2>New threads</h2>
+                  {#if data.projects.length}
+                    <Picker label="Project" disabled={!!busy} value={project}
+                      options={[{value:'',label:'All projects'}, ...data.projects.map(p => ({value:p.id,label:p.name,detail:p.cwd}))]}
+                      onchange={v => project = v}/>
+                  {/if}
+                </div>
+                <div class="card">
+                  <div class="row" id="permissions" tabindex="-1">
+                    <div>
+                      <h3>Permissions
+                        {#if data.permissionDefaults?.[project] != null}
+                          {@render reset('Reset default permissions to default', () => savePermission(null))}
+                        {/if}
+                      </h3>
+                      <p>{project ? 'Permissions for new threads in this project.' : 'Default permissions for new threads. Projects can override them.'}</p>
+                    </div>
+                    <Picker label="Default permissions" disabled={!!busy} value={selected.value} options={choices} onchange={savePermission}>
+                      <ModeIcon size={14}/><span class="z-fill z-clip">{selected.label}</span>
+                    </Picker>
+                  </div>
+                </div>
+              </section>
+              <section>
+                <h2>Follow-ups</h2>
+                <div class="card">
+                  <div class="row" id="follow-ups" tabindex="-1">
+                    <div>
+                      <h3>Follow-up behavior
+                        {#if prefs.followUpBehavior!==defaults.followUpBehavior}
+                          {@render reset('Reset follow-up behavior to default',()=>prefs.followUpBehavior=defaults.followUpBehavior)}
+                        {/if}
+                      </h3>
+                      <p>Queue follow-ups while the agent runs or steer the current run. Press {prefs.bindings.send==='Enter'?'Ctrl + Enter':'Ctrl + Shift + Enter'} to do the opposite for one message.</p>
+                    </div>
+                    <Picker label="Follow-up behavior" value={prefs.followUpBehavior} options={[{value:'queue',label:'Queue'},{value:'steer',label:'Steer'}]} onchange={v=>prefs.followUpBehavior=v==='queue'?'queue':'steer'}/>
+                  </div>
+                </div>
+              </section>
+              <section>
+                <h2>Text generation</h2>
+                <div class="card">
+                  <div class="row" id="suggestions" tabindex="-1">
+                    <div>
+                      <h3>Suggest next prompt
+                        {#if prefs.promptSuggestions !== defaults.promptSuggestions}
+                          {@render reset('Reset suggest next prompt to default', () => prefs.promptSuggestions = defaults.promptSuggestions)}
+                        {/if}
+                      </h3>
+                      <p>Show a predicted next message in the empty composer after a turn, for providers that support it. Tab uses it on web and desktop, Space on mobile. Each is an extra cached request on your plan. Open threads may need a restart to pick up a change.</p>
+                    </div>
+                    <input type="checkbox" role="switch" aria-label="Suggest next prompt" bind:checked={prefs.promptSuggestions}/>
+                  </div>
+                </div>
+              </section>
+            {:else}
+              <section>
+                <h2>App</h2>
+                <div class="card" id="version" tabindex="-1"><Updates {notify}/></div>
+              </section>
+            {/if}
+            {#if error}<p role="alert">{error}</p>{/if}
+          </div>
         </div>
-      {/each}
-      <button class="link" onclick={()=>{prefs.bindings={...keys};error=''}}>Restore defaults</button>
-    {:else if page==='Storage'}
-      <section><b>Local history · {bytes==null?'Unavailable':(bytes/1e6).toFixed(2)+' MB'}</b>
-        <p class="z-mute">{data.projects.length} projects and {data.threads.length} tasks. Manage a task in the sidebar to preview and delete its local history. Codex history, Git and workspace files remain separate.</p>
-        <p class="z-mute">Local history and attachment copies use your Windows account's file permissions. Zero does not encrypt them separately or keep disposable Codex logs.</p>
-      </section>
-      <section><b>File checkpoints{snapshots?.bytes!=null?' · '+(snapshots.bytes/1e6).toFixed(2)+' MB of file data':''}</b>
-        <p class="z-mute">Zero retains up to eight checkpoints per task and folder. File copies are stored as plain text. Cleanup keeps shared files and never changes your checkout or Git history.</p>
-        {#if snapshots?.orphaned}
-          <p>{snapshots.orphaned} {snapshots.orphaned===1?'checkpoint remains':'checkpoints remain'} from deleted tasks.</p>
-          {#if confirmCleanup}
-            <p>Permanently remove all checkpoints for deleted tasks?</p>
-            <button class="z-btn" disabled={!!busy} onclick={()=>confirmCleanup=false}>Cancel</button>
-            <button class="z-btn z-danger" disabled={!!busy} onclick={()=>run('purge',async()=>{await call('git','purgeDeleted',{confirmed:true});await storage()},'Removed unused checkpoints.')}>Remove permanently</button>
-          {:else}
-            <button class="z-btn" disabled={!!busy} onclick={()=>confirmCleanup=true}>Clean up checkpoints…</button>
-          {/if}
-        {:else if snapshots?.count!=null}<p class="z-mute">No checkpoints from deleted tasks.</p>{/if}
-      </section>
-      <section><b>Unused attachments</b>
-        <p class="z-mute">Remove unused attachment copies older than 24 hours.</p>
-        <button class="z-btn" disabled={!!busy} onclick={()=>run('cleanup',async()=>{await call('session','cleanup');await storage()},'Cleanup complete.')}>Clean up</button>
-      </section>
-      <button class="z-btn" disabled={!!busy} onclick={()=>run('index',()=>call('session','reindex'),'Search index rebuilt.')}>Rebuild search index</button>
-    {:else}
-      <Updates {notify}/>
-      <hr class="z-rule"/>
-      <b>Diagnostics</b><p class="z-mute">Review these details before sharing.</p>
-      <pre>Zero {version||'unknown'} · Windows
-Codex {data.version||'version unavailable'}
-{data.connected?'Connected':'Offline'} · {data.models.length} models
-{data.queue.length} queued · {data.requests.length} requests</pre>
-    {/if}
-    {#if error}<p role="alert" class="z-danger">{error}</p>{:else if info}<p role="status">{info}</p>{/if}
-      </div>
       {/key}
     </div>
   </div>
-</Modal>
+</dialog>
+
 <style>
-  .permission-defaults {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,175px),1fr));gap:8px}
-  .backgrounds {display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:12px;margin-top:12px}
-  .backgrounds [aria-pressed=true] {font-weight:600;color:var(--text)}
-  .backgrounds button {font-size:12px;color:var(--muted)}
-  .backgrounds span {display:grid;place-items:center;isolation:isolate;position:relative;overflow:hidden;width:100%;height:70px;border-radius:7px;border:1px solid var(--edge);margin-bottom:7px;background:var(--bg)}
-  .backgrounds span.observatory {background:url('/observatory.webp') center/cover}
-  .backgrounds span::after {content:'';width:64%;height:16px;border-radius:3px;background:var(--raised);border:1px solid var(--edge);box-shadow:var(--lift);margin-top:14px}
-  .backgrounds [aria-pressed=true] span {outline:2px solid var(--accent);outline-offset:2px}
-  .settings {display:grid; grid-template-columns:clamp(184px,23vw,222px) minmax(0,1fr); height:min(700px,100dvh - 52px); background:var(--bg)}
-  .rail {background:var(--panel); border-right:1px solid var(--line); padding:0 13px 16px; overflow:auto}
-  h2,h3 {font:550 20px var(--display); letter-spacing:-.5px; margin:0}
-  h2 {display:flex; align-items:center; height:80px; padding-left:12px}
-  [role=tablist] {display:grid; gap:4px}
-  [role=tab] {color:var(--muted); padding:7px 10px; font-size:13px; gap:12px}
-  [role=tab][aria-selected=true] {background:var(--selected); color:var(--text); font-weight:520}
-  .pane {display:flex; flex-direction:column; min-height:0}
-  header {padding:0 22px 0 36px; min-height:80px}
-  .details {overflow:auto; padding:8px 36px 36px; overflow-wrap:anywhere; outline-offset:-3px}
-  section,.details > .z-flex {padding:16px 18px;background:var(--raised);border:1px solid var(--line);border-radius:8px;margin-bottom:12px}
-  .details > .binding {margin-bottom:0;border-radius:0;padding-block:9px}
-  .details > .binding + .binding {border-top:0}
-  b {font-weight:530}
-  .details :global(.z-mute) {margin-top:3px}
-  .z-flex {flex-wrap:wrap}
-  .details .z-flex:not(.binding) {gap:14px}
-  .theme {width:min(156px,100%)}
-  .sample {background:var(--panel); padding:18px; margin:15px 0 0; border-radius:10px}
-  .details > :is(section,.z-flex):has(+ :is(section,.z-flex)) {margin-bottom:0;border-bottom-left-radius:0;border-bottom-right-radius:0}
-  .details > :is(section,.z-flex) + :is(section,.z-flex) {border-top:0;border-top-left-radius:0;border-top-right-radius:0}
-  .z-mute {margin-top:4px; line-height:1.58}
-  .binding {border-bottom:1px solid var(--line); padding-block:6px; margin:0 0 7px; font-size:13px}
-  @media(max-width:680px) {
-    .backgrounds span {height:54px}
-    .settings {grid-template-columns:130px minmax(0,1fr)}
-    .rail {padding-inline:6px}
-    [role=tab] {font-size:13px; padding:9px 8px; gap:6px}
-    header {padding:0 8px 0 16px; min-height:64px}
-    h2 {height:64px}
-    h2,h3 {font-size:17px}
-    .details {padding:8px 16px 20px}
-    .details .z-flex {align-items:start; flex-direction:column}
-    .details .z-fill {width:100%; flex:auto}
-    input[type=range] {max-width:100%}
+  dialog {
+    --inset:80px;
+    width:min(1280px,100vw - var(--inset)); height:min(960px,100dvh - var(--inset)); max-width:none; max-height:none;
+    padding:0; overflow:hidden; border:1px solid var(--line); border-radius:16px; outline:none;
+    background:var(--bg); color:var(--text); box-shadow:0 25px 50px -12px #0006; animation:appear .15s ease-out;
   }
-  .link {display:flex; gap:6px; align-items:center; color:var(--accent); font-size:13px; margin-top:12px}
-  .link:hover {text-decoration:underline}
-  .login {margin-top:12px}
-  input {accent-color:var(--accent)}
-  input[type=checkbox] {appearance:none; width:34px; height:20px; border-radius:12px; background:var(--muted); padding:3px; flex:none; cursor:pointer}
-  input[type=checkbox]:checked {background:var(--action)}
-  input[type=checkbox]::before {content:''; display:block; width:14px; height:14px; border-radius:50%; background:white; transition:transform .15s}
-  input[type=checkbox]:checked::before {transform:translateX(14px)}
-  pre {font:13px/1.65 var(--display); background:var(--panel); padding:14px; border-radius:10px; white-space:pre-wrap}
-  [role=alert] {position:sticky; bottom:0; padding:8px 0; background:var(--raised)}
+  dialog::backdrop {background:#0005}
+  @keyframes appear {from {opacity:0; scale:.985}}
+  .settings {display:flex; height:100%; font-size:14px; line-height:20px}
+  nav {width:240px; flex:none; overflow:auto; padding:8px; background:var(--panel); border-right:1px solid var(--line)}
+  nav .z-row,.search,.result {display:flex; width:100%; min-height:32px; padding:6px 8px; gap:8px; align-items:center; font-size:14px; border-radius:6px}
+  nav .z-row[aria-current],.result[aria-selected=true] {background:var(--selected); font-weight:500}
+  .search,.key-search,small,nav p,h4,header {color:var(--muted)}
+  .search {margin-bottom:8px}
+  .search:hover,.search:focus-within,.key:hover {background:var(--hover)}
+  .search input,.key-search input {border:none; background:none; outline:none; color:var(--text); padding:0; flex:1; min-width:0}
+  .search input::placeholder,.key-search input::placeholder {color:var(--muted)}
+  .result {align-items:start; flex-direction:column; gap:0; text-align:left; font-size:13px; line-height:18px}
+  .compact {display:none}
+  .group + .group {margin-top:16px}
+  h4 {margin:0 0 4px; font-size:12px; line-height:16px; padding:0 8px; font-weight:500}
+  .pane {flex:1; min-width:0; display:flex; flex-direction:column}
+  header {padding:0 12px 0 20px; min-height:48px}
+  h1,h2,h3,p {margin:0}
+  h1,h3 {font-size:14px; font-weight:500; color:var(--text)}
+  .scroll {flex:1; overflow:auto; scrollbar-gutter:stable both-edges}
+  .content {display:flex; flex-direction:column; gap:32px; width:min(100%,56rem); margin:auto; padding:24px 24px 48px; overflow-wrap:anywhere}
+  section {display:flex; flex-direction:column; gap:10px; min-width:0}
+  .heading {display:flex; justify-content:space-between; gap:8px; align-items:center; flex-wrap:wrap}
+  .heading :global(button[role=combobox]) {width:auto; max-width:100%}
+  h2 {padding:0 16px; font-size:16px; font-weight:600; line-height:28px}
+  h3 {display:flex; align-items:center; gap:6px; min-height:20px}
+  p {color:var(--muted); font-size:12px; line-height:18px; text-wrap:pretty}
+  h3 + p {margin-top:4px}
+  .card {container-type:inline-size; border:1px solid color-mix(in srgb,var(--line) 60%,transparent); border-radius:12px; background:color-mix(in srgb,var(--raised) 40%,transparent); box-shadow:0 1px 2px #0000000d}
+  .row {display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:32px; padding:12px 16px}
+  .row + .row {border-top:1px solid color-mix(in srgb,var(--line) 50%,transparent)}
+  .row :global(button[role=combobox]) {min-width:160px; width:100%; max-width:100%; min-height:28px; padding:4px 9px; font-size:13px}
+  .wide {width:min(224px,100%)}
+  .controls {display:flex; flex-wrap:wrap; gap:6px; justify-content:end}
+  .download {display:inline-flex; align-items:center; gap:4px; color:var(--accent); margin-top:4px; font-size:12px}
+  .download:hover {text-decoration:underline}
+  .reset {width:20px; min-height:20px}
+  .usage {padding:12px 16px}
+  .binding small {border:1px solid var(--edge); border-radius:6px; font-size:11px; padding:0 5px; line-height:16px}
+  .binding .z-flex {flex-wrap:wrap; gap:6px}
+  .key {display:inline-flex; align-items:center; padding:5px 6px; gap:3px; border-radius:6px}
+  .key-search {margin-bottom:12px}
+  .capture {width:136px}
+  .empty,nav p {text-align:center; padding:24px 8px}
+  [role=alert] {position:sticky; bottom:0; padding:8px; color:var(--danger); background:var(--bg)}
+  [tabindex="-1"]:focus {outline:none}
+  input[type=range] {accent-color:var(--action); min-width:0}
+  input[role=switch] {appearance:none; margin:0; cursor:pointer; width:32px; height:18px; padding:2px; background:var(--edge); border-radius:10px}
+  input[role=switch]:checked {background:var(--action)}
+  input[role=switch]::before {content:''; display:block; width:14px; height:14px; border-radius:50%; background:white; box-shadow:0 1px 2px #0003; transition:transform .15s}
+  input[role=switch]:checked::before {transform:translateX(14px)}
+  .tiles {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px}
+  .tiles button {display:flex; flex-direction:column; gap:6px; padding:8px; font-size:12px; line-height:16px; font-weight:500; color:var(--muted); background:color-mix(in srgb,var(--raised) 60%,transparent); border-radius:12px; border:1px solid var(--line)}
+  .tiles button:hover {background:var(--hover)}
+  .tiles button[aria-pressed=true] {border-color:transparent; box-shadow:inset 0 0 0 2px var(--accent); background:var(--selected); color:var(--text)}
+  .preview {position:relative; height:140px; overflow:hidden; border:1px solid var(--line); border-radius:8px}
+  .wire {--canvas:white; --side:#f4f4f5; --surface:#fff; --message:#e4e4e7; --send:#18181b; --stroke:#7f7f7f40; position:absolute; inset:0; background:var(--canvas)}
+  .wire.dark {--canvas:#000; --side:#131313; --surface:#191919; --message:#232323; --send:#fafafa}
+  .wire.split {clip-path:inset(0 calc(50% + 1px) 0 0)}
+  .wire.dark.split {clip-path:inset(0 0 0 calc(50% + 1px))}
+  .wire > i {position:absolute; border-radius:6px; background:var(--surface); box-shadow:inset 0 0 0 1px var(--stroke)}
+  .wire .sidebar {inset:0 auto 0 0; width:22%; background:var(--side); border-radius:0; box-shadow:inset -1px 0 var(--stroke)}
+  .wire .find {left:3%; top:8%; width:16%; height:8%}
+  .wire .thread {left:3%; top:22%; width:16%; height:7%; background:var(--stroke); box-shadow:0 14px var(--message),0 28px var(--message)}
+  .wire .bubble {right:28%; top:11%; width:24%; height:9%; background:var(--message); box-shadow:none}
+  .wire .reply {left:27%; top:28%; width:34%; height:5%; background:var(--stroke); box-shadow:none}
+  .wire .reply::after,.composer::before,.composer::after,.popup i::after {content:''; position:absolute; background:var(--stroke); border-radius:6px}
+  .reply::after {top:200%; left:0; width:76%; height:100%}
+  .composer {inset:auto 6% 8% 26%; height:15%}
+  .composer::before {left:4px; width:34%; top:37%; height:26%}
+  .composer::after {right:4px; height:58%; top:21%; aspect-ratio:1; background:var(--send)}
+  .wire .popup {right:5%; top:8%; height:46%; width:20%; display:flex; flex-direction:column; justify-content:space-evenly; box-shadow:inset 0 0 0 1px var(--stroke),0 2px 5px #0002}
+  .popup i {margin-left:11%; height:6%; aspect-ratio:1; border-radius:50%; opacity:.55}
+  .popup i::after {left:30%; width:52%; height:6%}
+  @container (width < 512px) {
+    .row {grid-template-columns:minmax(0,1fr); gap:12px}
+    .controls {justify-content:start}
+  }
+  @media (max-width:1023px) {dialog {--inset:48px}}
+  @media (max-width:767px) {
+    nav:not(.expanded) {width:56px}
+    nav.expanded {position:absolute; inset:0; width:100%; z-index:2}
+    nav:not(.expanded) :is(.search,h4,.z-row span) {display:none}
+    nav:not(.expanded) .compact {display:flex; width:100%; margin-bottom:8px}
+    nav:not(.expanded) .z-row {justify-content:center}
+    .group + .group {border-top:1px solid var(--line); padding-top:16px}
+    .content {padding:16px 8px 32px}
+    .tiles {gap:6px}
+    .tiles button {padding:5px}
+    .preview {height:6rem}
+  }
+  @media (max-width:639px) {
+    dialog {--inset:0px; border:0; border-radius:0}
+    h2 {padding-inline:12px}
+    .row {padding-inline:12px}
+  }
 </style>

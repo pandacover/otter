@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte'
+  import { Check, Copy } from 'lucide-svelte'
   import { call, on } from './bridge'
 
   type Release = { current: string; available: string | null; notes: string }
@@ -10,6 +11,19 @@
   let progress = $state(0)
   let error = $state('')
   let visible = false
+  let copied = $state(false)
+  let resetCopy: ReturnType<typeof setTimeout>
+
+  async function copyVersion() {
+    try {
+      await navigator.clipboard.writeText(current)
+      copied = true
+      clearTimeout(resetCopy)
+      resetCopy = setTimeout(() => copied = false, 2000)
+    } catch {
+      notify('Could not copy version')
+    }
+  }
 
   onMount(() => {
     visible = true
@@ -17,6 +31,7 @@
     const dispose = on<number>('updates', value => progress = value).catch(() => undefined)
     return () => {
       visible = false
+      clearTimeout(resetCopy)
       void dispose.then(fn => fn?.())
     }
   })
@@ -38,6 +53,7 @@
 
   async function install() {
     if (busy || !checked?.available) return
+    if (!window.confirm(`Install ${checked.available} and restart?`)) return
     busy = 'installing'
     progress = 0
     error = ''
@@ -51,48 +67,39 @@
   }
 </script>
 
-<section aria-label="Software updates">
-  <div class="row">
-    <div>
-      <strong>Software updates</strong>
-      <div class="z-mute" role="status">
-        {#if checked && !checked.available}
-          Zero {current} is up to date.
-        {:else}
-          Zero {current} for Windows
-        {/if}
-      </div>
-    </div>
-    <button type="button" class="z-btn" disabled={!!busy} onclick={check}>
-      {busy === 'checking' ? 'Checking…' : checked?.available ? 'Check again' : 'Check for updates'}
-    </button>
-  </div>
-  {#if checked?.available}
-    <div class="release">
-      <strong>Zero {checked.available} is available</strong>
-      {#if checked.notes}<p>{checked.notes}</p>{/if}
-      <p>Zero will verify the download and restart. Finish any running tasks first.</p>
-      {#if busy === 'installing'}
-        <progress aria-label="Download progress" value={progress || undefined} max="100"></progress>
+<div class="version">
+  <div>
+    <h3>Version
+      {#if current}
+        <button class="copy" title={copied ? 'Copied' : 'Copy version'}
+          aria-label={copied ? 'Copied' : 'Copy version ' + current} onclick={copyVersion}>
+          {current}
+          {#if copied}<Check size={12}/>{:else}<Copy size={12}/>{/if}
+        </button>
       {/if}
-      <button type="button" class="z-primary" onclick={install} disabled={!!busy}>
-        {#if busy === 'installing'}
-          {progress === 100 ? 'Verifying…' : progress ? `Downloading ${progress}%` : 'Preparing update…'}
-        {:else}
-          Install and restart
-        {/if}
-      </button>
-    </div>
-  {/if}
-  {#if error}<p role="alert">{error}</p>{/if}
-</section>
+    </h3>
+    <p role="status">{checked?.available ? 'Update available.' : 'Current version of the application.'}</p>
+    {#if busy === 'installing'}
+      <progress aria-label="Download progress" value={progress || undefined} max="100"></progress>
+    {/if}
+    {#if error}<p role="alert">{error}</p>{/if}
+  </div>
+  <button type="button" class="z-btn" disabled={!!busy} title={checked?.available || undefined}
+    onclick={() => checked?.available ? install() : check()}>
+    {#if busy === 'checking'}Checking…
+    {:else if busy === 'installing'}{progress >= 100 ? 'Installing…' : 'Downloading…'}
+    {:else if checked?.available}Install
+    {:else if checked}Up to Date
+    {:else}Check for Updates{/if}
+  </button>
+</div>
 
 <style>
-  section { font-size: 14px; padding-block: 8px; }
-  strong { font-weight: 600; }
-  .row { display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
-  .release { margin-top: 12px; padding: 14px; background: var(--panel); border-radius: 10px; animation: z-in .14s ease-out; }
-  p { margin: 6px 0 12px; font-size: 13px; line-height: 1.5; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
-  p[role=alert] { margin-bottom: 0; color: var(--danger); }
-  progress { display: block; width: 100%; height: 5px; margin-bottom: 10px; accent-color: var(--accent); }
+  .version {display:flex; flex-wrap:wrap; gap:12px 32px; align-items:center; justify-content:space-between; padding:12px 16px}
+  h3 {display:flex; align-items:baseline; gap:8px; font-size:14px; font-weight:500; line-height:20px; margin:0}
+  .copy {display:inline-flex; align-items:center; gap:8px; color:var(--muted); font:500 11px ui-monospace,monospace}
+  .copy:hover {color:var(--text)}
+  p {margin:4px 0 0; color:var(--muted); font-size:12px; line-height:18px; overflow-wrap:anywhere}
+  p[role=alert] {color:var(--danger)}
+  progress {display:block; width:100%; height:5px; margin-top:6px; accent-color:var(--accent)}
 </style>

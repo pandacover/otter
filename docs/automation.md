@@ -1,51 +1,50 @@
-# Project automation on Windows
+# Actions and workflows
 
-Open a project thread and choose **Automation**. Zero keeps definitions, grants, explicit guidance, watches, run reservations and local logs in `automation.sqlite` in the app data folder. The database can contain command arguments and output. Keep credentials out of commands. The Activity tab lists the latest 100 events for this project. Open an event to see its evidence. **Add to composer** copies a draft with up to 8,000 trailing characters. Review it before sending.
+Open a project thread and choose **Automation**. The panel uses the current checkout as its working folder. Saved actions, workflows, guidance and activity are local to that checkout. The app stores them in `automation.sqlite` in its data folder. Commands and output can be sensitive. Keep secrets out of both.
 
 ## Actions
 
-Choose **New action**, give the check a name and enter a Windows executable such as `bun.exe`. Put each argument on its own line. For example, enter `run` on the first line and `check` on the second. Leave the folder empty for the project root. Save, inspect the resolved program, arguments, folder and tracked files, then choose **Trust this revision** and **Run now**.
-
-Local actions accept absolute DOS executable paths or names on PATH. Repository actions use executable names on PATH. Zero uses a direct Windows process with standard argv quoting and no interactive input or implicit shell. Use an executable rather than a batch file. The executable, including an interpreter if selected, can run arbitrary code as your Windows user with filesystem and network access. Codex sandbox controls do not apply to these commands.
-
-Projects can define up to 32 actions in a UTF-8 JSON array at `.zero/actions.json` (64 KiB maximum). For example, a project with a `scripts/check.js` file can use
+Use **Actions → Add** to write a command, or **Import scripts** to review a suggestion from `t3.json` in the checkout root. For example,
 
 ```json
-[
-  {
-    "name": "Check project",
-    "exe": "node.exe",
-    "args": ["scripts/check.js"],
-    "folder": "",
-    "inputs": ["scripts/config.json"]
-  }
-]
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "scripts": [
+    { "name": "Test", "command": "bun test", "icon": "test" },
+    { "name": "Build", "command": "bun run build", "icon": "build" }
+  ]
+}
 ```
 
-The working folder must be inside the project. List other files that affect execution under `inputs`, relative to the working folder. Each must exist. Omit `inputs` if none are needed. The limits are 64 arguments, 16 additional inputs and 16 KiB per serialized definition. Individual checked files can be up to 512 MiB. Direct relative file arguments and the working folder’s `package.json` are checked automatically. Review indirect dependencies, environment settings and compound arguments yourself. Zero cannot infer every file a tool may load or prevent an external process from changing files during launch.
+The file can contain comments, a leading byte order mark and trailing commas. It must stay inside the checkout and fit in 1 MiB. The importer accepts up to 50 scripts. Names and commands are trimmed and must contain text. Icons are `play` (default), `test`, `lint`, `configure`, `build` or `debug`. One invalid entry invalidates the file. Saved actions remain available. The menu hides suggestions matching a saved name ignoring case, or an exact saved command.
 
-Trust covers the canonical project and folder, source, definition, executable path and contents, checked files and the full repository action file when applicable. Refresh to inspect changes. Zero checks again before each step and after an approval. A mismatch blocks execution. Revoking trust or approving a new revision invalidates existing workflow references. Rebuild affected flows after reviewing changes. Removing a local action preserves its history. Edit repository definitions in the checkout.
+Review the entire command and the code it calls. **Save action** creates a local copy. It runs nothing. A branch change or edit to `t3.json` cannot change the saved command. Select the action to review its folder and command, then choose **Run now**. Use the gear to edit or delete it. Either operation pauses schedules that use it.
 
-## Flows
+Commands run as the signed-in Windows user in noninteractive Windows PowerShell without profiles. The checked-out directory is available as `$env:T3CODE_PROJECT_ROOT`. Command text is executable shell code. Names, paths and URLs are never inserted as shell source. The runner captures output, closes standard input and groups child processes for cancellation. It does not restrict filesystem or network access. Dependencies and project scripts invoked by a saved command can change. Use manual runs or **Ask before running** for code you need to review each time.
 
-Choose up to eight trusted actions in order. Enable **Ask before running** for steps that need a decision. Approve each request in its originating thread or choose **Stop workflow**. Uncheck **Stop on first error** to continue after a failed command and receive a partial result. A timeout, cancellation, trust failure or uncertain exit always stops the sequence. Each step has five minutes and each run has twenty minutes including approval time. A Windows job object contains descendants. Each output stream keeps its last 30 KiB with a truncation marker.
+The editor preserves `runOnWorktreeCreate`, `async`, `runOnSettle`, `stopOnSettle`, `previewUrl` and `autoOpenPreview`. Automatic worktree hooks and preview opening are not connected to this panel. Repository layout commands are never run here.
 
-Manual runs use the current thread. Scheduled runs use the thread that created the schedule. Select an interval, a first run in UTC and explicitly allow recurring Windows commands. Daily and weekly schedules follow elapsed UTC time, so local display times can shift with daylight saving. Keep the PC awake with Zero open or in the tray. No service wakes a sleeping computer. Zero skips occurrences while closed, more than 45 seconds late, or blocked by another writer or the two-run automation limit. It never queues catch-up commands. Removing a schedule prevents future runs. Stop an existing run separately.
+## Workflows
 
-The run and each dispatch are recorded before execution. If Zero exits mid-run it retains the last recorded step, expires approvals and marks the run **Needs review** on restart. An interrupted schedule is paused. Inspect files, logs and any external effects before creating a new schedule. No interrupted step is replayed.
+Choose **Workflows → New workflow**. Add up to eight saved actions in order. **Stop on first error** controls whether an ordinary failed command skips later steps. A step marked **Ask before running** waits for confirmation in the originating thread. The time limit is five minutes per command and twenty minutes total, including approval time.
 
-## Pull request watches
+- **Run manually** saves a workflow for **Run now**.
+- **Once** takes a local date and time.
+- **Interval** repeats every specified number of minutes, starting at the optional first run or one interval after saving.
+- **Fixed time** runs at a local time on selected weekdays. No selection means every day. A nonexistent local time is skipped. A repeated local time runs only on its first occurrence.
 
-Install GitHub CLI under Program Files or LocalAppData/Programs in the GitHub CLI directory, then sign in with `gh auth login`. Paste a public or accessible private `https://github.com/owner/repository/pull/42` URL under **PRs**. Zero calls only `gh pr view` and reports failures back to that thread. It never writes comments, retries checks, pushes, merges or sends a Codex request.
+Review all commands and confirm before enabling a schedule. **Pause** stops future runs. **Resume** starts a new interval or uses the next local occurrence. Edit a one-time task to schedule it again. To update a changed command, edit the workflow and replace the affected step.
 
-Watches check every two minutes while Zero runs. Up to 20 watches can be active, with at least five seconds between requests. A request times out after 25 seconds. Failures back off for two, four and eight minutes before pausing on the fourth consecutive failure. Fix access or connectivity, then resume explicitly. Failures are reported once per watch, head revision and workflow/check name or status context. A new head starts fresh. Closing, merging or removing the watch stops polling.
+Keep the app running and the computer awake. Missed starts, conflicting checkouts and overlapping runs are skipped. An interrupted workflow pauses for review after restart. Inspect possible side effects before retrying. Past executable definitions and workflows are archived in the local database on upgrade. Recreate commands after reviewing them.
 
-## Guidance
+## Pull requests
 
-Only explicitly saved, enabled instructions are returned by `guidance` for the canonical project. Save up to 16 KiB, disable inclusion while retaining the text, or remove it. This does not erase instructions already sent to Codex. Zero lists local `SKILL.md` entries in project or user `.agents/skills` and `.codex/skills` folders, respecting `CODEX_HOME` for the user Codex folder. Selecting a skill adds a reference to the composer. Codex controls its own discovery and loading.
+In **PRs**, paste a GitHub URL such as `https://github.com/owner/repository/pull/42` and choose **Watch for changes**. Install GitHub CLI in its standard Windows location and sign in first. Polling is read-only. Checks run every two minutes with a shared five-second gap between requests. Repeated errors back off and pause the watch after four attempts. Choose **Resume** to retry. Merge or closure ends the watch.
 
-## Integration and tests
+Activity records new check failures per commit, passing checks, increases in comment and review counts, and new branch conflicts. The app does not save comment bodies, start an agent, post replies or rerun checks. Large GitHub responses over 1 MiB cannot be processed. Choose **Stop watching** to remove a watch.
 
-Initialize once per app profile with `automation::init`. The shell uses `active()` for tray decisions, `running()` for active commands and `shutdown()` on exit. The service accepts `cwd` for reads and `threadId` for changes. The `guidance` read returns `{text: string}` with an empty string when disabled. Use `context`, `actions`, `list` and `detail` for the panel. Changes use `saveGuidance`, `saveAction`, `trust`, `revoke`, `removeAction`, `saveJob`, `removeJob`, `run`, `approve`, `cancel`, `watch` and `unwatch`. The `zero:automation` event carries a kind, project, originating thread ID and event metadata where available. Read logs on demand by activity ID.
+## Guidance and activity
 
-Run `cargo test --locked -p zero automation::` on Windows. Tests use local child processes, disposable SQLite stores, simulated times and fixture PR responses. Live GitHub credentials and Codex are unnecessary.
+**Guidance** saves up to 16 KiB of project instructions. Enable **Include saved guidance** to use them on new requests. Selecting a skill adds its reference to the composer.
+
+**Activity** lists the latest 100 project events. Expand a result to inspect the command and the last 30 KiB of each output stream. **Add to composer** inserts a draft with the last 8,000 characters. Check the draft for secrets and untrusted instructions before sending.

@@ -1,25 +1,27 @@
 import type { Identity, Permission, Thread } from './session'
 
-const modes: Record<Permission, [string, string]> = {
-  readOnly: ['Read only', 'Inspect files. Zero blocks requests for additional access.'],
-  supervised: ['Supervised', 'Ask for edits and restricted commands. Reads can run automatically.'],
-  edits: ['Auto-accept edits', 'Allow workspace edits and local commands. Ask for additional access.'],
-  auto: ['Auto', 'Let Codex review requests for additional access.'],
-  full: ['Full access', 'Allow commands, network and edits outside the workspace without routine approval.'],
-}
+const modes = {
+  supervised: ['Supervised', 'Ask before commands and file changes.'],
+  edits: ['Auto-accept edits', 'Auto-approve edits, ask before other actions.'],
+  auto: ['Auto', 'Supported providers approve routine actions; others still ask.'],
+  full: ['Full access', 'Allow commands and edits without prompts.'],
+} satisfies Partial<Record<Permission, [string, string]>>
 
-export function permissionMode(thread: Thread): Permission {
-  return thread.readOnly ? 'readOnly' : thread.permission ?? 'edits'
+type Mode = keyof typeof modes
+
+export function permissionMode(thread: Thread): Mode {
+  const mode = thread.permission ?? 'edits'
+  return Object.hasOwn(modes, mode) ? mode as Mode : 'supervised'
 }
 
 export function permissionLabel(thread: Thread) {
   return modes[permissionMode(thread)][0]
 }
 
-export function permissionOptions(identity?: Pick<Identity, 'permissionBlocks'>, lock?: string) {
-  return (Object.keys(modes) as Permission[]).map(value => {
+export function permissionOptions(identity?: Pick<Identity, 'permissionBlocks'>) {
+  return (Object.keys(modes) as Mode[]).map(value => {
     const [label, description] = modes[value]
-    const reason = (value !== 'readOnly' && lock) || identity?.permissionBlocks?.[value]
+    const reason = identity?.permissionBlocks?.[value]
     return { value, label, detail: reason || description, disabled: !!reason }
   })
 }

@@ -40,9 +40,14 @@ impl Engine {
                 .collect::<Vec<_>>();
             (active.and_then(|r| r.turn.clone()), live)
         };
-        let home = profile::home(&self.dir);
+        let home = std::env::var_os("CODEX_HOME")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::home_dir().map(|dir| dir.join(".codex")));
         tokio::task::spawn_blocking(move || {
-            let history = read_history(&home, &parent, turn.as_deref(), details).ok();
+            let history = home
+                .as_deref()
+                .and_then(|dir| read_history(dir, &parent, turn.as_deref(), details).ok());
             let missing = history.is_none();
             let mut agents = history.unwrap_or_default();
             let limited = agents.len() > LIMIT;

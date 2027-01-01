@@ -19,7 +19,6 @@ mod workspace;
 pub struct Store {
     pub db: Connection,
     dir: PathBuf,
-    path: PathBuf,
 }
 
 fn key<'a>(p: &'a Value, field: &str) -> Result<&'a str> {
@@ -85,7 +84,10 @@ fn attachments(p: &Value) -> Result<String> {
     let files = p["attachments"]
         .as_array()
         .context("Invalid attachments.")?;
-    ensure!(files.len() <= 8, "Attach up to eight files.");
+    ensure!(
+        files.len() <= 100,
+        "You can attach up to 100 files per message or question response."
+    );
     for file in files {
         let path = file.as_str().context("Invalid attachment reference.")?;
         ensure!(
@@ -99,10 +101,10 @@ fn attachments(p: &Value) -> Result<String> {
 impl Store {
     pub fn open(dir: &Path) -> Result<Self, String> {
         let bench = matches!(std::env::var("ZERO_BENCH").as_deref(), Ok("C" | "D"));
-        Self::open_profile(dir, bench).map_err(|e| format!("Could not open local history. {e:#}"))
+        Self::open_history(dir, bench).map_err(|e| format!("Could not open local history. {e:#}"))
     }
 
-    fn open_profile(dir: &Path, bench: bool) -> Result<Self> {
+    fn open_history(dir: &Path, bench: bool) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let path = dir.join(if bench {
             "bench-session.sqlite"
@@ -113,7 +115,7 @@ impl Store {
         db.busy_timeout(Duration::from_secs(3))?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
-            version <= 1,
+            version <= 2,
             "This history requires a newer version of Zero."
         );
         db.execute_batch(
@@ -135,13 +137,24 @@ impl Store {
             tx.execute_batch(include_str!("store/schema.sql"))?;
             tx.execute_batch(include_str!("store/index_insert.sql"))?;
             tx.commit()?;
+        } else if version == 1 {
+            let tx = db.transaction()?;
+            tx.execute_batch(
+                "DROP INDEX IF EXISTS saved;
+                 ALTER TABLE stashes DROP COLUMN thread_id;
+                 CREATE INDEX saved ON stashes(created DESC);
+                 PRAGMA user_version=2;",
+            )?;
+            tx.commit()?;
         }
-        db.execute_batch("CREATE TABLE IF NOT EXISTS permission_defaults (
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS permission_defaults (
             scope TEXT PRIMARY KEY NOT NULL, mode TEXT NOT NULL
-        ) STRICT;")?;
+        ) STRICT;",
+        )?;
         db.execute(
-            "UPDATE threads SET status='needsReview'
-            WHERE status IN ('starting','running','waiting','stopping')",
+            "UPDATE threads SET status='partial'
+            WHERE status IN ('starting','running','waiting','stopping','needsReview')",
             [],
         )?;
         if bench {
@@ -150,7 +163,6 @@ impl Store {
         Ok(Self {
             db,
             dir: dir.to_owned(),
-            path,
         })
     }
 
@@ -183,22 +195,6 @@ impl Store {
                 )?;
                 Ok(Value::Null)
             }
-            "storage" => {
-                let mut bytes = 0;
-                for suffix in ["", "-wal", "-shm"] {
-                    let mut name = self.path.as_os_str().to_owned();
-                    name.push(suffix);
-                    match fs::metadata(name) {
-                        Ok(f) => bytes += f.len(),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                let owned_files = self.attachment_bytes()?;
-                Ok(
-                    json!({"bytes":bytes + owned_files,"databaseBytes":bytes,"attachmentBytes":owned_files}),
-                )
-            }
             "select" => {
                 let id = key(p, "threadId")?;
                 self.db.execute("UPDATE selection SET active_id=?", [id])?;
@@ -219,37 +215,15 @@ impl Store {
         }
     }
 
-    fn attachment_bytes(&self) -> Result<u64> {
-        // Walk only our two-level attachment layout. Never follow links into
-        // source folders or count the external files themselves.
-        let root = self.dir.join("attachments");
-        if !root.try_exists()? || fs::symlink_metadata(&root)?.file_type().is_symlink() {
-            return Ok(0);
-        }
-        let mut total = 0;
-        for entry in fs::read_dir(root)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                for file in fs::read_dir(entry.path())? {
-                    let meta = file?.metadata()?;
-                    if meta.is_file() {
-                        total += meta.len();
-                    }
-                }
-            }
-        }
-        Ok(total)
-    }
-
     fn drafts(&mut self, action: &str, p: &Value) -> Result<Value> {
         let thread = key(p, "threadId")?;
         match action {
             "stashes" => {
-                let mut q = self.db.prepare(
-                    "SELECT * FROM stashes WHERE thread_id=? ORDER BY created DESC,rowid DESC",
-                )?;
+                let mut q = self
+                    .db
+                    .prepare("SELECT * FROM stashes ORDER BY created DESC,rowid DESC")?;
                 let items = q
-                    .query_map([thread], |r| {
+                    .query_map([], |r| {
                         Ok(json!({
                             "id":r.get::<_,String>("id")?,"name":r.get::<_,String>("name")?,
                             "text":r.get::<_,String>("text")?,"attachments":decode(r,"attachments")?
@@ -260,25 +234,34 @@ impl Store {
             }
             "deleteStash" => {
                 ensure!(
-                    self.db.execute(
-                        "DELETE FROM stashes WHERE thread_id=? AND id=?",
-                        params![thread, key(p, "id")?]
-                    )? == 1,
+                    self.db
+                        .execute("DELETE FROM stashes WHERE id=?", [key(p, "id")?])?
+                        == 1,
                     "Stash no longer exists."
                 );
                 Ok(Value::Null)
             }
             _ => {
                 let text = p["text"].as_str().context("Draft text required.")?;
-                ensure!(text.len() <= 2 * 1024 * 1024, "Draft exceeds 2 MiB.");
+                ensure!(
+                    text.encode_utf16().count() <= 120_000,
+                    "Draft exceeds 120,000 characters."
+                );
                 let files = attachments(p)?;
                 if action == "stash" {
+                    ensure!(
+                        self.db
+                            .query_row("SELECT count(*) FROM stashes", [], |row| row
+                                .get::<_, i64>(0))?
+                            < 100,
+                        "Stash is full. Remove a prompt before stashing another."
+                    );
                     let name = label(p, "name", "Saved draft")?;
                     let id = Uuid::new_v4().to_string();
                     self.db.execute(
-                        "INSERT INTO stashes(id,thread_id,name,text,attachments,created)
-                        VALUES(?,?,?,?,?,?)",
-                        params![id, thread, name, text, files, now()],
+                        "INSERT INTO stashes(id,name,text,attachments,created)
+                        VALUES(?,?,?,?,?)",
+                        params![id, name, text, files, now()],
                     )?;
                     return Ok(
                         json!({"id":id,"name":name,"text":text,"attachments":serde_json::from_str::<Value>(&files)?}),

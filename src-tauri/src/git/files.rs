@@ -185,7 +185,7 @@ pub(super) fn compare(a: &[u8], b: &[u8]) -> Result<String> {
     )
 }
 
-fn view(dir: &Path, root: &Path, p: &Value) -> Result<Value> {
+fn view(root: &Path, p: &Value) -> Result<Value> {
     let name = field(p, "path")?;
     let mode = field(p, "mode")?;
     let (head, text) = match mode {
@@ -195,10 +195,7 @@ fn view(dir: &Path, root: &Path, p: &Value) -> Result<Value> {
             (String::new(), String::from_utf8(data)?)
         }
         "branch" | "commit" => revisions::diff(root, p)?,
-        "turn" | "live" => {
-            let db = database(dir)?;
-            (state(root)?.head, checkpoints::diff(&db, root, p)?)
-        }
+        "turn" | "live" => checkpoints::diff(root, p)?,
         "staged" | "unstaged" => {
             let s = state(root)?;
             let row = s.changes.iter().find(|c| c.path == name).context(GAP)?;
@@ -234,7 +231,7 @@ fn view(dir: &Path, root: &Path, p: &Value) -> Result<Value> {
         _ => bail!("Unsupported view"),
     };
     ensure!(
-        text.len() <= 2 * MAX_FILE,
+        matches!(mode, "turn" | "live") || text.len() <= 2 * MAX_FILE,
         "Diff exceeds 2 MiB. Inspect externally."
     );
     // The plain-file viewer already has the exact live UTF-8 bytes. Diffs
@@ -248,16 +245,16 @@ fn view(dir: &Path, root: &Path, p: &Value) -> Result<Value> {
     Ok(json!({"text":text,"revision":revision,"head":head}))
 }
 
-pub(super) fn handle(dir: &Path, root: &Path, action: &str, p: &Value) -> Result<Value> {
+pub(super) fn handle(_dir: &Path, root: &Path, action: &str, p: &Value) -> Result<Value> {
     match action {
         "files" => browse(root, p),
-        "read" | "diff" => view(dir, root, p),
+        "read" | "diff" => view(root, p),
         "validate" => {
             let items = p["comments"].as_array().context("Missing comments")?;
             ensure!(items.len() <= 32, "Review up to 32 comments at a time.");
             let mut stale = vec![];
             for item in items {
-                if view(dir, root, item)
+                if view(root, item)
                     .map(|v| v["revision"] != item["revision"])
                     .unwrap_or(true)
                 {

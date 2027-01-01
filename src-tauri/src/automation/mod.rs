@@ -50,12 +50,28 @@ fn connect(dir: &Path) -> Result<Connection> {
 fn migrate(db: &mut Connection) -> Result<()> {
     db.execute_batch("PRAGMA journal_mode=WAL;")?;
     let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    ensure!(version <= 1, "This automation database needs a newer Zero");
+    ensure!(
+        version <= 2,
+        "This automation database needs a newer version"
+    );
     let tx = db.transaction()?;
+    if version == 1 {
+        // Older plans contain executable arguments. Preserve them offline for
+        // recovery, but never reinterpret them as shell input or replay them.
+        tx.execute_batch(
+            "
+            DROP TABLE IF EXISTS grants;
+            ALTER TABLE local_actions RENAME TO archived_actions;
+            UPDATE jobs SET next=NULL;
+            ALTER TABLE jobs RENAME TO archived_jobs;
+            DROP INDEX IF EXISTS due;
+        ",
+        )?;
+    }
     tx.execute_batch("
         CREATE TABLE IF NOT EXISTS guidance(project TEXT PRIMARY KEY, body TEXT NOT NULL, enabled INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS local_actions(project TEXT,name TEXT,body TEXT NOT NULL,PRIMARY KEY(project,name));
-        CREATE TABLE IF NOT EXISTS grants(project TEXT,key TEXT,revision TEXT,token TEXT,PRIMARY KEY(project,key));
+        CREATE TABLE IF NOT EXISTS scripts(id TEXT PRIMARY KEY,project TEXT NOT NULL,
+            name TEXT NOT NULL COLLATE NOCASE,body TEXT NOT NULL,UNIQUE(project,name));
         CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,project TEXT,thread TEXT,name TEXT,plan TEXT,
             interval INTEGER,next INTEGER,zone TEXT DEFAULT 'UTC',policy TEXT DEFAULT 'skip',UNIQUE(project,name));
         CREATE INDEX IF NOT EXISTS due ON jobs(next);
@@ -63,7 +79,7 @@ fn migrate(db: &mut Connection) -> Result<()> {
             current_step INTEGER,state TEXT,preview TEXT,started INTEGER);
         CREATE TABLE IF NOT EXISTS activity(id TEXT PRIMARY KEY,project TEXT,thread TEXT,kind TEXT,title TEXT,detail TEXT,at INTEGER);
         CREATE INDEX IF NOT EXISTS timeline ON activity(project,at DESC);
-        PRAGMA user_version=1;
+        PRAGMA user_version=2;
     ")?;
     watch::migrate(&tx)?;
     jobs::recover(&tx)?;
@@ -168,10 +184,7 @@ fn handle(app: &AppHandle, dir: &Path, action: &str, p: Value) -> Result<Value> 
             let (text, enabled) = guide(&db, project)?;
             return Ok(json!({"text":text,"enabled":enabled,"skills":actions::skills(project)}));
         }
-        "actions" => {
-            let (actions, errors) = actions::list(&db, project)?;
-            return Ok(json!({"actions":actions,"errors":errors}));
-        }
+        "actions" => return actions::list(&db, project),
         "list" => return snapshot(&db, project),
         "detail" => {
             let detail: String = db.query_row(
@@ -213,32 +226,23 @@ fn handle(app: &AppHandle, dir: &Path, action: &str, p: Value) -> Result<Value> 
         }
         "saveAction" => {
             let def: actions::Definition = serde_json::from_value(p["definition"].clone())?;
-            let title = format!("Added {}", def.name);
-            actions::save(&tx, project, def)?;
+            let title = format!("Saved {}", def.name.trim());
+            actions::save(&tx, project, p["key"].as_str(), def)?;
             title
         }
-        "trust" => {
+        "removeAction" => {
             let key = field(&p, "key")?;
-            actions::trust(&tx, project, key, field(&p, "revision")?)?;
-            format!("Trusted {key}")
-        }
-        "revoke" | "removeAction" => {
-            let key = field(&p, "key")?;
-            tx.execute(
-                "DELETE FROM grants WHERE project=? AND key=?",
-                params![project, key],
-            )?;
-            if action == "removeAction" {
-                let name = key
-                    .strip_prefix("Local/")
-                    .context("Only local actions can be removed")?;
+            ensure!(
                 tx.execute(
-                    "DELETE FROM local_actions WHERE project=? AND name=?",
-                    params![project, name],
-                )?;
-            }
-            format!("Cleared permission for {key}")
+                    "DELETE FROM scripts WHERE project=? AND id=?",
+                    params![project, key]
+                )? == 1,
+                "Action no longer exists"
+            );
+            jobs::pause_changed(&tx, project, key)?;
+            "Deleted action".into()
         }
+        "setEnabled" => jobs::set_enabled(&tx, project, &p, now())?,
         "saveJob" => jobs::save(&tx, project, thread, &p, now())?,
         "removeJob" => {
             ensure!(
@@ -260,20 +264,12 @@ fn handle(app: &AppHandle, dir: &Path, action: &str, p: Value) -> Result<Value> 
         }
         _ => bail!("Unknown automation action"),
     };
-    let event = activity(
-        &tx,
-        project,
-        thread,
-        "settings",
-        &title,
-        p["revision"].as_str().unwrap_or_default(),
-        now(),
-    )?;
+    let event = activity(&tx, project, thread, "settings", &title, "", now())?;
     tx.commit()?;
     if action == "watch" {
         HAS_WATCHES.store(true, Ordering::SeqCst)
     }
-    if action == "saveJob" && !p["interval"].is_null() {
+    if (action == "saveJob" && !p["interval"].is_null()) || action == "setEnabled" {
         HAS_JOBS.store(true, Ordering::SeqCst)
     }
     emit(app, event);
@@ -287,7 +283,7 @@ fn emit(app: &AppHandle, event: Value) {
 fn failure(app: &AppHandle) {
     emit(
         app,
-        json!({"kind":"error","title":"Automation storage unavailable. Check disk space and restart Zero."}),
+        json!({"kind":"error","title":"Automation storage unavailable. Check disk space and restart the app."}),
     )
 }
 pub async fn dispatch(

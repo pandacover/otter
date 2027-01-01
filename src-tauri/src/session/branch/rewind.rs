@@ -336,8 +336,18 @@ impl Engine {
         };
         let output = match result {
             Ok(mut thread) => {
-                self.bindings.lock().await.remove(&id);
-                thread["recovery"] = applied.ok().unwrap_or_default()["recovery"].clone();
+                let saved = applied.unwrap_or_default();
+                let cleanup = json!({
+                    "cwd":plan.thread["cwd"],"threadId":id,"runIds":plan.removed,
+                    "token":saved["token"],"commit":saved["commit"]
+                });
+                if let Err(error) = self.git("rewindCommit", cleanup).await {
+                    if files {
+                        thread["checkpointError"] = json!(format!(
+                            "Chat restored. Could not remove old checkpoints. {error}"
+                        ));
+                    }
+                }
                 Ok(thread)
             }
             Err(mut error) if files => {
@@ -532,13 +542,11 @@ mod tests {
             "#,
             ),
             suggestions: Default::default(),
-            bindings: Default::default(),
             identity: Mutex::new(json!({})),
             connection: Mutex::new(()),
             generation: AtomicU64::new(0),
             live: Mutex::new(HashMap::new()),
             count: AtomicUsize::new(0),
-            reserved: AtomicUsize::new(0),
             seq: AtomicU64::new(0),
             advance,
         };

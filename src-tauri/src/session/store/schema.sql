@@ -37,13 +37,12 @@ INSERT INTO selection(singleton) VALUES(1);
 
 CREATE TABLE stashes (
     id TEXT PRIMARY KEY NOT NULL,
-    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     text TEXT NOT NULL,
     attachments TEXT NOT NULL CHECK (json_type(attachments)='array'),
     created INTEGER NOT NULL
 ) STRICT;
-CREATE INDEX saved ON stashes(thread_id, created DESC);
+CREATE INDEX saved ON stashes(created DESC);
 
 CREATE TABLE messages (
     rowid INTEGER PRIMARY KEY,
@@ -69,4 +68,4 @@ WHEN old.text IS NOT new.text BEGIN
     INSERT INTO message_index(message_index,rowid,text) VALUES('delete',old.rowid,old.text);
     INSERT INTO message_index(rowid,text) VALUES(new.rowid,new.text);
 END;
-PRAGMA user_version=1;
+PRAGMA user_version=2;

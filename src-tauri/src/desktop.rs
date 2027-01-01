@@ -42,6 +42,10 @@ pub fn open(app: &AppHandle, thread: Option<String>) -> tauri::Result<()> {
     if let Some(win) = app.get_webview_window("main") {
         win.unminimize()?;
         win.show()?;
+        state.tray.store(false, Ordering::SeqCst);
+        if let Some(icon) = app.tray_by_id("zero") {
+            icon.set_visible(false)?;
+        }
         win.set_focus()?;
         if thread.is_some() {
             if state.ready.load(Ordering::SeqCst) {
@@ -104,8 +108,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app,event|match event.id.as_ref(){
             "open"=>activate(app,None),
             "quit"=> {
-                if let Some(w)=app.get_webview_window("main") {let _=w.close();}
-                else if crate::busy(app) {
+                if crate::busy(app) {
                     let handle=app.clone();
                     app.dialog().message("Active work will stop and scheduled checks will pause until Zero reopens.")
                         .title("Quit Zero?").buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom("Stop and quit".into(),"Cancel".into()))
@@ -114,7 +117,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             }
             _=>{}
         })
-        .build(app)?;
+        .build(app)?.set_visible(false)?;
     Ok(())
 }
 
@@ -122,15 +125,18 @@ pub fn quit_app(app: &AppHandle) {
     if app.state::<Desktop>().quitting.swap(true, Ordering::SeqCst) {
         return;
     }
+    app.state::<Desktop>().tray.store(false, Ordering::SeqCst);
     app.exit(0)
 }
 
 pub fn to_tray(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<Desktop>();
-    state.tray.store(true, Ordering::SeqCst);
+    let icon = app.tray_by_id("zero").ok_or("Tray unavailable")?;
+    icon.set_visible(true).map_err(|e| e.to_string())?;
     if let Some(w) = app.get_webview_window("main") {
-        w.destroy().map_err(|e| e.to_string())?;
+        w.hide().map_err(|e| e.to_string())?;
     }
+    state.tray.store(true, Ordering::SeqCst);
     Ok(())
 }
 

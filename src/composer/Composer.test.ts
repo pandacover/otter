@@ -3,18 +3,25 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte'
 import { tick } from 'svelte'
 import Composer from '../Composer.svelte'
-import { call } from '../bridge'
+import type { call } from '../bridge'
 import type { Thread } from '../session'
 
-vi.mock('../bridge', () => ({ call: vi.fn() }))
+
+const { invoke, stashes } = vi.hoisted(() => ({
+  invoke: vi.fn<typeof call>(),
+  stashes: vi.fn(async () => [] as {id:string; text:string; attachments:string[]}[]),
+}))
+vi.mock('../bridge', () => ({
+  call: (...args: Parameters<typeof call>) => args[1] === 'stashes' ? stashes() : invoke(...args),
+}))
 // Loading the barrel in jsdom eagerly compiles every Lucide component.
 vi.mock('lucide-svelte', async () => {
-  const names = ['ArrowDown','ArrowUp','Bookmark','Check','ChevronDown','FileText','Folder','Image','ListOrdered','Search',
-    'LoaderCircle','Plus','Monitor','Bot','GitBranch','Pause','Pencil','Play','ShieldCheck','Square','Trash2','X']
+  const names = ['ArrowUp','Bookmark','Check','ChevronDown','ChevronUp','CornerUpRight','FileText','Folder',
+    'GitBranch','Image','ListPlus','LoaderCircle','Lock','Monitor','Paperclip','Pencil','PenLine','Play',
+    'Search','ShieldCheck','ShieldOff','X','Zap','Plus','Bot','Square','Trash2']
   const icon = (await import('lucide-svelte/icons/arrow-up')).default
   return Object.fromEntries(names.map(name => [name, icon]))
 })
-const invoke = vi.mocked(call)
 const notify = vi.fn()
 const refresh = vi.fn()
 const thread: Thread = {
@@ -29,7 +36,7 @@ const props = {
     supportedReasoningEfforts:[{reasoningEffort:'medium', description:'Balanced'}],
   }],
 }
-const field = () => screen.getByLabelText('Message Codex') as HTMLTextAreaElement
+const field = () => screen.getByTestId('composer-editor') as HTMLTextAreaElement
 const type = (value: string) => fireEvent.input(field(), { target:{ value } })
 const sends = () => invoke.mock.calls.filter(([,action]) => action === 'send')
 
@@ -45,25 +52,11 @@ beforeEach(() => {
 })
 afterEach(cleanup)
 
-it('filters the menu by favorite models without changing the current model', async () => {
-  const b = {...props.models[0], model:'model-b', displayName:'Model B'}
-  render(Composer,{...props,models:[...props.models,b]})
-  await fireEvent.click(screen.getByLabelText('Model'))
-  await fireEvent.click(screen.getByLabelText('Add Model A to favorites'))
-  await fireEvent.click(screen.getByLabelText('Favorite models'))
-  expect(screen.getByRole('option',{name:'Model A'}).getAttribute('aria-selected')).toBe('true')
-  expect(screen.queryByRole('option',{name:'Model B'})).toBeNull()
-  await fireEvent.click(screen.getByLabelText('All models'))
-  expect(screen.getByRole('option',{name:'Model B'})).toBeTruthy()
-  expect(invoke).not.toHaveBeenCalled()
-})
-
 it('searches models, selects by keyboard and returns focus without sending', async () => {
   const b = {...props.models[0], model:'model-b', displayName:'Second model'}
   render(Composer,{...props,models:[...props.models,b]})
   invoke.mockResolvedValueOnce({...thread,model:b.model,effort:'medium'})
-  const trigger = screen.getByLabelText('Model')
-  expect(screen.queryByLabelText('Task mode')).toBeNull()
+  const trigger = screen.getByLabelText('Model A, Medium')
   await fireEvent.click(trigger)
   const search = screen.getByLabelText('Search models')
   await fireEvent.input(search,{target:{value:'second'}})
@@ -103,29 +96,29 @@ it('accepts dropped videos and leaves ordinary text paste alone', async () => {
   await view.component.flush()
 })
 
-it('explains managed and inherited access and prevents unavailable choices', async () => {
-  const view = render(Composer, {...props, thread:{...thread,readOnly:true,permissionLocked:true}, parentTitle:'Audit'})
-  await fireEvent.click(screen.getByLabelText('Model'))
-  await fireEvent.click(screen.getByLabelText('Permission scope'))
-  expect(screen.getByLabelText('Permissions').querySelectorAll('[role=option]')).toHaveLength(5)
-  expect((screen.getByRole('option',{name:'Full access'}) as HTMLButtonElement).disabled).toBe(true)
-  expect(screen.getByRole('option',{name:'Full access'}).textContent).toContain('inherited from Audit')
-  await view.rerender({thread,identity:{permissionBlocks:{full:'Managed policy disallows this choice.'}}})
-  expect(screen.getByRole('option',{name:'Full access'}).textContent).toContain('Managed policy')
-  expect((screen.getByRole('option',{name:'Auto'}) as HTMLButtonElement).disabled).toBe(false)
+it('shows the four permission modes and previews managed limits', async () => {
+  render(Composer, {...props, identity:{permissionBlocks:{full:'Managed policy disallows this choice.'}}})
+  await fireEvent.click(screen.getByLabelText('Model A, Medium'))
+  await fireEvent.click(screen.getByLabelText('Permissions: Auto-accept edits'))
+  expect(screen.getAllByRole('menuitemradio')).toHaveLength(4)
+  const full = screen.getByRole('menuitemradio',{name:'Full access'}) as HTMLButtonElement
+  expect(full.disabled).toBe(true)
+  expect(full.getAttribute('title')).toContain('Managed policy')
+  expect((screen.getByRole('menuitemradio',{name:'Auto'}) as HTMLButtonElement).disabled).toBe(false)
   expect(invoke).not.toHaveBeenCalled()
 })
 
-it('sends the selected plan and permission with the prompt and keeps them independent', async () => {
-  const view = render(Composer, {...props, identity:{planAvailable:true}})
-  invoke.mockResolvedValueOnce({...thread,plan:true})
-  await fireEvent.click(screen.getByLabelText('Model'))
-  await fireEvent.click(screen.getByRole('option',{name:'Plan'}))
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith('session','update',{threadId:'t1',plan:true}))
-  await view.rerender({thread:{...thread,plan:true,permission:'auto'}})
+it('sends with the selected permission', async () => {
+  const view = render(Composer, props)
+  invoke.mockResolvedValueOnce({...thread,permission:'auto'})
+  await fireEvent.click(screen.getByLabelText('Model A, Medium'))
+  await fireEvent.click(screen.getByLabelText('Permissions: Auto-accept edits'))
+  await fireEvent.click(screen.getByRole('menuitemradio',{name:'Auto'}))
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('session','update',{threadId:'t1',permission:'auto'}))
+  await view.rerender({thread:{...thread,permission:'auto'}})
   await type('Outline a migration')
   await fireEvent.keyDown(field(), { key:'Enter' })
-  await waitFor(() => expect(sends()[0]?.[2]).toMatchObject({plan:true,permission:'auto'}))
+  await waitFor(() => expect(sends()[0]?.[2]).toMatchObject({permission:'auto'}))
 })
 
 it('checks saved revision, submits once, then clears only the accepted draft', async () => {
@@ -152,13 +145,12 @@ const accelerated = {
 
 it('requires an explicit speed choice, saves its wire ID and blocks stale paid settings', async () => {
   const view = render(Composer,{...props,models:[accelerated],thread:{...thread,draft:'Check'}})
-  const speed = screen.getByLabelText('Speed')
-  expect(speed.textContent).toContain('Standard')
-  await fireEvent.click(speed)
-  expect(screen.getByText(accelerated.serviceTiers[0].description)).toBeTruthy()
+  await fireEvent.click(screen.getByLabelText('Model A, Medium'))
+  expect(screen.getByRole('radio',{name:'Standard'}).getAttribute('aria-checked')).toBe('true')
+  expect(screen.getByTitle(accelerated.serviceTiers[0].description)).toBeTruthy()
   const saved = {...thread,model:'model-a',effort:'medium',serviceTier:'priority'}
   invoke.mockResolvedValueOnce(saved)
-  await fireEvent.click(screen.getByRole('option',{name:'Fast'}))
+  await fireEvent.click(screen.getByRole('radio',{name:'Fast'}))
   expect(invoke).toHaveBeenCalledWith('session','update',{threadId:'t1',model:'model-a',effort:'medium',serviceTier:'priority'})
   await view.rerender({thread:saved,models:props.models})
   expect(await screen.findByRole('alert')).toHaveProperty('textContent',expect.stringContaining('saved speed'))
@@ -173,16 +165,16 @@ it('changes the next queued model and effort without reconfiguring the live turn
   const model = {...props.models[0], model:'model-b',displayName:'Model B',defaultReasoningEffort:'low',
     supportedReasoningEfforts:[{reasoningEffort:'low',description:'Quick'}, {reasoningEffort:'high',description:'Thorough'}]}
   render(Composer,{...props,models:[accelerated,model],thread:{...thread,status:'running',turnId:'x',permission:'supervised',serviceTier:'priority'}})
-  expect(screen.getByLabelText('Speed').textContent).toContain('Fast')
-  await fireEvent.click(screen.getByLabelText('Model'))
+  await fireEvent.click(screen.getByLabelText('Model A, Medium, Fast'))
+  expect(screen.getByRole('radio',{name:'Fast'}).getAttribute('aria-checked')).toBe('true')
   await fireEvent.click(screen.getByRole('option',{name:'Model B'}))
-  expect(screen.getByLabelText('Speed').textContent).toContain('Standard')
-  expect(screen.getByLabelText('Reasoning effort').textContent).toContain('low')
-  await fireEvent.click(screen.getByRole('option',{name:'high'}))
+  expect(screen.queryByLabelText('Speed')).toBeNull()
+  expect(screen.getByLabelText('Reasoning effort').textContent).toContain('Low')
+  await fireEvent.click(screen.getByRole('radio',{name:'High'}))
   expect(invoke).not.toHaveBeenCalled()
-  expect((screen.getByLabelText('Permission scope') as HTMLButtonElement).disabled).toBe(true)
+  expect(screen.getAllByLabelText('Permissions: Supervised').every(el => (el as HTMLButtonElement).disabled)).toBe(true)
   await type('Queued prompt')
-  await fireEvent.keyDown(field(),{key:'Enter'})
+  await fireEvent.keyDown(field(),{key:'Enter',ctrlKey:true})
   await waitFor(()=>expect(sends()[0]?.[2]).toMatchObject({mode:'queue',permission:'supervised',model:'model-b',effort:'high',serviceTier:'default'}))
 })
 
@@ -248,9 +240,7 @@ it('keeps the original thread, draft and delivery target across a late rejection
   invoke.mockImplementationOnce(() => new Promise((_resolve,reject) => { decline = reject }))
   const active: Thread = { ...thread, draft:'Check scope', status:'running', turnId:'a', runId:'r' }
   const view = render(Composer,{ ...props, thread:active })
-  await fireEvent.click(screen.getByLabelText('Delivery'))
-  await fireEvent.click(screen.getByRole('option', {name:'Steer current turn'}))
-  await fireEvent.click(screen.getByLabelText('Steer current turn'))
+  await fireEvent.click(screen.getByLabelText('Steer message'))
   await waitFor(() => expect(sends()).toHaveLength(1))
   expect(sends()[0][2]).toMatchObject({ threadId:'t1', mode:'steer', turnId:'a' })
   expect(sends()[0][2]).not.toHaveProperty('serviceTier')
@@ -260,11 +250,7 @@ it('keeps the original thread, draft and delivery target across a late rejection
   expect(field().value).toBe('Another task')
   await view.rerender({thread:{...active,turnId:'b'}})
   expect(field().value).toBe('Check scope')
-  await screen.findByText(/selected turn ended/)
-  await fireEvent.keyDown(field(), {key:'Enter'})
-  expect(sends()).toHaveLength(1)
-  await fireEvent.click(screen.getByText('Switch to queue'))
-  await fireEvent.keyDown(field(), {key:'Enter'})
+  await fireEvent.keyDown(field(), {key:'Enter',ctrlKey:true})
   await waitFor(() => expect(sends()).toHaveLength(2))
   expect(sends()[1][2]).toMatchObject({threadId:'t1',mode:'queue'})
 })
@@ -304,13 +290,15 @@ it('remembers a selected file only in the thread where the picker was opened', a
 })
 
 it('restores a stash by merging both text and attachments without overwriting the current draft', async () => {
-  invoke.mockResolvedValueOnce([{id:'s1',name:'Notes',text:'Add docs',attachments:['C:\\image.png','C:\\notes.txt']}])
+  stashes.mockResolvedValueOnce([{id:'s1',text:'Add docs',attachments:['C:\\image.png','C:\\notes.txt']}])
+  invoke.mockImplementation(async (_, action) => action==='draft' ? {...thread,revision:4} : null)
   const view = render(Composer,{...props,thread:{...thread,draft:'Check tests',attachments:['C:\\image.png']}})
-  await fireEvent.click(screen.getByLabelText('Draft stashes'))
-  await fireEvent.click(await screen.findByText('Restore'))
+  await fireEvent.click(await screen.findByLabelText('Stashed prompts: 1. Open stash.'))
+  await fireEvent.click(screen.getByLabelText('Restore stashed prompt: Add docs'))
+  await waitFor(()=>expect(invoke).toHaveBeenCalledWith('session','deleteStash',{threadId:'t1',id:'s1'}))
   expect(field().value).toBe('Check tests\n\nAdd docs')
   await view.component.flush()
-  expect(invoke).toHaveBeenLastCalledWith('session','draft', {
+  expect(invoke).toHaveBeenCalledWith('session','draft', {
     threadId:'t1', revision:3, text:'Check tests\n\nAdd docs', attachments:['C:\\image.png','C:\\notes.txt'],
   })
 })
@@ -319,20 +307,15 @@ it('changes only the selected queue entry and requires an explicit resume after 
   const queued = {threadId:'t1',text:'Second task',attachments:[],paused:true,id:'q2'}
   invoke.mockResolvedValue(null)
   render(Composer,{...props,models:[accelerated],queue:[queued],thread:{...thread,draft:'keep this',serviceTier:'priority'}})
-  await fireEvent.click(screen.getByText('Manage'))
-  await fireEvent.click(screen.getByLabelText('Edit in composer'))
+  await fireEvent.keyDown(field(),{key:'ArrowUp',altKey:true})
   await waitFor(()=>expect(field().value).toBe('Second task'))
-  expect(screen.getByLabelText('Speed').textContent).toContain('Standard')
   await type('Review only')
-  await fireEvent.click(screen.getByText('Save'))
+  await fireEvent.click(screen.getByLabelText('Update queued message'))
   expect(invoke).toHaveBeenCalledExactlyOnceWith('session','queue',expect.objectContaining({
     threadId:'t1',id:'q2',op:'replace',serviceTier:'default',text:'Review only',attachments:[],originalText:'Second task'
   }))
   await waitFor(()=>expect(field().value).toBe('keep this'))
-  expect(screen.getByLabelText('Speed').textContent).toContain('Fast')
-  await fireEvent.click(screen.getByText('Manage'))
-  await waitFor(() => expect((screen.getByText('Resume') as HTMLButtonElement).disabled).toBe(false))
-  await fireEvent.click(screen.getByText('Resume'))
+  await fireEvent.click(screen.getByText('Send now'))
   expect(invoke).toHaveBeenLastCalledWith('session','queue',expect.objectContaining({threadId:'t1',op:'resume'}))
 })
 
@@ -387,7 +370,7 @@ it('targets the selected run when stopping and ignores a second click while pend
   let resolve!: () => void
   invoke.mockImplementationOnce(() => new Promise<void>(ok => { resolve = ok }))
   const view = render(Composer,{ ...props,thread:{...thread,status:'running',turnId:'turn',runId:'run'} })
-  await fireEvent.click(screen.getByLabelText('Stop run'))
+  await fireEvent.click(screen.getByLabelText('Stop generation'))
   await screen.findByLabelText('Stopping')
   await view.component.stop()
   expect(invoke).toHaveBeenCalledExactlyOnceWith('session','stop',{threadId:'t1',runId:'run'})
@@ -398,9 +381,33 @@ it('targets the selected run when stopping and ignores a second click while pend
 it('steers the saved queue ID into a specific running turn without replacing the current draft',async()=>{
   const queued = {threadId:'t1',text:'Second task',attachments:[],paused:false,id:'q2'}
   render(Composer,{...props,thread:{...thread,draft:'Still typing',status:'running',turnId:'turn'},queue:[queued]})
-  await fireEvent.click(screen.getByText('Manage'))
   await fireEvent.click(screen.getByText('Send now'))
   await waitFor(()=>expect(refresh).toHaveBeenCalled())
   expect(sends().map(([, , payload])=>payload)).toEqual([{threadId:'t1',mode:'steer',turnId:'turn',queueId:'q2'}])
   expect(field().value).toBe('Still typing')
+})
+
+it('stashes with Ctrl+S and restores the sole entry on empty Ctrl+S', async () => {
+  invoke.mockImplementation(async (_, action, payload) => {
+    if (action === 'stash') return {id:'s1',text:payload?.text,attachments:[]}
+    if (action === 'draft') return {...thread,revision:Number(payload?.revision)+1}
+    return null
+  })
+  render(Composer,{...props,thread:{...thread,draft:'  keep indentation  '}})
+  await fireEvent.keyDown(field(),{key:'s',ctrlKey:true})
+  await waitFor(()=>expect(field().value).toBe(''))
+  await fireEvent.keyDown(field(),{key:'s',ctrlKey:true})
+  await waitFor(()=>expect(field().value).toBe('  keep indentation'))
+  await waitFor(()=>expect(screen.queryByText('Stash')).toBeNull())
+})
+
+it('counts UTF-16 units and refuses a 101st attachment', async () => {
+  const view = render(Composer,{...props,thread:{...thread,draft:'😀'.repeat(60001)}})
+  expect((screen.getByLabelText('Submit message') as HTMLButtonElement).disabled).toBe(true)
+  await type('😀'.repeat(60000))
+  expect((screen.getByLabelText('Submit message') as HTMLButtonElement).disabled).toBe(false)
+  await view.component.dropFiles(Array.from({length:101},(_,i)=>String(i)))
+  expect(notify).toHaveBeenCalledWith('Attach up to 100 files per message.')
+  await view.component.flush()
+  expect(invoke.mock.calls.some(([,action])=>action==='attach')).toBe(false)
 })

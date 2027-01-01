@@ -289,7 +289,37 @@ fn active(job: HANDLE) -> io::Result<bool> {
     Ok(counts.ActiveProcesses > 0)
 }
 
-pub(super) fn execute(
+// Only the reviewed command is code. The current folder is passed separately
+// to CreateProcessW. Names, URLs and project paths never enter the script.
+pub(super) fn script(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Outcome> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let shell = PathBuf::from(std::env::var_os("SystemRoot").context("Missing SystemRoot")?)
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    ensure!(!command.contains('\0'), "NUL in command");
+    let body = format!(
+        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n\
+         $env:T3CODE_PROJECT_ROOT = $PWD.ProviderPath\n\
+         $env:T3CODE_WORKTREE_PATH = $null\n{command}"
+    );
+    let bytes: Vec<u8> = body.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let args = [
+        "-NoLogo".into(),
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-OutputFormat".into(),
+        "Text".into(),
+        "-EncodedCommand".into(),
+        STANDARD.encode(bytes),
+    ];
+    execute(&shell, &args, cwd, timeout, cancel)
+}
+
+fn execute(
     exe: &Path,
     args: &[String],
     cwd: &Path,
@@ -431,6 +461,23 @@ mod tests {
             cancel,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn project_path_is_data_and_multiline_commands_keep_their_quotes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cwd = root.path().join("a ' & $(exit 19) project");
+        std::fs::create_dir(&cwd)?;
+        let output = script(
+            "Write-Output $env:T3CODE_PROJECT_ROOT\nWrite-Output '\"hi\" & | α'",
+            &cwd.canonicalize()?,
+            Duration::from_secs(10),
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(output.status, "completed", "{}", output.detail);
+        assert!(output.detail.contains("a ' & $(exit 19) project"));
+        assert!(output.detail.contains("\"hi\" & | α"));
+        Ok(())
     }
 
     #[test]

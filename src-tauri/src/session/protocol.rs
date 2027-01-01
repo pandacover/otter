@@ -41,7 +41,6 @@ pub enum Event {
 pub struct Client(Arc<Inner>);
 
 struct Inner {
-    profile: Option<PathBuf>,
     events: mpsc::Sender<Event>,
     startup: tokio::sync::Mutex<()>,
     state: Mutex<State>,
@@ -78,19 +77,12 @@ struct Frame {
 impl Client {
     pub fn new(events: mpsc::Sender<Event>) -> Self {
         Self(Arc::new(Inner {
-            profile: None,
             events,
             startup: tokio::sync::Mutex::new(()),
             state: Mutex::new(State::default()),
             #[cfg(test)]
             fixture: None,
         }))
-    }
-
-    pub(super) fn isolated(events: mpsc::Sender<Event>, dir: &Path) -> Self {
-        let mut client = Self::new(events);
-        Arc::get_mut(&mut client.0).unwrap().profile = Some(dir.to_owned());
-        client
     }
 
     #[cfg(test)]
@@ -112,19 +104,7 @@ impl Client {
         if env::var("ZERO_BENCH").is_ok_and(|mode| mode.eq_ignore_ascii_case("C")) {
             return Err("Codex unavailable in the offline benchmark.".into());
         }
-        let dir = self.0.profile.clone();
-        self.connect_with(move || codex_command(dir.as_deref()))
-            .await
-    }
-
-    pub(super) async fn connect_workspace(&self, root: PathBuf) -> Result<u64, String> {
-        let dir = self.0.profile.clone();
-        self.connect_with(move || {
-            let mut command = codex_command(dir.as_deref())?;
-            command.current_dir(root);
-            Ok(command)
-        })
-        .await
+        self.connect_with(codex_command).await
     }
 
     async fn connect_with(
@@ -472,7 +452,7 @@ fn rpc_error(error: &Value) -> String {
     format!("Codex rejected the request ({code}). {detail}")
 }
 
-fn codex_command(dir: Option<&Path>) -> Result<Command, String> {
+fn codex_command() -> Result<Command, String> {
     let path = env::var_os("PATH").unwrap_or_default();
     let mut paths = env::split_paths(&path).collect::<Vec<_>>();
     if let Some(home) = env::var_os("USERPROFILE") {
@@ -491,9 +471,6 @@ fn codex_command(dir: Option<&Path>) -> Result<Command, String> {
         .ok_or(missing)?;
     let mut command = Command::new(exe);
     command.args(["app-server", "--listen", "stdio://"]);
-    if let Some(dir) = dir {
-        super::profile::configure(&mut command, dir)?;
-    }
     if let Some(home) = env::var_os("USERPROFILE") {
         command.current_dir(home);
     }
@@ -544,17 +521,7 @@ pub(super) struct Process {
     job: std::os::windows::io::OwnedHandle,
 }
 
-pub(super) fn spawn(command: Command) -> Result<Process, String> {
-    spawn_child(command, Stdio::null())
-}
-
-// Only the isolated one-shot shell worker consumes both streams. Keep
-// app-server stderr out of logs and the webview.
-pub(super) fn spawn_captured(command: Command) -> Result<Process, String> {
-    spawn_child(command, Stdio::piped())
-}
-
-fn spawn_child(mut command: Command, stderr: Stdio) -> Result<Process, String> {
+fn spawn(mut command: Command) -> Result<Process, String> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::{JobObjects::*, Threading::CREATE_NO_WINDOW};
 
@@ -562,7 +529,7 @@ fn spawn_child(mut command: Command, stderr: Stdio) -> Result<Process, String> {
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(stderr)
+        .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| {
