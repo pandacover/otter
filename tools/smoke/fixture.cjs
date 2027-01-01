@@ -49,7 +49,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     case 'thread/turns/list':
       return reply(id,{data:turns.map(id=>({id, status:'completed', items:[]})),nextCursor:null})
     case 'thread/fork':
-      assert.equal(params.lastTurnId, turns[1])
+      assert.equal(params.lastTurnId, turns[0])
       return reply(id, {thread:{id:randomUUID(),cwd,turns:[]}, model:model.model,cwd,
         sandbox:{type:'workspaceWrite'},approvalPolicy:'on-request',approvalsReviewer:'user'})
     case 'thread/start':

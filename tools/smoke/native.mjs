@@ -81,7 +81,7 @@ async function launch(label, test) {
   // Fresh renderer on every launch proves history survives outside web storage.
   const profile = join(root, 'wv2-' + label)
   await mkdir(profile)
-  const child = spawn(exe, [], { cwd: root, env: { ...env, WEBVIEW2_USER_DATA_FOLDER: profile }, stdio: 'inherit' })
+  const child = spawn(exe, [], { cwd: root, env: { ...env, WEBVIEW2_USER_DATA_FOLDER: profile }, windowsHide: true, stdio: 'inherit' })
   await once(child, 'spawn')
   const exited = once(child, 'exit')
   let browser, page, isolated = false, failed = false
@@ -142,7 +142,7 @@ const confirmAccount = async (page, theme) => {
   if (await sidebar.isVisible()) await sidebar.click()
   await page.getByRole('button', { name: 'Settings', exact: true }).click()
   await page.getByText('Providers',{exact:true}).click()
-  await page.getByRole('button',{name:'Refresh',exact:true}).click()
+  await page.getByRole('button',{name:/^(Continue with ChatGPT|Refresh)$/}).click()
   await expect.poll(async () => (await dispatch(page, 'session', 'snapshot')).models[0]?.model, { timeout: 15000 }).toBe('zero-local')
   await page.getByText('Appearance',{exact:true}).click()
   await page.getByLabel('Use '+theme+' mode').click()

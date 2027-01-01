@@ -1,6 +1,6 @@
 # Windows desktop smoke test
 
-Run on an interactive Windows desktop with Node.js, Bun, Rust, WebView2 and the Windows build tools available. From the repository root, build the frontend and the opt-in native test binary.
+Run on Windows with Node.js, Bun, Rust, WebView2 and the Windows build tools available. From the repository root, build the frontend and the opt-in native test binary.
 
 ~~~powershell
 bun install --frozen-lockfile
@@ -11,7 +11,7 @@ node tools/smoke/native.mjs --exe target/debug/zero.exe
 
 The harness refuses a binary without the test-only profile setting. It checks the runtime profile before issuing task commands. Never distribute a build with the smoke-test feature enabled.
 
-The test starts Zero three times with a disposable app directory and a new WebView2 profile for each launch. Playwright attaches only to that launch's ephemeral loopback endpoint. A local copy of the Node executable named codex.exe runs the fixture over stdio. The test child environment excludes API credentials and normal user tool paths. The fixture never runs the command shown in the approval card.
+The test starts Zero three times with its window hidden using a disposable app directory and a new WebView2 profile for each launch. Playwright attaches only to that launch's ephemeral loopback endpoint. A local copy of the Node executable named codex.exe runs the fixture over stdio. The test child environment excludes API credentials and normal user tool paths. The fixture never runs the command shown in the approval card.
 
 The first launch connects to the fixture, starts a thread without a project, selects all four permission modes, streams a response, confirms an approval, steers, sends a queued message, interrupts and forks. The next launches check history, supervised decline, recovery after disconnection and absence of duplicate sends.
 

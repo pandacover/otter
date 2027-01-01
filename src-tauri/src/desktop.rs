@@ -60,6 +60,11 @@ pub fn open(app: &AppHandle, thread: Option<String>) -> tauri::Result<()> {
     state.ready.store(false, Ordering::SeqCst);
     *state.focus.lock().unwrap() = thread;
     let mut config = app.config().app.windows[0].clone();
+    #[cfg(feature = "smoke-test")]
+    if crate::smoke_profile().is_some() {
+        config.visible = false;
+        config.focus = false;
+    }
     if std::env::var("ZERO_BENCH").as_deref() == Ok("B") {
         config.url = tauri::WebviewUrl::App("blank.html".into());
     }
